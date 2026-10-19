@@ -7,7 +7,7 @@
 - **AR1–AR9:** PASS ở mức review thiết kế/tài liệu.
 - **Protocol:** VCTL **v0.4**, `wire_version = 3`, 12 message types.
 - **Milestone tiếp theo:** **M1 — TCP Transport Core**; chưa có chương trình hoặc test runtime được xác nhận.
-- Repo hiện là **skeleton**, chưa chứa module đã cài đặt. Không coi việc tạo repo/Makefile là M1 PASS.
+- Repo hiện có **shared C++ API declarations** nhưng chưa có codec/parser/transport implementation. Không coi API compilation là M1 PASS.
 
 ## Kiến trúc
 
@@ -38,7 +38,7 @@ Backend simulation và backend ESP32 sử dụng **cùng interface do nhóm th�
 ## Bố cục code (được bổ sung dần theo milestone)
 
 ```text
-include/vctl/       Headers và interface dùng chung (sẽ chốt khi làm M1)
+include/vctl/       Protocol, FrameParser, Transport API (khai báo đã chốt)
 src/common/        Protocol / Transport dùng chung
 src/server/        Server, auth, pair registry, routing
 src/controller/    Controller CLI
@@ -48,7 +48,7 @@ tests/             Unit và integration tests
 docs/              Snapshot đặc tả liên quan implementation
 ```
 
-Các file `.gitkeep` chỉ nhằm giữ thư mục skeleton trong Git; xóa khi thêm source thực tế. **Không có `.cpp/.hpp` giả và chưa chốt API ở commit khởi tạo.**
+Các file `.gitkeep` còn lại chỉ nhằm giữ thư mục skeleton trong Git; xóa khi thêm source thực tế. **Đã có 3 public API headers và tài liệu contract, nhưng chưa có `.cpp` implementation.**
 
 ## Đặc tả và nguồn quyền hạn
 
@@ -63,19 +63,30 @@ Chạy trong Linux/WSL/VM Linux:
 ```bash
 make help
 make check-toolchain
+make api-check
 ```
 
-`make` chỉ hiển thị hướng dẫn. Target `make all` và `make test` **cố ý chưa hoạt động** vì repository chưa có source/test; sẽ được bổ sung trong M1. Đừng diễn giải lệnh `make help` là build thành công.
+`make` chỉ hiển thị hướng dẫn; `make api-check` kiểm tra **cú pháp và kiểu dữ liệu public API**. Target `make all` và `make test` **cố ý chưa hoạt động** vì M1 chưa implement codec/parser/transport. Đừng diễn giải `make api-check` là runtime test PASS.
 
 ## Quy trình Git cho nhóm
 
 1. Commit/push skeleton này trên `main`.
-2. Hai người cùng review **shared Protocol/Transport API** trước khi mỗi module dùng nó; code API có test rồi merge vào `main`.
+2. Cả hai dùng **shared Protocol/FrameParser/Transport API** đã chốt trong `docs/SHARED_API_CONTRACT.md`; M1 hiện thực hàm và kiểm thử runtime trước khi ứng dụng phụ thuộc sử dụng thực tế.
 3. Mỗi người làm nhánh ngắn từ `main`, ví dụ `feature/transport-core`, `feature/controller-cli`; push và mở Pull Request để review/merge.
 4. Thành viên 1: shared protocol/transport, Server, Vehicle Agent/VehicleSafety, ESP32 backend và tích hợp.
 5. Thành viên 2: Controller CLI, Simulated Backend, Simulation World, Visualizer và kiểm thử liên quan.
 6. Trước khi code backend, cùng khóa `VehicleHardwareInterface` về `submit_control`, `request_safe`, acceptance/fault, telemetry. Giao thức serial bên dưới ESP32 là hợp đồng nội bộ khác.
 7. Tránh commit secrets (PSK thật), binary hay dữ liệu cấu hình máy cá nhân. Cả hai phải hiểu luồng auth/framing/receipt/SAFE để bảo vệ đồ án.
+
+## Shared API (pre-M1)
+
+- `include/vctl/protocol.hpp`: 12 DTOs, `Message` variant, encode/decode declarations.
+- `include/vctl/frame_parser.hpp`: incremental frame parser API, per-connection bounded buffer.
+- `include/vctl/transport.hpp`: nonblocking POSIX I/O, `UniqueFd` and partial-TX cursor APIs.
+- `docs/SHARED_API_CONTRACT.md`: chính sách dùng API, chia lớp và test requirements.
+- `tests/api_contract_compile.cpp`: **compile-only**, không phải unit test chạy runtime.
+
+Để bắt đầu lập trình Controller hoặc Server trên branch, hãy đọc hai tài liệu trong `docs/` và dùng chung các headers này. Bất kỳ đề xuất thay đổi public API phải được review trước khi merge.
 
 ## Roadmap
 

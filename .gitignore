@@ -45,3 +45,5 @@ Thumbs.db
 # Python utility cache (if scripts are added later)
 __pycache__/
 *.pyc
+
+local/
