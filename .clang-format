@@ -37,3 +37,6 @@ SpaceBeforeParens: ControlStatements
 SortIncludes: Never
 ReflowComments: false
 KeepEmptyLinesAtTheStartOfBlocks: false
+
+IndentCaseLabels: true
+AllowShortCaseLabelsOnASingleLine: true
