@@ -40,3 +40,5 @@ KeepEmptyLinesAtTheStartOfBlocks: false
 
 IndentCaseLabels: true
 AllowShortCaseLabelsOnASingleLine: true
+
+NamespaceIndentation: All
