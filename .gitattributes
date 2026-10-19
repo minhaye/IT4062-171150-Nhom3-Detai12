@@ -1,0 +1,12 @@
+# Consistent source/docs line endings across Windows checkout and Linux build
+* text=auto
+*.cpp text eol=lf
+*.cc text eol=lf
+*.c text eol=lf
+*.hpp text eol=lf
+*.h text eol=lf
+*.md text eol=lf
+*.sh text eol=lf
+Makefile text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
