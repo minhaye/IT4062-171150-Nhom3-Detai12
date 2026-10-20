@@ -1,0 +1,44 @@
+# IT4062 Topic 12 / VCTL — Compact C++17 style (clang-format >= 14)
+# Style A: prefer short one-line control statements and compact expressions.
+# WARNING: RemoveBracesLLVM can change C++ semantics. Review git diff carefully.
+
+BasedOnStyle: LLVM
+Language: Cpp
+Standard: c++17
+
+# Editor width: start at 120 columns; raise to 140 if needed on a 2K/4K monitor.
+ColumnLimit: 120
+IndentWidth: 4
+ContinuationIndentWidth: 4
+TabWidth: 4
+UseTab: Never
+
+# Compact control flow and attached braces.
+BreakBeforeBraces: Attach
+RemoveBracesLLVM: true
+AllowShortIfStatementsOnASingleLine: AllIfsAndElse
+AllowShortLoopsOnASingleLine: true
+AllowShortBlocksOnASingleLine: Always
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortLambdasOnASingleLine: Inline
+
+# Prefer keeping fitting expressions/call arguments on the same line.
+BinPackArguments: true
+BinPackParameters: true
+AllowAllArgumentsOnNextLine: true
+AllowAllParametersOfDeclarationOnNextLine: true
+
+# Consistent C++ types and declarations.
+PointerAlignment: Left
+DerivePointerAlignment: false
+SpaceBeforeParens: ControlStatements
+
+# Avoid unrelated churn in shared headers/documentation.
+SortIncludes: Never
+ReflowComments: false
+KeepEmptyLinesAtTheStartOfBlocks: false
+
+IndentCaseLabels: true
+AllowShortCaseLabelsOnASingleLine: true
+
+NamespaceIndentation: All
