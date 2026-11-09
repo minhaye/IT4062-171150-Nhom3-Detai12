@@ -1,0 +1,470 @@
+# Vehicle Agent specification — I-02 review proposal
+
+**Status: PROPOSED, NOT APPROVED FOR IMPLEMENTATION.** Base:
+`b250fc0a880f27b655855b0a95718aa856d3220c`. Owner: Member 1; backend
+interface and integration review: both members and ChatGPT. This document
+does not implement an Agent, change VehicleSafety, or claim runtime/E2E PASS.
+**I-02-R1 revision:** clarifies per-frame backend progress and confirmed-SAFE
+rearming for initial simulation only; all recommendations still require both
+owners' approval.
+
+## 1. Authority, scope and responsibility boundary
+
+Read [VCTL v0.4](PROTOCOL_SPEC_v0.4.md), [shared API contract](SHARED_API_CONTRACT.md)
+and `include/vctl/{protocol,frame_parser,transport}.hpp`, then the
+[Server](SERVER_SPEC.md), [Controller](CONTROLLER_SPEC.md) and
+[DIC-1](DEVELOPMENT_INTEGRATION_CONTRACT.md) contracts. Those authorities remain
+locked; this proposal fills their deferred Agent/backend design gate, not their
+wire definitions. The companion [backend contract](HARDWARE_BACKEND_CONTRACT.md)
+defines one proposed C++ interface, with explicit approval blockers in §8.
+
+The first integration is one **real** Controller CLI, canonical `vctl-server`,
+Linux Agent and in-process Simulated Backend over real Controller/Server/Agent
+TCP connections. A Python Vehicle mock or direct call to `backend_accepted`
+is not this integration. The locally available I-01 handoff
+(`/home/minh/IT4062/host-file/IT4062-I-01.zip`, root `report.md`) records the
+missing Agent/backend and independently unmerged, strict-build-blocked
+Controller branch. Its results are historical input, not tests run by I-02.
+There is **one Vehicle Agent executable for both backend kinds**. Selection is
+local to that Agent; Server is entirely backend-agnostic. Per-frame scheduling
+below introduces no backend-specific network messages, fields or routing.
+
+| Owner | Responsibility | Not its authority |
+|---|---|---|
+| Controller / Member 2 | Human intent, deliberate UNSTOP, new post-OK input, 50 ms publication, shared command counter, idle STOP | Backend acceptance or local Vehicle SAFE |
+| Server / Member 1 | Authentication/identity/pair readiness, routing, receipt barrier and UNSTOP origin-generation correlation | VehicleSafety, actuator acceptance, telemetry fabrication |
+| Agent / Member 1 | Client TCP/auth, validation, existing VehicleSafety, immediate receipts, backend adapter, status/telemetry, deadlines and cleanup | Choosing another pair, changing wire/shared APIs |
+| Backend / Sim: Member 2; physical: Member 1 | Logical setpoint acceptance, SAFE attempt/confirmation, device progress/faults, bounded resources | Network receipts, Controller sequence allocation, automatic rearming |
+
+Three different milestones must remain observable:
+**validated network receipt → backend active-setpoint acceptance → physical
+motion (not proven here)**. Even wire CONTROLLED is not measured motion.
+
+## 2. Proposed executable and configuration
+
+DIC-1 names are preserved. Future target `make vehicle` builds
+`build/bin/vctl-vehicle-agent`; neither target nor source is added in I-02.
+
+```text
+build/bin/vctl-vehicle-agent --host <HOST> --port <PORT> --id <VEHICLE_ID> \
+  --backend simulated [--connect-timeout-ms <N>] [--auth-timeout-ms <N>] \
+  [--reconnect-ms <N>]
+```
+
+- `--host` defaults to `127.0.0.1`, `--port` to `9000` (decimal 1..65535);
+  `--id` and explicit `--backend simulated` are required. ID uses the existing
+  canonical encoding. No pair/role flag is sent; Server configuration selects them.
+- Only initial selector `simulated` is supported. Unknown selectors/flags,
+  missing values, invalid numbers/IDs fail before connection (exit 2).
+  `esp32` is reserved design scope, not a pretend working CLI option.
+- `VCTL_PSK_HEX`: required 64 hex digits decoded to 32 bytes before connecting,
+  per DIC-1. No PSK argument, credential file in Git, secret dump or auth hex log.
+  No additional config file for the first gate. Logs may show identity,
+  connection incarnation, sequence/epoch, SAFE request IDs and nonsecret faults.
+- Proposed local defaults: connect timeout 5000 ms; auth timeout 7000 ms from
+  successful TCP establishment through AUTH_RESULT; reconnect interval 1000 ms.
+  Positive timeouts; reconnect 0 disables retry. These are reviewable local
+  defaults, **not new VCTL timers**. Retry transport failures at bounded rate;
+  auth rejection/configuration failure exits 2 rather than retrying credentials.
+- Resolve host before enabling the network loop; resolution never delays a
+  live control watchdog. Resolve once for this minimal runtime. Backend starts
+  locked/neutral before connection. Exit 1 for unrecoverable runtime/backend
+  failure; clean requested shutdown exits 0 only after bounded SAFE/shutdown
+  processing (no physical-stop guarantee on process/kernel failure).
+
+Illustrative future launch (not a command executed in I-02):
+
+```sh
+# Supply VCTL_PSK_HEX privately through the environment; do not echo it.
+build/bin/vctl-vehicle-agent --host 127.0.0.1 --port 9000 \
+  --id vehicle_01 --backend simulated
+```
+
+## 3. TCP, authentication and event loop
+
+Use Linux/C++17 and one nonblocking `poll()` owner thread. No blocking terminal
+input, DNS, socket send-all, backend wait, sleep, serial transaction or unbounded
+callback work in the live loop. Connect on a nonblocking socket, handle
+`EINPROGRESS`, and verify `SO_ERROR` on readiness within the connect deadline.
+One `UniqueFd` owns the socket. Attach a monotonically increasing local TCP
+incarnation to readiness/deadlines; raw reused fd numbers are not identities.
+
+Connection phases: DISCONNECTED → CONNECTING → WAIT_CHALLENGE →
+WAIT_AUTH_RESULT → AUTHENTICATED_WAITING → PAIR_ACTIVE. Failure retires all
+connection-local RX/TX/auth data; reconnect establishes a new incarnation.
+
+1. Wait for exactly one valid `AuthChallenge`. Build canonical 32-byte ID and
+   HMAC-SHA256 over `nonce[32] || client_id_field[32]` using decoded PSK;
+   enqueue `AuthResponse`. Never send secret text/raw PSK. Use OpenSSL, not
+   a private crypto algorithm. Existing helpers in `src/server/auth/auth.*`
+   provide reference semantics/test vectors but are **Server-private**, not
+   an approved shared auth API. A small Agent-local OpenSSL adapter or later
+   separately approved helper extraction needs owner review; no public-header
+   move is implied here.
+2. Only `AuthResult{0}` authenticates; peer availability is still unknown/offline.
+   Failure/invalid auth ordering or local auth expiry closes safely. AUTH_RESULT
+   must precede PEER_STATUS. Server's independent 5000 ms timer starts after
+   full challenge TX, not at the Agent's 7000 ms timer origin.
+3. Keepalive baseline is VCTL §21: enabled, idle 5 s, interval 2 s, count 3.
+   This never substitutes for the 250 ms control watchdog.
+
+Consume **existing** `Message`, `encode_frame`, `decode_payload`,
+`FrameParser::feed`, `recv_some`, `send_some`, `UniqueFd`, `TxCursor`.
+No raw-struct serialization or private wire model. Parser is per TCP connection;
+callback is synchronous, prompt, nonthrowing. It handles arbitrary TCP splits
+and coalescing, not semantic authorization. `finish_on_eof()` detects truncation;
+never resynchronize bad magic/version/oversize by scanning/resetting a live stream.
+
+Bound RX bytes/frames/syscalls and backend/TX work per turn; initial proposed
+budget is at most 4 socket calls per direction and 1024 RX bytes per call, with
+timer checks between frame dispatches. These are implementation choices to test,
+not protocol constants. A callback after fatal retirement must do nothing even
+if `feed()` still emits further frames from that bounded chunk. No decoded-frame
+FIFO is needed. Backend service/event draining is also bounded (contract §4).
+The inter-frame turns in §5 run inside the synchronous dispatch path, not only
+after `FrameParser::feed()` returns; multiple callbacks from one TCP chunk must
+not bypass them. Bound the input chunk and the work per callback together.
+
+Use `steady_clock` and nearest actual deadline for connect/auth, active control
+freshness, TX progress, backend progress and 100 ms telemetry. Recheck time
+before each semantic action and backend acceptance, and after bounded I/O work;
+continuous readability must not starve timers. `WouldBlock` waits for readiness;
+`Interrupted` consumes a bounded attempt. `Closed`, fatal error, POLLNVAL or
+definitive HUP/ERR invokes transport-loss SAFE before further normal dispatch.
+Do not actuate buffered controls after definitive loss is known. Broken writes
+must not raise process-wide SIGPIPE (`send_some` already uses MSG_NOSIGNAL).
+
+## 4. Peer lifecycle and sequence observation
+
+- Initial OFFLINE means authenticated waiting, not permission to control.
+  `PEER_STATUS(ONLINE)` means application-active, including Server receipt-barrier
+  retirement rules. On the first ONLINE or OFFLINE→ONLINE, call
+  `VehicleSafety::peer_online()`, issue a fresh backend SAFE fence, and emit one
+  **fresh current** status; do not infer movement. Repeated ONLINE must not
+  reset sequence/correlation or arm.
+- OFFLINE calls `peer_offline()` and immediately requests backend SAFE; discard
+  backend latest-pending normal control and unsent telemetry, pause periodic
+  telemetry, retain meaningful SAFE reasons from the existing core. No offline
+  control queue/replay. Preserve already-partial TX framing or close the socket.
+- Core observes one greatest positive command sequence shared across control,
+  STOP and UNSTOP. Agent validates auth/direction/values first, then delegates
+  sequence/safety decisions; do not introduce a competing seq=1 requirement.
+  Server authoritatively checks first Controller command=1. A Vehicle-only
+  reconnect may first see continued seq 53; it must accept that observation.
+- A genuine observed OFFLINE→ONLINE Controller boundary resets core observation
+  and `last_applied_control_seq` to 0 via `peer_online()`. Backend old work must
+  already be fenced by SAFE. A live Controller counter does not restart on
+  Vehicle-only reconnect. TCP reconnect starts Agent telemetry sequence at 1;
+  a Controller-only boundary does **not** reset that Vehicle-session counter.
+- Prefer one VehicleSafety object for the Agent process lifetime, including
+  `transport_lost()` across reconnect, so epoch does not restart accidentally.
+  Reconstruct it only after destroying/draining the backend incarnation; never
+  accept an old callback whose `(sequence, epoch)` happens to match a new object.
+
+## 5. Incoming commands and existing safety core
+
+Follow VCTL §24 order: framing, known type/exact length, phase, direction,
+enums/values, sequence, peer availability, safety/backend state. Accept only
+Server-auth-flow messages before auth; afterward expect PeerStatus, ControlState,
+Stop, Unstop and Server Error. Validate all raw u8 codes; codec does not do this.
+Agent trusts routed identity only on its configured Server connection. A shutdown
+STOP exception is valid only on that Server-origin path as `(seq=0, reason=2)`;
+a reason byte by itself never authenticates a client.
+
+Proposed client rejection policy: malformed framing/EOF, illegal Server direction,
+bad enum/range, stale ordinary control or impossible lifecycle from Server →
+local diagnostic, immediate SAFE and close; no receipt and no freshness refresh.
+Do **not** send a new Agent-origin generic ERROR (matrix lists Server as sender).
+This does not change Server's recoverable ERROR policy. A correctly sourced stale
+STOP is the safety exception; a well-formed active UNSTOP receives the core's
+correlated negative result rather than fabricated success. Valid Server ERROR is
+displayed; flow-desynchronization or inability to maintain correlation closes
+safely, never authorizes movement.
+
+### CONTROL_STATE
+
+1. At complete semantic receipt time `now`, enforce overdue timers, dispatch
+   `safety.control(input, now)` exactly once. Core range/positive monotonic checks
+   remain authoritative integration inputs. If it returns `receipt=false`, reject
+   safely as above; do not clamp invalid axes.
+2. If `receipt=true`, immediately enqueue **one**
+   `ControlReceived{input.control_seq}` as a required event, ahead of unsent
+   ordinary telemetry. Receipt means network/application validation only, even
+   when SAFE_LOCKED, backend faulty or not ready. Failure to enqueue fails the
+   connection and requests SAFE; do not submit a backend command afterward.
+3. Only a returned `ControlDecision.command` permits normal submission. Submit
+   its exact `{sequence, throttle, steering, epoch}` through the backend contract;
+   perform the bounded inter-frame turn below, never wait/spin for acceptance.
+   Core retains only the newest candidate. Locked/fault-period controls must
+   never be saved for later backend replay, even though receipts are sent.
+4. Accepted events call `backend_accepted(sequence, epoch, actual_now)` only after
+   adapter-incarnation/fence validation. Only a true result advances core applied
+   correlation/mode; not a queueing return value, receipt TX or UNSTOP result.
+   Handle superseded genuine acceptance explicitly per backend §8 R1, not by
+   silently claiming the older command never became active.
+
+### Bounded inter-frame backend turn (initial simulator proposal)
+
+For two consecutive complete CONTROL_STATE callbacks, the proposed order is:
+validate/control(n) → enqueue receipt(n) → submit candidate(n), if any →
+`service(actual_now)` → drain relevant events within the backend event budget →
+validate/control(n+1). This also applies when both frames are supplied in a
+single `feed()` call. Do not dispatch both controls and only then service the
+backend: that overwrites the core's pending candidate before acceptance(n).
+Process already-pending backend events/deadlines before a normal control action
+as well. A STOP action itself takes precedence over accepting old normal work.
+
+`submit_control()` returning Queued does not advance applied correlation. During
+the inter-frame turn, only a genuine Accepted event matching the live candidate's
+sequence, epoch, axes and backend incarnation may call `backend_accepted()`;
+only a true return advances the core. Recheck actual monotonic time first.
+If the first control has no eligible candidate (locked/faulted), receipt it but
+do not fabricate acceptance. Inter-frame work may make immediate simulator
+progress; it must never block network receipt on a future device ACK. The receipt
+is enqueued before that work, not held until it succeeds; enqueue is not proof
+the Server has received the bytes.
+
+Use one bounded service call and an event drain (at most 16 events plus reserved
+fault per turn), not a loop until acceptance/SAFE appears. If relevant work cannot
+be resolved within this bounded simulator turn, fail-safe rather than allowing a
+later candidate to hide a genuine inconsistent acceptance. Old-episode events
+already invalidated by confirmed SAFE are discarded for correlation; a genuine
+superseded/newly active stale setpoint, wrong axes/token or inconsistent live
+acceptance instead causes `backend_fault()`, invalidation of pending work and a
+new backend SAFE request. Neither path restores old motion. This conservative
+proposal does not solve arbitrary delayed ESP32 ACKs (backend §8 R1(a)).
+
+### STOP, UNSTOP and required results
+
+- A valid STOP calls `stop()` immediately, including stale/duplicate positive
+  Controller STOP. Highest observed sequence must not decrease. Request SAFE
+  and clear adapter pending controls **in the same dispatch**, even if the
+  visible SAFE status did not change. Core has no automatic backend side effect.
+- Only deliberate routed UNSTOP while authenticated and peer-active is eligible.
+  Verify confirmed SAFE/readiness as specified below, then call
+  `unstop(input, now)` after deadline/backend-event handling; enqueue exactly
+  one `UnstopResult{input.command_seq, static_cast<uint8_t>(arm_result)}` using
+  existing ArmResult 0..4 mapping. No wait for backend control acceptance.
+  This may report BACKEND_FAULT, NOT_READY, INVALID_STATE or STALE_SEQUENCE.
+- OK is internal SAFE_ARMED only: no setpoint, no auto replay, no reason rewrite.
+  A **newer** ControlState after UNSTOP and current acceptance are required.
+  Controller is separately responsible for new human input after matching OK;
+  Agent cannot prove human input age from v0.4 fields.
+- Results are non-coalescible and echoed, not invented before a request, cached
+  across reconnect, or confused with CONTROL_RECEIVED. Keep connection/lifecycle
+  metadata with queued events; preserve ordered results for requests already
+  received on a live TCP stream, including a result canceled by a later STOP.
+  Server owns exact originating Controller/Vehicle generations and late-result
+  cancellation. Agent has no wire Controller-generation field to fabricate.
+  Do not discard a required result just because Controller OFFLINE arrives;
+  Server may consume it as canceled, or retire this socket. On own TCP loss all
+  its queued bytes retire. A following STOP always locks, regardless of prior OK.
+
+### Consecutive STOP then UNSTOP (including one receive buffer)
+
+1. Dispatch STOP in stream order: call `safety.stop()` immediately, drop retained
+   normal candidate/pending work, and issue the next backend SAFE fence in that
+   same callback. Do not postpone locking until end-of-chunk backend servicing.
+   The simulator's `request_safe()` immediately makes its logical active axes
+   zero and invalidates old work, but that return alone is **not SafeApplied**.
+2. Before the following UNSTOP can call the success-capable `safety.unstop()`,
+   perform a bounded service/event turn, even if both messages were already
+   completely parsed from one `recv()`. Verify a consumed SafeApplied for the
+   **latest requested fence in this backend incarnation**, and a coherent
+   snapshot: `last_safe_request_id` equals that fence, `safe_pending=false`,
+   `applied_known=true`, no active control, axes zero, `ready=true`,
+   `faulted=false`. Old fence confirmations/Ready alone are insufficient. A newer
+   SAFE request invalidates the previous confirmation. No waiting/spinning,
+   postponing UNSTOP for replay, or inventing a second arm latch.
+3. On that verified normal simulator path, call the existing `unstop()` exactly
+   once and echo its ArmResult. A newer sequence may return OK/SAFE_ARMED;
+   backend remains neutral and wire status retains EXPLICIT_STOP. An obsolete
+   UNSTOP still returns STALE_SEQUENCE; existing backend-fault/unready/invalid
+   state mappings remain unchanged. STOP never lowers the watermark, and no
+   STOP/UNSTOP consumes an applied-control correlation.
+4. **Proposed fail-closed exception:** if SAFE confirmation/readiness cannot be
+   established in the bounded turn for a running simulator, register a local
+   backend integration fault with `safety.backend_fault()` first, then
+   `set_backend_ready(false)`, clear pending normal work and request a new SAFE
+   fence with `SafeCause::BackendFault` (backend fault/recovery latch per §5 of
+   the backend contract). Now call `unstop()` exactly once and echo the actual
+   result: a fresh, peer-active sequence is consumed and returns BACKEND_FAULT (1), an old sequence
+   returns STALE_SEQUENCE (4), never OK. A genuinely unready initial backend
+   with no runtime confirmation failure uses its existing NOT_READY (2) path.
+   Do not arm and then rewrite an OK result to a negative code.
+5. Missing-confirmation fault persists until backend recovery plus verified
+   neutral/latest-fence readiness; SafeApplied alone cannot silently clear it.
+   Recovery never retries that UNSTOP or restores movement. A fresh deliberate
+   higher-sequence UNSTOP and a new control remain necessary.
+
+This gate protects a **possible new arming transition**, not a replacement for
+core negative-result checks. After the pre-dispatch tick/event turn, an already
+armed healthy core still returns INVALID_STATE (3) for a fresh repeated UNSTOP,
+or STALE_SEQUENCE for an old one; a known active setpoint alone is not a reason
+to invent a backend fault. Initially unready/faulted core likewise uses its
+existing negatives. Use the same checked `now` for the immediate core call so
+its internal tick cannot open a previously unchecked rearming opportunity.
+
+The normal STOP→UNSTOP path preserves the STOP reason without toggling readiness
+for an ordinary short SAFE turn. The exception deliberately changes it to the
+meaningful BACKEND_FAULT reason and needs both owners' approval. **Exact blocker
+for non-faulting pending-SAFE rejection:** the core cannot consume a new UNSTOP
+as NOT_READY while leaving its prior meaningful reason intact: readiness=false
+calls `enter_safe(WAITING_FOR_CONTROL)` unless faulted, while readiness=true can
+return OK without knowing a SAFE fence. No public API change or hidden Agent
+sequence/arming state machine is authorized to bridge this. Such delayed-SAFE
+behavior is deferred; see backend §8 R2(a)–(c).
+
+### Watchdog, loss, readiness and faults
+
+Call `tick(now)` during bounded loop work and before backend-event processing.
+Freshness is from complete **valid network receipt**, not backend ACK or TCP
+readability. Once a post-UNSTOP eligible control starts an episode, elapsed time
+`>=250 ms` forces SAFE_LOCKED and backend SAFE immediately; keep otherwise
+healthy TCP connected. New receipt at/after expiry cannot rescue the expired
+episode. Core ends the episode on STOP/offline/fault/timeout, so later ticks do
+not overwrite that meaningful reason. Valid locked controls remain receipted
+without starting another episode.
+
+EOF, fatal socket error, invalid framing, local retirement or definitive Server
+TCP loss calls `transport_lost()` and backend SAFE immediately, **without**
+waiting for a STOP, PEER_STATUS or 250 ms. Parser/TX/telemetry and auth retire;
+backend progress needed to finish SAFE may continue during reconnect backoff.
+
+Fault event or failed control submission calls `backend_fault()`, cancels pending
+normal work, requests SAFE, and emits SAFE/BACKEND_FAULT when peer-active.
+Continue valid network receipts while faulted. Recovery calls
+`backend_recovered()` and `set_backend_ready(true)` only after backend recovery
+and confirmed neutral readiness; neither arms, clears the meaningful SAFE reason
+or replays controls. Initialization uses backend-ready=false until ready. For
+initial simulation, runtime readiness loss/missing SAFE confirmation follows the
+explicit fault proposal above; non-faulting delayed SAFE and unknown device
+telemetry still require later decisions in backend §8 R2/R3.
+Every safety-causing action must request backend SAFE, including SAFE induced
+inside `control()`, `unstop()` or `backend_accepted()` by their internal `tick()`.
+Pre-tick plus explicit tracking of adapter work avoids relying only on status
+changes (armed state and epoch changes are not all visible in wire status).
+
+## 6. Status, telemetry and bounded TX
+
+`safety.status()` is the source of wire SAFE/CONTROLLED and reason. No unconditional
+post-auth status while Controller absent. Emit current status once on activation,
+then on each mode/reason change; not a 10 Hz status stream. Keep meaningful SAFE
+reason through arming/submission until current accepted command permits CONTROLLED.
+
+While pair-active, sample every **100 ms**, including SAFE/fault periods. Build
+`Telemetry{telemetry_seq, safety.last_applied_control_seq(), applied_throttle,
+applied_steering}` with coherent backend-confirmed logical setpoint per backend
+§6/§8 R3. Do not substitute receipt seq, STOP seq or UNSTOP seq. SAFE does not
+reset the last accepted control correlation; a new Controller lifecycle does.
+No sensors/world model/physical velocity claim. First telemetry seq=1 per Vehicle
+auth session, strictly increases with permitted gaps; reserve 0 and never wrap.
+Before exhaustion retire safely/re-authenticate. Do not burst missed ticks; keep
+one latest snapshot and advance schedule past missed ticks. Pause while offline;
+drop unsent old snapshots across boundaries, never replay them on activation.
+Before each sample, process relevant backend events and verify a known coherent
+applied snapshot. If `applied_known=false` remains after the bounded simulator
+turn, do not encode placeholder zero axes, an old desired setpoint, or a new
+accepted sequence. Treat it as a simulator integration fault, request SAFE and
+publish SAFE/BACKEND_FAULT when deliverable. Allow one further bounded SAFE
+service/event turn after that fault/request, not an unbounded recovery wait.
+If known truth is still not established, discard unsent telemetry and retire TCP
+safely rather than invent a 10 Hz stream. Finish a previously valid partial
+sample or close; never splice/rewrite it into guessed zeros. This is a proposed
+exceptional fail-closed path,
+not normal v0.4 unknown-state telemetry support. Delayed physical-state policy
+remains deferred under backend §8 R3; no unknown wire sentinel is introduced.
+
+TX inventory: one `TxCursor`, at most **16 queued required events**, one latest
+unsent telemetry slot. Current frame and snapshot slot are excluded from the 16.
+AUTH_RESPONSE, CONTROL_RECEIVED, UNSTOP_RESULT and VEHICLE_STATUS are required,
+non-coalescible events. Preserve their causal FIFO order; required events outrank
+ordinary unsent telemetry. Offset-zero selected telemetry is replaceable;
+once any byte was sent finish that frame or close, never splice it. Receipt/result
+does not wait for mechanical progress. Required overflow → immediate local SAFE
+and connection failure, not silent dropping. TX no-positive-progress **1000 ms**
+with unsent current bytes fails the connection; positive bytes reset the timer.
+This is not an absolute frame-age/physical-stop guarantee.
+
+## 7. Minimal later acceptance gate — NOT RUN in I-02
+
+All A-tests below require later runnable tests, exact SHA/commands/exit codes and
+observable logs. A1–A8 require actual CLI+canonical Server+Agent+Simulated Backend
+where applicable, no replacement Vehicle mock. Deterministic clock/I/O/backend
+test adapters supplement but do not replace that process integration.
+
+| ID | Required later scenario and assertion |
+|---|---|
+| A1 | Strict build; real HMAC auth both connection orders; initial OFFLINE then ONLINE; fresh activation status, no movement or control before deliberate UNSTOP and new CLI input |
+| A2 | UNSTOP echo/OK only arms; new setpoint and continued 20 Hz publication reach real backend; receipt logged before backend acceptance; first/current accepted seq and axes appear in 100 ms telemetry, not claimed motion |
+| A3 | User/idle STOP immediately locks and neutralizes backend; post-STOP valid controls still get receipts but no submission; stale STOP remains safe; new UNSTOP plus new input required |
+| A4 | Suppress control publication with TCP healthy; fake-clock boundaries 249/250/251 ms plus live elapsed observation; SAFE at >=250 ms, connection retained, no auto-resume |
+| A5 | Controller disconnect/replacement: OFFLINE safe, pause telemetry, new ONLINE fresh status and applied seq0, seq1 allowed; Server retiring receipt barrier respected |
+| A6 | Kill/close Server: Agent definitive loss causes immediate local SAFE without waiting 250 ms; reconnect authenticates locked; Vehicle-only reconnect allows continued Controller sequences and resets Vehicle telemetry counter |
+| A7 | Backend unready/fault/recovery: valid controls still receipted; correlated NOT_READY/BACKEND_FAULT; no fault-period replay; old/superseded/wrong-epoch ACKs never unlock; recovery requires new deliberate UNSTOP/control |
+| A8 | Shutdown/SIGTERM requests SAFE, bounded backend drain, resources close once; simulated neutral confirmation observed; no hardware-safety inference |
+| A9 | Agent-focused deterministic negatives: malformed/split/coalesced/truncated/wrong-direction/range/enum/sequence traffic; no invalid freshness/receipt; valid stale STOP exception |
+| A10 | Agent-focused forced partial TX, EAGAIN/EINTR/EPIPE; current+16/17th, receipt/result ahead of unsent telemetry, 999/1000 ms progress timer, bounded RX/backend flood and deadlines; no partial splice/busy-loop |
+| A11 | Backend-focused delayed/superseded acceptance, safe fence, recovery, teardown/incarnation and repeated seq/epoch values; truthful snapshot or fail-safe policy; R1–R3 choices tested before approval of delayed physical backend |
+| A12 | Delayed pre-fault UNSTOP arriving after recovery: exercise/document v0.4 residual risk (no rearm token/time-of-origin proof), never claim production functional safety |
+
+### Precise future ordering scenarios — NOT IMPLEMENTED / NOT RUN
+
+The O-scenarios refine A-tests, not additional claims of executed coverage. Use
+deterministic parser/backend adapters and an ordered action trace with a fake
+clock; no sleeps/TCP batching assumptions. Keep the live A1–A8 gate separate.
+
+| ID / setup | Required deterministic observations |
+|---|---|
+| O1 / A2,A9,A11: ready, peer-active, armed core; feed concatenated control(20,10,0) and control(21,20,0) in **one** parser call, clock before expiry | receipt20 enqueued before submit20; Queued alone leaves last_applied unchanged; service produces Accepted20, processed/true backend_accepted before `control(21)`; then receipt21/submit21/service/Accepted21. Final correlation21, axes(20,0); no artificial supersession fault or fabricated acceptance. Repeat locked: two receipts, zero normal submits/Accepted, correlation unchanged. This direct Agent robustness fixture is not evidence the compliant Server may bypass its one-control receipt barrier; ordinary live Server cannot forward the second control before receipt20. |
+| O2 / A3,A11: controlled seq20; feed STOP(22,USER_REQUEST) then UNSTOP(23) in one parser call | stop22 locks before any service of old normal work; request_safe fenceF immediately zeros simulator and invalidates pending normal work; service/drain SafeApplied(F) and coherent ready neutral snapshot precede unstop23; result23 OK only arms, status SAFE/EXPLICIT_STOP, axes0, last_applied remains20. No normal submit until new control24 and matching acceptance. Variant UNSTOP(22) returns STALE_SEQUENCE and remains locked; stale STOP still cannot lower prior watermark. |
+| O3 / A7,A11: same as O2, but hold matching SafeApplied or keep safe_pending=true through bounded pre-UNSTOP turn; also try an old-fence event or Ready without SafeApplied | zero successful arming, no submit/spin/deferred retry. Proposed exception calls backend_fault before set_backend_ready(false), requests a new SAFE fence, then unstop23 returns actual BACKEND_FAULT; stale unstop22 returns STALE_SEQUENCE. Later SafeApplied alone cannot clear fault or arm. Recover with current fence+neutral readiness, then same23 is stale; new deliberate unstop24 can arm only after recovery. Initial never-ready case separately returns NOT_READY using core's existing path. |
+| O4 / A7,A11: inject ACK20 after STOP fenced its episode; separately arrange candidate21 then genuine same-epoch acceptance20 or mismatched live axes/token | retired ACK20 cannot change applied seq/mode or release work; a mere old event after confirmed SAFE is ignored. A genuine superseded/inconsistent live acceptance causes fault+SAFE and clears pending21; neither acceptance is relabeled/replayed, no CONTROLLED resurrection. Acknowledgment at/after freshness expiry cannot rescue the old episode. |
+| O5 / A11: telemetry tick with snapshot.applied_known=false, even if numeric axes are0 and core getters are0 | no new telemetry or accepted-correlation advance from those zeros; fault+SAFE, required fault status when deliverable. If bounded SAFE progress restores coherent known neutral, future telemetry uses that truth without automatic rearm; if still unknown, drop unsent telemetry and retire TCP with no fabricated sample. No test may declare physical unknown-state handling solved or add a wire sentinel. |
+
+## 8. Contract-to-code traceability
+
+Paths/line ranges refer to recorded base; these are source consistency references,
+not runtime evidence. `VS` below means `src/vehicle/vehicle_safety.cpp`;
+`UT` means `tests/test_vehicle_safety.cpp`; backend details are in companion §2–8.
+
+| Required behavior / authority | Existing implementation/input | Proposed Agent responsibility | Proposed backend responsibility | Later tests |
+|---|---|---|---|---|
+| Shared codec/parser/nonblocking I/O; VCTL §§22–25 | `include/vctl/*.hpp`; `src/common/`; transport SIGPIPE suppression | Per-connection ownership, semantic validation, bounded poll work | Never block loop | A1,A9,A10 |
+| Auth/DIC CLI; VCTL §§6–7,11 | `src/server/auth/auth.*` private helpers; no client runtime/vehicle target | Canonical ID/HMAC, deadlines, agreed CLI, no secrets | Initialize SAFE before network | A1,A8,A9 |
+| ONLINE/OFFLINE/session; §§12–13 | VS37–66; UT98–118; Server `activate`/`cleanup` | Call core on actual boundaries, no seq1 assumption on Vehicle reconnect | Fence/drop old work | A5,A6,A11 |
+| Shared command sequences/STOP exception | VS68–109,114–131; UT54–68 | Validate source before safety delegation; no duplicate sequence allocator | Preserve token, no wire counters | A3,A5,A9 |
+| Immediate network receipt; §§8.6,14–15 | VS76–95; UT19–45; Server `handle_vehicle` receipt gate | Enqueue receipt before backend wait, including locked/fault | Submission != acceptance | A2,A3,A7,A10 |
+| UNSTOP result and no automatic movement | VS114–131; UT33–45,70–87; Server transaction correlation | Echo result, required ordered event, fresh post-arm control | No autonomous rearm/replay | A1–A3,A7,A12 |
+| Acceptance/current seq+epoch; §18 | VS134–151; UT62–68,90–103 | Check backend incarnation; call exact API; R1 review | Honest Accepted events, bounded in-flight/latest | A2,A7,A11 |
+| Per-complete-frame acceptance ordering | VS92–94,139–150; synchronous `FrameParser::feed` callbacks; no integrated loop yet | Bounded service/event processing between controls even in one feed, receipt first | Queued is not acceptance; service emits real events | O1,O4 |
+| STOP→UNSTOP confirmed SAFE gate | VS100–131,155–169; UT54–87,120–126; no SAFE-fence input to core | Verify latest-fence neutral readiness before possible OK; proposed existing fault path on missing confirmation, no parallel latch | Immediate simulator logical SAFE; service delivers SafeApplied | O2,O3 |
+| SAFE actuation/epoch fencing | VS22–33 resets core only; no backend calls or epoch getter | Explicit SAFE side effect even if unchanged status; R4 adapter mapping | SAFE overrides pending normal work, confirmation/failure | A3–A8,A11 |
+| 250 ms freshness with healthy TCP retained | VS174–178 and internal tick callers; UT46–52 | Monotonic scheduler/pre-tick, keep socket, request SAFE | Independently service SAFE | A4,A10 |
+| Immediate own Server loss | VS63–66; UT98–103 | Detect EOF/error, call transport_lost now | Immediate SAFE attempt, no TCP dependency | A6,A8 |
+| Backend readiness/fault/recovery | VS155–169; UT70–87,120–126 | Convert events; preserve lock; R2/R3 review | Ready only on known health/neutral, no replay | A7,A11 |
+| Event status, applied state, 100 ms telemetry | VS181–184; getters in `.hpp:67–74`; no publisher | Fresh activation + event status, seq scope, coherent samples; R3 review | Logical active snapshot, not measured motion | A1,A2,A5–A7 |
+| Unknown applied state exceptional path | VS22–33 zeros core before backend confirmation; VCTL §8.8 has no unknown bit | Never encode unconfirmed zeros; proposed simulator fault/SAFE then retirement if still unknown | applied_known and actual SAFE confirmation, no guessed snapshot | O5 |
+| TX bounded events/partial/priority | `TxCursor`; Server scheduler is reference, not Agent implementation | Current+16+latest, receipt/result priority, 1000 ms progress timer | Separate bounded backend queue/fault latch | A9–A11 |
+| Genuine one-pair E2E | No Agent/backend implementation; I-01 blocker | Supply real runtime after approvals | Real logical setpoint/SAFE implementation | A1–A8, NOT RUN |
+
+## 9. Review gate and explicitly deferred work
+
+Both owners must review/approve the companion concrete interface, R1–R4 decisions,
+CLI defaults, failure/telemetry policy and acceptance plan **before** dependent
+implementation. ChatGPT review is also requested. There is no approval by silence.
+Unresolved choices remain proposals; do not edit the locked authorities to hide
+them. No current source behavior is changed by these documents.
+Recommended initial scope remains **R1(a), R2(a), R3(a) and R4** in backend §8,
+including the explicit bounded/fail-closed simulator exceptions above. These are
+proposals pending both owners' approval, not proof of physical-backend support.
+The shared approval checklist in backend §8 includes O1–O5 and the exact
+non-faulting pending-SAFE API blocker; it remains unchecked.
+
+Deferred: Agent/backend/Controller production implementation and build targets;
+Controller branch repairs/integration; shared-header/auth-helper changes;
+ESP32 serial bytes, bench ACK timeout, watchdog/device-reset proof and hardware;
+graphical simulator, world physics, visualizer, multi-pair Agent load gate,
+cross-VM deployment, TLS/production security and safety certification. Minimal
+Simulated Backend does **not** require graphics/world/visualizer. All Agent/backend
+runtime and real E2E acceptance tests remain **NOT TESTED** in I-02.
