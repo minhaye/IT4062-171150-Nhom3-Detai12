@@ -41,6 +41,10 @@ Backend simulation và backend ESP32 sử dụng **cùng interface do nhóm th�
 include/vctl/       Protocol, FrameParser, Transport API (khai báo đã chốt)
 src/common/        Protocol / Transport dùng chung
 src/server/        Server, auth, pair registry, routing
+  auth/            auth.*, credentials.*
+  pairing/         pair_registry.*
+  control/         application_guard.*, control_gate.*
+  runtime/         main.cpp, auth_listener.cpp, routing_listener.cpp
 src/controller/    Controller CLI
 src/vehicle/       Vehicle Agent + VehicleSafety
 src/backends/      Simulated Backend, ESP32 Backend

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "server/credentials.hpp"
+#include "server/auth/credentials.hpp"
 
 #include <cstdint>
 #include <map>
@@ -16,6 +16,7 @@ struct PairPresence {
     std::optional<ConnectionGeneration> controller;
     std::optional<ConnectionGeneration> vehicle;
 
+    // Kiểm tra cả Controller và Vehicle đều có phiên xác thực đang giữ ô.
     bool both_authenticated() const noexcept {
         return controller.has_value() && vehicle.has_value();
     }
@@ -25,6 +26,7 @@ struct PairPresence {
 // nên KHÔNG đánh dấu application-active hoặc phát PEER_STATUS(ONLINE).
 class PairRegistry {
 public:
+    // Khởi tạo các cặp rỗng và giữ tham chiếu đến cấu hình xác thực.
     explicit PairRegistry(const CredentialMap& credentials);
 
     // Chỉ nhận client ID có trong config, generation khác 0, role chưa bị chiếm.

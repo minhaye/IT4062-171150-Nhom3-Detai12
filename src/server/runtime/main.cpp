@@ -22,8 +22,10 @@
 namespace {
 volatile std::sig_atomic_t stop_requested = 0;
 
+// Ghi nhận yêu cầu dừng để vòng lặp chính thoát ngoài trình xử lý tín hiệu.
 void on_signal(int) { stop_requested = 1; }
 
+// Bật TCP keepalive với mốc nhàn rỗi 5 giây, chu kỳ 2 giây và 3 lần thử.
 void enable_keepalive(int fd) {
     const int enable = 1;
     const int idle = 5;
@@ -39,9 +41,11 @@ struct Peer {
     vctl::net::UniqueFd socket;
     vctl::protocol::FrameParser parser;
     bool closing = false;
+    // Nhận quyền sở hữu socket cho một kết nối có bộ phân tích riêng.
     explicit Peer(int fd) : socket(fd) {}
 };
 
+// Đọc toàn bộ chuỗi thành cổng 0–65535; chỉ ghi đầu ra khi hợp lệ.
 bool parse_port(const std::string& text, std::uint16_t& port) {
     try {
         std::size_t end = 0;
@@ -97,6 +101,8 @@ void receive_peer(Peer& peer) {
     }
 }
 
+// Chạy listener M1 không chặn để quan sát khung, cô lập lỗi từng kết nối.
+// Trả mã thoát khi dừng hoặc lỗi khởi tạo/I/O; không xác thực hay điều khiển xe.
 int run(const std::string& listen_ip, std::uint16_t port) {
     vctl::net::UniqueFd listener(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
     if (!listener) { std::perror("socket"); return 1; }
@@ -170,6 +176,7 @@ int run(const std::string& listen_ip, std::uint16_t port) {
 }
 } // namespace
 
+// Đọc địa chỉ/cổng, đăng ký tín hiệu dừng và khởi chạy listener thử nghiệm M1.
 int main(int argc, char** argv) {
     std::string ip = "127.0.0.1";
     std::uint16_t port = 9000;

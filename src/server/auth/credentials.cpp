@@ -1,4 +1,4 @@
-#include "server/credentials.hpp"
+#include "server/auth/credentials.hpp"
 
 #include <sys/stat.h>
 
@@ -11,6 +11,7 @@
 namespace vctl::server {
 namespace {
 
+// Đổi một ký tự hex thành giá trị 0–15; trả -1 nếu không hợp lệ.
 int hex_value(char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
@@ -18,6 +19,7 @@ int hex_value(char c) {
     return -1;
 }
 
+// Giải mã khóa hex dài 32–128 byte; trả false nếu độ dài hoặc ký tự sai.
 bool parse_hex(const std::string& text, auth::Secret& out) {
     // Tối thiểu 32 byte PSK thử nghiệm; tối đa 128 byte để chặn cấp phát không giới hạn.
     if (text.size() < 64 || text.size() > 256 || text.size() % 2 != 0) return false;
@@ -34,6 +36,7 @@ bool parse_hex(const std::string& text, auth::Secret& out) {
     return true;
 }
 
+// Kiểm tra ID cặp dài 1–32 ký tự và chỉ chứa chữ, số, gạch dưới, gạch nối, dấu chấm.
 bool valid_pair_id(std::string_view pair) {
     if (pair.empty() || pair.size() > 32) return false;
     for (const char c : pair) {
@@ -45,6 +48,8 @@ bool valid_pair_id(std::string_view pair) {
 
 } // namespace
 
+// Đọc cấu hình xác thực từ tệp chỉ chủ sở hữu được truy cập, kiểm tra ID và vai trò.
+// Chỉ thay out khi toàn bộ tệp hợp lệ; trả false kèm mô tả lỗi không chứa khóa.
 bool load_credentials(const std::string& path, CredentialMap& out,
                       std::string& error) {
     struct stat info{};
