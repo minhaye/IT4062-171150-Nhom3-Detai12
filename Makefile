@@ -1,4 +1,4 @@
-# M1/M2 transport, auth + M3-A2 receipt gate foundation (chưa routing / pair activation).
+# M1/M2 core + M3-A3 TCP routing prototype.
 .DEFAULT_GOAL := help
 
 CXX ?= g++
@@ -11,16 +11,18 @@ COMMON := src/common/protocol.cpp src/common/frame_parser.cpp src/common/transpo
 TESTS := test_protocol_metadata test_protocol_encode test_protocol_vectors test_frame_parser test_transport
 TEST_BINS := $(addprefix build/tests/,$(TESTS))
 
-.PHONY: help all server server-auth test test-protocol test-server test-auth test-m3 test-control-gate api-check check-toolchain clean
+.PHONY: help all server server-auth server-routing test test-protocol test-server test-auth test-m3 test-control-gate test-routing api-check check-toolchain clean
 
 help:
-	@printf '%s\n' 'IT4062 Topic 12 - M1/M2 core and M3-A1 waiting authorization' \
+	@printf '%s\n' 'IT4062 Topic 12 - M1/M2 core and M3 routing prototype' \
 	  'make all            Build available executables and tests' \
 	  'make server         Build M1 test-only listener (NO auth/routing)' \
 	  'make server-auth    Build M2-C presence listener (NO routing)' \
+	  'make server-routing Build M3-A3 TCP router (NO hardware)' \
 	  'make test-protocol  Run codec/framing/socket primitive tests' \
 	  'make test-server    Run M1 listener isolation integration test' \
 	  'make test-auth      Run M2-A/B/C authentication and registry tests' \
+	  'make test-routing  Run M3-A3 routing integration test' \
 	  'make test           Run all implemented tests' \
 	  'make api-check      Compile shared header declarations only' \
 	  'make clean          Remove build/ outputs'
@@ -34,11 +36,18 @@ api-check:
 	@$(CXX) $(CPPFLAGS) $(CXXFLAGS) -fsyntax-only tests/api_contract_compile.cpp
 	@printf '%s\n' 'Shared API declarations compile (syntax only).'
 
-all: server server-auth $(TEST_BINS) build/tests/test_auth_crypto build/tests/test_pair_registry build/tests/test_application_guard build/tests/test_control_gate
+all: server server-auth server-routing $(TEST_BINS) build/tests/test_auth_crypto build/tests/test_pair_registry build/tests/test_application_guard build/tests/test_control_gate
 
 server: build/bin/vctl-server
 
 server-auth: build/bin/vctl-auth-server
+
+server-routing: build/bin/vctl-routing-server
+
+# Router riêng giữ nguyên M2 listener và các regression tests cũ.
+build/bin/vctl-routing-server: src/server/routing_listener.cpp src/server/control_gate.cpp src/server/control_gate.hpp src/server/auth.cpp src/server/credentials.cpp src/server/pair_registry.cpp src/server/application_guard.cpp $(COMMON)
+	@mkdir -p build/bin
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) src/server/routing_listener.cpp src/server/control_gate.cpp src/server/auth.cpp src/server/credentials.cpp src/server/pair_registry.cpp src/server/application_guard.cpp $(COMMON) -o $@ -lcrypto
 
 # Build demo riêng, giữ nguyên vctl-server M1 để regression tests không bị đổi.
 build/bin/vctl-auth-server: src/server/auth_listener.cpp src/server/auth.cpp src/server/auth.hpp src/server/credentials.cpp src/server/credentials.hpp src/server/pair_registry.cpp src/server/pair_registry.hpp src/server/application_guard.cpp src/server/application_guard.hpp $(COMMON)
@@ -89,7 +98,10 @@ test-protocol: $(TEST_BINS)
 test-server: server
 	python3 tests/test_listener.py build/bin/vctl-server
 
-test: test-protocol test-server test-auth test-m3
+test-routing: server-routing
+	@python3 tests/test_routing_tcp.py build/bin/vctl-routing-server
+
+test: test-protocol test-server test-auth test-m3 test-routing
 
 clean:
 	@rm -rf build/
