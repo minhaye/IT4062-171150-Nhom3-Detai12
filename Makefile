@@ -1,4 +1,4 @@
-# M1/M2 transport, auth + M3-A1 WAITING policy (chưa routing / pair activation).
+# M1/M2 transport, auth + M3-A2 receipt gate foundation (chưa routing / pair activation).
 .DEFAULT_GOAL := help
 
 CXX ?= g++
@@ -11,7 +11,7 @@ COMMON := src/common/protocol.cpp src/common/frame_parser.cpp src/common/transpo
 TESTS := test_protocol_metadata test_protocol_encode test_protocol_vectors test_frame_parser test_transport
 TEST_BINS := $(addprefix build/tests/,$(TESTS))
 
-.PHONY: help all server server-auth test test-protocol test-server test-auth test-m3 api-check check-toolchain clean
+.PHONY: help all server server-auth test test-protocol test-server test-auth test-m3 test-control-gate api-check check-toolchain clean
 
 help:
 	@printf '%s\n' 'IT4062 Topic 12 - M1/M2 core and M3-A1 waiting authorization' \
@@ -34,7 +34,7 @@ api-check:
 	@$(CXX) $(CPPFLAGS) $(CXXFLAGS) -fsyntax-only tests/api_contract_compile.cpp
 	@printf '%s\n' 'Shared API declarations compile (syntax only).'
 
-all: server server-auth $(TEST_BINS) build/tests/test_auth_crypto build/tests/test_pair_registry build/tests/test_application_guard
+all: server server-auth $(TEST_BINS) build/tests/test_auth_crypto build/tests/test_pair_registry build/tests/test_application_guard build/tests/test_control_gate
 
 server: build/bin/vctl-server
 
@@ -66,7 +66,14 @@ build/tests/test_application_guard: tests/test_application_guard.cpp src/server/
 	@mkdir -p build/tests
 	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_application_guard.cpp src/server/application_guard.cpp -o $@
 
-test-m3: build/tests/test_application_guard server-auth
+build/tests/test_control_gate: tests/test_control_gate.cpp src/server/control_gate.cpp src/server/control_gate.hpp
+	@mkdir -p build/tests
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_control_gate.cpp src/server/control_gate.cpp -o $@
+
+test-control-gate: build/tests/test_control_gate
+	@./build/tests/test_control_gate
+
+test-m3: build/tests/test_application_guard server-auth test-control-gate
 	@./build/tests/test_application_guard
 	@python3 tests/test_application_guard_tcp.py build/bin/vctl-auth-server
 
