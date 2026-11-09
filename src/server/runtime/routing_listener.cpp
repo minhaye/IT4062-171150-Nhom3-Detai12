@@ -361,6 +361,10 @@ struct Server {
             if (stop->command_seq == 0 || (stop->reason != 1 && stop->reason != 3)) {
                 error(peer, 2, type); return;
             }
+            // Invalid-first is not stale: no accepted Controller command exists yet.
+            if (state.controller_watermark == 0 && stop->command_seq != 1) {
+                error(peer, 5, type); return;
+            }
             // Một STOP được ủy quyền vẫn có tác dụng dù sequence đã cũ.
             if (check_seq(stop->command_seq)) state.controller_watermark = stop->command_seq;
             state.gate.stop_normal_controls();

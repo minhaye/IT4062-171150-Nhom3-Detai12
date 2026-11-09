@@ -89,6 +89,39 @@ def main():
                 assert read_frame(c2) == (4, b'\x01\x01')
                 assert read_frame(v2) == (4, b'\x01\x01')
 
+                # F03: invalid first positive STOP is not the stale-STOP exception.
+                # It must not reach Vehicle or consume the first command (CONTROL1 below).
+                c1.sendall(stop(99))
+                assert read_frame(c1) == (10, b'\x05\x07')
+                no_frame(v1)
+
+                # A legitimate first STOP1 routes only to its authenticated pair.
+                c2.sendall(stop(1, 3))
+                assert read_frame(v2) == (7, struct.pack('!IB', 1, 3))
+                no_frame(v1)
+                for seq, reason in [(0, 1), (0, 2), (2, 2), (2, 0), (2, 255)]:
+                    c2.sendall(stop(seq, reason))
+                    # Preserve F06's existing error code; this task checks non-acceptance.
+                    assert read_frame(c2) == (10, b'\x02\x07')
+                no_frame(v2)
+                v2.sendall(stop(2))
+                assert read_frame(v2) == (10, b'\x02\x07')
+                with socket.create_connection(('127.0.0.1', port), timeout=2) as unauth:
+                    assert read_frame(unauth)[0] == 1  # AUTH_CHALLENGE
+                    unauth.sendall(stop(1))
+                    assert read_frame(unauth) == (10, b'\x01\x07')
+                    expect_close(unauth)
+                c2.sendall(stop(9))
+                assert read_frame(v2) == (7, struct.pack('!IB', 9, 1))
+                c2.sendall(stop(1))
+                assert read_frame(v2) == (7, struct.pack('!IB', 1, 1))
+                c2.sendall(control(8))
+                assert read_frame(c2) == (10, b'\x05\x05')
+                c2.sendall(unstop(8))
+                assert read_frame(c2) == (10, b'\x05\x0b')
+                no_frame(v2)
+                print('PASS F03 TCP: invalid-first STOP99, first STOP1, stale STOP, watermark, invalid origins/reasons, pair isolation')
+
                 # Đúng pair và đúng thứ tự control + receipt barrier.
                 c1.sendall(control(1, 20, -15))
                 assert read_frame(v1) == (5, struct.pack('!Ihh', 1, 20, -15))
@@ -122,6 +155,10 @@ def main():
                 assert read_frame(v1) == (7, struct.pack('!IB', 5, 1))
                 c1.sendall(stop(2))
                 assert read_frame(v1) == (7, struct.pack('!IB', 2, 1))
+                c1.sendall(control(4))
+                assert read_frame(c1) == (10, b'\x05\x05')
+                c1.sendall(unstop(4))
+                assert read_frame(c1) == (10, b'\x05\x0b')
                 v1.sendall(receipt(4))
                 c1.sendall(control(6))
                 assert read_frame(v1) == (5, struct.pack('!Ihh', 6, 10, -10))
@@ -167,8 +204,8 @@ def main():
                 v1b.sendall(receipt(1))
 
                 # Receipt timeout 500 ms chỉ đóng Vehicle pair2; pair1 sống.
-                c2.sendall(control(1))
-                assert read_frame(v2) == (5, struct.pack('!Ihh', 1, 10, -10))
+                c2.sendall(control(10))
+                assert read_frame(v2) == (5, struct.pack('!Ihh', 10, 10, -10))
                 assert read_frame(c2) == (4, b'\x00\x03')
                 expect_close(v2)
                 c1b.sendall(control(2, 7, 8))
