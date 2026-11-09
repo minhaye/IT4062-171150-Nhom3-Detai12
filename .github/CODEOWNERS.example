@@ -1,0 +1,14 @@
+# Copy to .github/CODEOWNERS ONLY after replacing each placeholder with
+# an actual GitHub username with WRITE access to this repository.
+# Do not commit placeholders as active CODEOWNERS.
+# /src/server/              @MEMBER1_GITHUB
+# /src/vehicle/             @MEMBER1_GITHUB
+# /src/common/              @MEMBER1_GITHUB
+# /src/controller/          @MEMBER2_GITHUB
+# /include/vctl/            @MEMBER1_GITHUB @MEMBER2_GITHUB
+# /docs/PROTOCOL_SPEC_v0.4.md @MEMBER1_GITHUB @MEMBER2_GITHUB
+# /docs/SHARED_API_CONTRACT.md @MEMBER1_GITHUB @MEMBER2_GITHUB
+# /.github/                 @MEMBER1_GITHUB @MEMBER2_GITHUB
+# NOTE: A GitHub CODEOWNERS rule with multiple owners normally requires
+# approval by ANY ONE owner, not both. Require an explicit two-person review
+# procedure for joint contract changes; CODEOWNERS alone is insufficient.
