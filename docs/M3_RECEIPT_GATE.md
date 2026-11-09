@@ -1,5 +1,9 @@
 # M3-A2 — Normal CONTROL_STATE receipt gate (nền tảng scheduler)
 
+**Ghi chú hiện tại:** Nội dung “chưa routing” dưới đây mô tả riêng patch M3-A2.
+Gate hiện đã được tích hợp vào `src/server/runtime/routing_listener.cpp`;
+xem [M3 routing demo](M3_ROUTING_DEMO.md). Listener auth riêng vẫn giữ WAITING.
+
 Đây là patch chuẩn bị cho M3 routing; **chưa bật application-active, chưa phát
 `PEER_STATUS(ONLINE)`, chưa forward control tới Vehicle**.
 
