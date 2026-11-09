@@ -8,6 +8,17 @@ and [DIC-1 §§2,4,8](DEVELOPMENT_INTEGRATION_CONTRACT.md).
 **I-02-R1 revision:** final initial-simulator ordering clarifications only; all
 recommended choices remain proposals pending both owners' approval.
 
+**I-03A scope clarification:** Dev1, as project owner, authorizes independent
+implementation of the networking/authentication subset recorded in
+[Vehicle Agent specification — scoped authorization](VEHICLE_AGENT_SPEC.md#i-03a-scoped-implementation-authorization),
+against base `c4f434f7231417f5165160ca059c8b096e2ed1d9`. Dev2 approval is not a
+prerequisite for I-03A; the earlier joint-approval attribution was inaccurate and
+is withdrawn. This changes scoped development coordination only, not VCTL v0.4,
+public shared APIs, component ownership or the approved technical architecture.
+It authorizes no backend implementation/interface or VehicleSafety integration.
+The proposal status, R1–R4 decisions and unchecked §8 approval gates below remain
+unchanged; network/auth test results cannot establish backend or full E2E readiness.
+
 ## 1. Scope and authority
 
 One Agent-facing C++17 interface serves the first **in-process logical Simulated

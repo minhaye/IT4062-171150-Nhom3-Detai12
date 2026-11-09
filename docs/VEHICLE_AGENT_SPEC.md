@@ -8,6 +8,90 @@ does not implement an Agent, change VehicleSafety, or claim runtime/E2E PASS.
 rearming for initial simulation only; all recommendations still require both
 owners' approval.
 
+### I-03A scoped implementation authorization
+
+**Dev1 project-owner decision:** Dev1 authorizes independent implementation of
+the **I-03A networking/authentication subset**, recorded against merged base
+`c4f434f7231417f5165160ca059c8b096e2ed1d9`. Dev2 approval is **not a prerequisite**
+for this scoped implementation. The earlier joint-approval attribution was
+inaccurate and is withdrawn; no Dev2 approval is asserted.
+
+This is a development-coordination workflow decision limited to reusable Linux
+TCP/connect, shared VCTL framing, Vehicle-side HMAC authentication, peer lifecycle
+observation and their tests. It includes the local connect/auth defaults
+(5000/7000 ms) and Agent-local OpenSSL adapter. It does not change VCTL v0.4,
+public shared APIs, component ownership or the approved technical architecture,
+and does not waive review/change control for changes outside I-03A.
+
+I-03A supplies a separately named **network/auth test harness**, not the future
+`build/bin/vctl-vehicle-agent` or a working `--backend simulated` runtime. The
+harness uses `--host`, `--port`, `--id`, timeout flags and `VCTL_PSK_HEX`; it
+closes on application traffic rather than generating receipts, status, results
+or telemetry. Reconnect may be driven explicitly through the reusable component;
+automatic runtime retry/backoff remains deferred. ONLINE is observed readiness,
+never movement authorization. No VehicleSafety/backend integration is approved.
+
+The overall proposal status, §9 gate and backend approval checklist remain in
+force outside this subset. R1–R4, backend signatures/implementations, safety
+integration, public VCTL interfaces and wire changes are **not authorized by this
+decision**. Backend/safety decisions remain pending, including the proposed
+future reconnect/backoff runtime. This is not whole-contract approval or E2E proof.
+
+I-03A implementation boundary: `src/vehicle/agent_network.*` owns one nonblocking
+socket, shared parser/cursor, phase, connect/auth/TX-progress deadlines and local
+connection/peer-lifecycle incarnations. Its synchronous nonthrowing observer
+receives communication-only events; it must not re-enter/mutate the client or
+block. Authentication has exactly one outgoing frame, so the TX inventory is
+bounded to one AUTH_RESPONSE with no application FIFO. Explicit reconnect clears
+all old RX/TX/auth/lifecycle state. Startup resolution selects the first usable
+IPv4/IPv6 address once (no address failover; DNS itself is outside the bounded
+connect deadline). Keepalive follows VCTL §21. Socket work is bounded to four
+calls/direction and 1024 bytes/RX call; deadlines are rechecked between callbacks.
+Any Server ERROR is validated/reported and closes this subset because it has no
+outgoing application transactions to repair. Future integration must supply the
+existing safety/backend semantics before removing the fail-closed boundary.
+
+#### I-03A interface and integration notes for Dev2
+
+The implemented internal interface is `src/vehicle/agent_network.hpp` in
+`vctl::vehicle`; it is **not** a new public `include/vctl/` API or a backend API.
+Controller development continues to use the existing shared VCTL DTOs/codec.
+
+| Interface | Caller obligation / meaning |
+|---|---|
+| `NetworkConfig` | Owns host, port, client ID and positive connect/auth durations; defaults are 127.0.0.1:9000 and 5000/7000 ms. |
+| `AgentNetwork(config, observer)` | Noncopyable socket owner; observer must outlive the client. Use one owning event-loop thread. |
+| `prepare()` | Validate environment PSK/ID/config, resolve once before a live loop. Returns false on startup failure. DNS is synchronous and outside connect timing. |
+| `connect()` | Begin a fresh nonblocking TCP incarnation after prepare, only while disconnected. False means no live connection was started/retained; inspect phase/failure/events. Never resumes an old auth session. |
+| `poll_once(max_wait_ms)` | One bounded turn; nonnegative caller wait cap is shortened by internal deadlines. Caller must account for any future outer-loop deadlines. |
+| `disconnect()` | Retire connection immediately and emit Requested disconnect; does not invoke VehicleSafety or a backend. Destruction closes silently, without an observer callback. |
+| `phase()`, `failure()`, `incarnation()`, `authenticated()` | Communication diagnostics only. `authenticated()` is true in AuthenticatedWaiting or PeerOnline, neither grants actuation permission. |
+| `NetworkObserver::observe(const NetworkEvent&) noexcept` | Prompt, nonblocking, non-reentrant synchronous observation; do not call back into/mutate the client or retain the borrowed event reference. Copy bounded value data if needed. |
+
+`NetworkEvent` carries kind, connection incarnation, peer lifecycle, current phase,
+failure and raw code/reason. Connected/Challenge/ResponseSent/Authenticated expose
+handshake progress. PeerStatus uses code=peer_state and reason=wire reason;
+ServerError uses code=error_code and reason=related_message_type. Disconnected
+uses failure for local classification and code for an auth rejection, when any.
+Other event code/reason fields default to zero. Peer lifecycle begins at zero,
+increments on first ONLINE or OFFLINE→ONLINE, and is unchanged on repeated ONLINE;
+it resets on TCP retirement/reconnect, so correlate it with connection incarnation.
+No fd, pair selector, movement authority or Controller command counter is exposed.
+
+The configured Server assigns identity role/pair; the client sends no role/pair
+flag. Use a Vehicle identity and its own PSK from an external owner-only DIC-1
+pair file. AUTH_RESULT(OK) precedes PEER_STATUS; initial OFFLINE may precede ONLINE
+even when the peer is present. Neither proves motion readiness. There is no
+application TX or control handler in I-03A: routed control, STOP or UNSTOP closes
+the connection, with no receipt/result/status/telemetry. A real Controller must
+not expect application E2E from this harness. Any future safety/backend integration
+requires its own authorization; the pending backend contract is not made usable
+by this networking interface. Retry/backoff is caller-owned and not implemented
+by the harness; credential rejection must not be retried automatically.
+
+Build dependencies, exact test commands and the implemented harness flags are in
+[Development workflow — I-03A](DEV_WORKFLOW.md#i-03a-networkauth-procedures-for-dev2).
+
 ## 1. Authority, scope and responsibility boundary
 
 Read [VCTL v0.4](PROTOCOL_SPEC_v0.4.md), [shared API contract](SHARED_API_CONTRACT.md)
