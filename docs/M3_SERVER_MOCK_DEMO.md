@@ -11,10 +11,11 @@ không thay thế Vehicle Agent hoặc ESP32.
 make test-routing-mocks   # Kiểm tra tự động, stdout chỉ có PASS/FAIL
 bash scripts/dev/vctl.sh demo-mocks  # 5 bước ngắn; lỗi lưu log trên VM
 make demo-mocks           # Chạy trực tiếp, hiện build output nếu cần
-bash scripts/dev/vctl.sh test  # Regression tất cả test đã có
+bash scripts/dev/vctl.sh test  # Stable regression; không gồm stress backpressure
 ```
 
-Test tự tạo 16 pair IDs và 32 test secrets trong thư mục tạm (owner-only 0600),
+Test tự tạo 16 pair IDs và file chứa 32 test secrets **deterministic, test-only**
+trong thư mục tạm (file owner-only 0600; không phải khóa random/production),
 khởi động `vctl-routing-server` trên `127.0.0.1` với port được chọn động,
 đăng nhập 32 TCP endpoints, sau đó:
 

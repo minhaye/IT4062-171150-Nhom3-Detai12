@@ -1,99 +1,145 @@
-# IT4062 Topic 12 — Vehicle Control (Code Repository)
+# IT4062 Topic 12 — Vehicle Control
 
-Đồ án môn **IT4062 — Lập trình mạng**, Đề 12: **Điều khiển phương tiện mô phỏng**. Đây là repository **source code dùng chung cho nhóm 2 người**; repository Project Workspace riêng giữ tài liệu kiến trúc, roadmap và source-of-truth chính thức.
+Đồ án **IT4062 — Lập trình mạng**, Đề 12: **Điều khiển phương tiện mô phỏng**. Repository này chứa source code và kiểm thử dùng chung cho nhóm 2 người; Project Workspace riêng giữ nguồn thiết kế và roadmap chính thức.
 
-## Trạng thái
+## Bắt đầu nhanh (Linux / WSL / VM Linux)
 
-- **AR1–AR9:** PASS ở mức review thiết kế/tài liệu.
-- **Protocol:** VCTL **v0.4**, `wire_version = 3`, 12 message types.
-- **Milestone tiếp theo:** **M1 — TCP Transport Core**; chưa có chương trình hoặc test runtime được xác nhận.
-- Repo hiện có **shared C++ API declarations** nhưng chưa có codec/parser/transport implementation. Không coi API compilation là M1 PASS.
-
-## Kiến trúc
-
-```text
-Controller CLI  --TCP/VCTL v0.4--  Vehicle Control Server
-                                         |
-                                     TCP/VCTL v0.4
-                                         |
-                                    Vehicle Agent
-                                         |
-                                Vehicle Hardware Interface
-                                  /                    \
-                        Simulated Backend          ESP32 Backend
-                          + World/Map                 | UART/USB serial
-                          + Visualizer               ESP32 + motor/sensors
-```
-
-Backend simulation và backend ESP32 sử dụng **cùng interface do nhóm thống nhất**. VCTL chỉ áp dụng cho Controller ↔ Server ↔ Vehicle Agent; không dùng VCTL TCP trực tiếp giữa Vehicle Agent và ESP32.
-
-## Công nghệ và yêu cầu
-
-- Linux, C++17, `g++`, POSIX sockets, `poll()`, Makefile.
-- Build mục tiêu với `-Wall -Wextra -Wpedantic`, không warning.
-- Protocol framing xử lý TCP như **byte stream**, bao gồm split/coalesced frames và partial I/O.
-- Server sau này phục vụ **ít nhất 16 active pairs / 32 TCP connections** ở bài kiểm thử nghiệm thu.
-- Không dùng networking framework cấp cao cho course core.
-
-## Bố cục code (được bổ sung dần theo milestone)
-
-```text
-include/vctl/       Protocol, FrameParser, Transport API (khai báo đã chốt)
-src/common/        Protocol / Transport dùng chung
-src/server/        Server, auth, pair registry, routing
-  auth/            auth.*, credentials.*
-  pairing/         pair_registry.*
-  control/         application_guard.*, control_gate.*
-  runtime/         main.cpp, auth_listener.cpp, routing_listener.cpp
-src/controller/    Controller CLI
-src/vehicle/       Vehicle Agent + VehicleSafety
-src/backends/      Simulated Backend, ESP32 Backend
-tests/             Unit và integration tests
-docs/              Snapshot đặc tả liên quan implementation
-```
-
-Các file `.gitkeep` còn lại chỉ nhằm giữ thư mục skeleton trong Git; xóa khi thêm source thực tế. **Đã có 3 public API headers và tài liệu contract, nhưng chưa có `.cpp` implementation.**
-
-## Đặc tả và nguồn quyền hạn
-
-`docs/PROTOCOL_SPEC_v0.4.md` là bản sao **nguyên văn** từ `project/PROTOCOL_SPEC.md` đã duyệt AR6–AR9 tại thời điểm bootstrap. Đây là **implementation reference**, không phải nguồn thiết kế độc lập. Mọi thay đổi wire/safety phải được hai người review, cập nhật source-of-truth tại Project Workspace trước, rồi đồng bộ bản sao này; không tự ý sửa protocol ở từng module.
-
-**Quy tắc safety nền tảng:** STOP, UNSTOP và CONTROL_STATE cùng Controller-session sequence; Vehicle có SAFE_LOCKED/SAFE_ARMED/CONTROLLED nội bộ; backend fault từ chối UNSTOP; UNSTOP không tự gây chuyển động; control timeout 250ms; Controller operator-idle mặc định 2000ms; UNSTOP_RESULT timeout 1000ms. Xem chi tiết trong spec, không triển khai theo riêng README.
-
-## Build / Test
-
-Chạy trong Linux/WSL/VM Linux:
+Cần có C++17 (`g++`), GNU Make, Python 3, OpenSSL headers và `libcrypto` (trên Debian/Ubuntu: các gói `g++ make python3 libssl-dev`). Không cần phần cứng để chạy các test hiện có.
 
 ```bash
 make help
 make check-toolchain
-make api-check
+make api-check       # Chỉ kiểm tra cú pháp/kiểu public API
+make all             # Build các executable và C++ unit tests hiện có
+make test            # Stable unit + TCP mock regression
+make demo-mocks      # Demo 5 bước với 16 cặp mock; tự khởi động/dừng Server
 ```
 
-`make` chỉ hiển thị hướng dẫn; `make api-check` kiểm tra **cú pháp và kiểu dữ liệu public API**. Target `make all` và `make test` **cố ý chưa hoạt động** vì M1 chưa implement codec/parser/transport. Đừng diễn giải `make api-check` là runtime test PASS.
+`make` mặc định chỉ hiện hướng dẫn. `make all` không chạy test và không tạo Controller/Vehicle Agent. `make test` không chạy stress test backpressure quan sát. Lệnh và giới hạn chi tiết nằm ở [Development workflow](docs/DEV_WORKFLOW.md).
 
-## Quy trình Git cho nhóm
+## Trạng thái implementation
 
-1. Commit/push skeleton này trên `main`.
-2. Cả hai dùng **shared Protocol/FrameParser/Transport API** đã chốt trong `docs/SHARED_API_CONTRACT.md`; M1 hiện thực hàm và kiểm thử runtime trước khi ứng dụng phụ thuộc sử dụng thực tế.
-3. Mỗi người làm nhánh ngắn từ `main`, ví dụ `feature/transport-core`, `feature/controller-cli`; push và mở Pull Request để review/merge.
-4. Thành viên 1: shared protocol/transport, Server, Vehicle Agent/VehicleSafety, ESP32 backend và tích hợp.
-5. Thành viên 2: Controller CLI, Simulated Backend, Simulation World, Visualizer và kiểm thử liên quan.
-6. Trước khi code backend, cùng khóa `VehicleHardwareInterface` về `submit_control`, `request_safe`, acceptance/fault, telemetry. Giao thức serial bên dưới ESP32 là hợp đồng nội bộ khác.
-7. Tránh commit secrets (PSK thật), binary hay dữ liệu cấu hình máy cá nhân. Cả hai phải hiểu luồng auth/framing/receipt/SAFE để bảo vệ đồ án.
+Đây là trạng thái **source trên nhánh hiện tại**, không phải tuyên bố PASS các milestone. VCTL **v0.4**, `wire_version = 3`, 12 message types; không đổi wire/API theo README.
 
-## Shared API (pre-M1)
+| Thành phần | Trạng thái | Source / kiểm thử hiện có |
+|---|---|---|
+| Codec, incremental FrameParser, nonblocking I/O, RAII fd, TxCursor | Đã triển khai | `src/common/`; `make test-protocol` |
+| Server auth và pair presence | Đã triển khai trong listener thử nghiệm | HMAC-SHA256, credential map, identity/generation ownership; `make test-auth` |
+| Application guard, receipt gate, TCP routing | Đã triển khai ở mức prototype | STOP/UNSTOP correlation, latest control/telemetry, timeout và reconnect; `make test-m3 test-routing` |
+| Multi-pair / backpressure | Một phần | 16 ACTIVE pairs / 32 mock TCP endpoints; bounded TX trong source. Stress test quan sát chưa chứng minh fairness/partial TX/TX stall đầy đủ |
+| VehicleSafety | Core đã triển khai, tích hợp còn thiếu | `src/vehicle/vehicle_safety.*`, fake-clock unit tests; chưa nối socket/backend |
+| Controller CLI và Vehicle Agent TCP process | Chưa có trong repository này | Chưa có target `make controller` hoặc `make vehicle` |
+| Simulated Backend, world/map, visualizer | Chưa có trong repository này | Không được thay bằng mock Python |
+| ESP32 backend, serial, Raspberry Pi/hardware | Chưa có implementation/evidence trong repository này | Chưa test phần cứng |
+| Live Controller + Server + Agent + backend E2E | Chưa có | Không suy ra M3 E2E hoặc M4 hoàn tất từ test Server |
 
-- `include/vctl/protocol.hpp`: 12 DTOs, `Message` variant, encode/decode declarations.
-- `include/vctl/frame_parser.hpp`: incremental frame parser API, per-connection bounded buffer.
-- `include/vctl/transport.hpp`: nonblocking POSIX I/O, `UniqueFd` and partial-TX cursor APIs.
-- `docs/SHARED_API_CONTRACT.md`: chính sách dùng API, chia lớp và test requirements.
-- `tests/api_contract_compile.cpp`: **compile-only**, không phải unit test chạy runtime.
+### Các executable không tương đương nhau
 
-Để bắt đầu lập trình Controller hoặc Server trên branch, hãy đọc hai tài liệu trong `docs/` và dùng chung các headers này. Bất kỳ đề xuất thay đổi public API phải được review trước khi merge.
+| Build target | Output | Phạm vi |
+|---|---|---|
+| `make server` | `build/bin/vctl-server` | M1 framing/isolation listener, **không auth/routing** |
+| `make server-auth` | `build/bin/vctl-auth-server` | Auth + presence + WAITING guard, **không ONLINE/routing** |
+| `make server-routing` | `build/bin/vctl-routing-server` | Router prototype phát ONLINE khi đủ readiness, **không actuation** |
 
-## Roadmap
+Demo nên dùng `make demo-mocks`, không cần tạo credentials thủ công. Nếu chạy listener auth/router riêng, xem [M2 auth demo](docs/M2_AUTH_DEMO.md) và [M3 routing demo](docs/M3_ROUTING_DEMO.md). Các prototype này dùng `--credentials`; không nhầm với CLI/config đích được dự trù trong integration contract. Không expose lên mạng không tin cậy: VCTL TCP **không mã hóa**.
 
-`M1 Transport → M2 Auth/Pair → M3 One-pair E2E/SimBackend → M4 Multi-pair & Backpressure → M5 Visualizer → M6 ESP32/Pi → M7 Evidence/Core Freeze → M8 Report/Demo`.
+## Kiến trúc
 
-Tiêu chí nghiệm thu từng mốc và trạng thái thực tế nằm trong **Project Workspace**, không suy ra từ sự tồn tại của thư mục hoặc branch.
+### Hiện có: Server được kiểm thử bằng mock TCP
+
+```mermaid
+flowchart LR
+    C["Python mock Controller (test-only)"] <-->|"TCP / VCTL v0.4"| R
+    subgraph Server["vctl-routing-server: one nonblocking poll loop"]
+        R["runtime/routing_listener.cpp"] --> A["auth/: nonce, HMAC, credentials"]
+        R --> P["pairing/: generation-owned registry"]
+        R --> G["control/: validation, receipt gate"]
+        R --> T["Per-peer bounded TX and latest snapshots"]
+    end
+    R <-->|"TCP / VCTL v0.4"| V["Python mock Vehicle (test-only)"]
+    R --> Common["src/common/: codec, parser, transport"]
+    S["VehicleSafety core: unit-tested separately, not connected to TCP mocks"]
+```
+
+Mỗi connection sở hữu parser và TX cursor riêng. Pair registry dùng generation thay vì coi raw fd là identity bền vững. Router giữ tối đa một normal-control receipt barrier và một latest pending control, một latest telemetry, hàng đợi required events tối đa 16 (không tính current frame/snapshot slots). STOP không xóa receipt barrier và không splice partial frame. Xem [Server spec](docs/SERVER_SPEC.md) và [receipt gate](docs/M3_RECEIPT_GATE.md).
+
+```mermaid
+sequenceDiagram
+    participant C as Mock Controller
+    participant S as Routing Server
+    participant V as Mock Vehicle
+    Note over C,V: Both authenticated; ONLINE only after readiness and old barrier retirement
+    C->>S: CONTROL_STATE(seq=n)
+    S->>V: CONTROL_STATE(seq=n)
+    Note over S: 500 ms receipt deadline starts after full local send
+    V->>S: CONTROL_RECEIVED(seq=n)
+    Note over S,V: Receipt is validation, NOT backend acceptance
+    V->>S: TELEMETRY (mock-generated)
+    S->>C: TELEMETRY
+```
+
+### Kiến trúc đích (chưa tích hợp đầy đủ)
+
+```mermaid
+flowchart LR
+    C["Controller CLI (missing)"] <-->|"TCP / VCTL"| S["Server (prototype exists)"]
+    S <-->|"TCP / VCTL"| V["Vehicle Agent (TCP process missing)"]
+    V --> Safety["VehicleSafety (core exists)"]
+    V --> I["Shared hardware interface (contract pending)"]
+    I --> Sim["Simulated Backend + World (missing)"]
+    Sim --> View["Read-only Visualizer (missing)"]
+    I --> E["ESP32 Backend (missing)"]
+    E -->|"UART / USB serial, not VCTL TCP"| H["ESP32 + motor/sensors (not tested)"]
+```
+
+Server không sở hữu SAFE/actuation. VehicleSafety mặc định SAFE_LOCKED; UNSTOP chỉ arm, không gây chuyển động; cần control mới và backend acceptance hợp lệ. Core kiểm tra freshness 250 ms bằng timestamp do caller cung cấp, nhưng chưa có Agent loop/backend để chứng minh an toàn E2E. Trước khi code backend cần review các spec Agent/backend còn thiếu theo integration contract.
+
+## Bố cục repository
+
+```text
+include/vctl/           Shared protocol, FrameParser, Transport public API
+src/common/            protocol.cpp, frame_parser.cpp, transport.cpp
+src/server/
+  auth/                auth.*, credentials.*
+  pairing/             pair_registry.*
+  control/             application_guard.*, control_gate.*
+  runtime/             main.cpp, auth_listener.cpp, routing_listener.cpp
+src/vehicle/           vehicle_safety.hpp/.cpp (chưa có Agent TCP main)
+tests/                 C++ unit/compile checks và Python TCP mock tests
+scripts/dev/           Linux workflow, test/demo/export helpers
+docs/                  Specs, contracts, workflow và module/demo evidence
+ai-docs/               AI collaboration notes (không thay specs)
+.github/workflows/     Stable CI và backpressure thủ công
+build/                 Generated binaries/tests (không commit)
+```
+
+`src/controller/` và `src/backends/` là **đường dẫn dự kiến**, chưa có source trong checkout này. Sau refactor, tìm Server entrypoints trong `src/server/runtime/`, không phải trực tiếp `src/server/main.cpp`; include nội bộ dùng các subfolder `auth/`, `pairing/`, `control/` tương ứng.
+
+## Test và giới hạn bằng chứng
+
+- Python mocks dùng socket TCP thật trên localhost và frame VCTL thật; không phải mock transport trong process. Nhưng endpoint Controller/Vehicle, receipt và telemetry đều do test tạo, không phải sản phẩm CLI/Agent/backend.
+- 16 ACTIVE pairs chứng minh các kịch bản routing/isolation được assert; không chứng minh 16 xe chạy, 250 ms freshness trên Agent thật, 20 Hz publication/operator-idle của CLI, hoặc hardware safety.
+- `make test-routing-backpressure` chạy riêng, phụ thuộc scheduling/TCP batching; không thuộc `make test` hay required stable CI. Chưa có bằng chứng deterministic Server partial-TX STOP, TX stall/EAGAIN 1000 ms hoặc fairness với nhiều slow peers. Chi tiết: [M4 evidence và NOT TESTED](docs/M4_BACKPRESSURE_EVIDENCE.md).
+- Không đếm số dòng PASS là số suite độc lập. Mỗi báo cáo cần SHA, exact command, exit code và runtime output của lần chạy đó; README không phải test evidence.
+
+## Đọc tài liệu theo nhu cầu
+
+| Mục đích | Tài liệu hiện có |
+|---|---|
+| Bắt đầu đóng góp / AI agent | [AGENTS.md](AGENTS.md), [Team engineering rules](docs/TEAM_ENGINEERING_RULES.md), [Development workflow](docs/DEV_WORKFLOW.md) |
+| Wire/lifecycle authority | [Protocol v0.4](docs/PROTOCOL_SPEC_v0.4.md) — snapshot từ Project Workspace `project/PROTOCOL_SPEC.md` |
+| Shared C++ API | [Shared API contract](docs/SHARED_API_CONTRACT.md), `include/vctl/*.hpp` |
+| Module behavior và acceptance | [Server spec](docs/SERVER_SPEC.md), [Controller spec](docs/CONTROLLER_SPEC.md) |
+| Ownership, integration, reserved CLI/backend gates | [Development & integration contract](docs/DEVELOPMENT_INTEGRATION_CONTRACT.md) |
+| Auth/presence | [M2 auth demo](docs/M2_AUTH_DEMO.md), [Pair registry](docs/M2_PAIR_REGISTRY.md) |
+| Validation / scheduling | [WAITING guard](docs/M3_WAITING_GUARD.md), [Receipt gate](docs/M3_RECEIPT_GATE.md) |
+| Router / mock demo | [M3 routing](docs/M3_ROUTING_DEMO.md), [16-pair Server mock demo](docs/M3_SERVER_MOCK_DEMO.md) |
+| Standalone safety / stress limits | [VehicleSafety core](docs/M3_VEHICLE_SAFETY_CORE.md), [Backpressure evidence](docs/M4_BACKPRESSURE_EVIDENCE.md) |
+
+Các spec/contract có ghi **pre-M1/pre-code** hoặc “patch này” mô tả thời điểm ban hành và yêu cầu thiết kế, không phải inventory hiện tại. Dùng source, Makefile, tests và workflow cho lệnh/trạng thái hiện có; không dùng README để sửa nghĩa wire/API/CLI contract. Khi có mâu thuẫn contract, dừng và xin hai owner review, không tự chọn hành vi thuận tiện.
+
+## Quy trình nhóm và roadmap
+
+Owner A/Member 1: core transport, Server, VehicleSafety/Agent và physical backend. Owner B/Member 2: Controller CLI, simulated backend/world/visualizer. Shared headers, Makefile, tests/integration và contract cần phối hợp review. Làm việc trên nhánh ngắn, PR để người còn lại review; không commit/push/merge/reset hoặc sửa module của owner khác khi chưa được phép. Không đưa PSK, binary, private logs vào Git hoặc export.
+
+Roadmap đích: `M1 Transport → M2 Auth/Pair → M3 One-pair E2E/SimBackend → M4 Multi-pair & Backpressure → M5 Visualizer → M6 ESP32/Pi → M7 Evidence/Core Freeze → M8 Report/Demo`. Tiêu chí nghiệm thu chính thức ở Project Workspace; các implementation/test riêng lẻ ở đây không tự đóng milestone.

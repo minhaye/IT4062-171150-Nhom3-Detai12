@@ -15,7 +15,10 @@ make test-routing-backpressure
 bash scripts/dev/vctl.sh test
 ```
 
-The focused target is registered in `make test`. It runs one helper regression
+The focused target is **not** included in `make test` or the required stable CI
+gate; invoke it separately. The optional CI job runs only on `workflow_dispatch`.
+`bash scripts/dev/vctl.sh test` runs stable regression, not this stress target.
+The focused target runs one helper regression
 suite (9 tests) and three TCP integration cases. It prints five `PASS` lines:
 one helper result, three integration results, and one summary. These are not
 five independent test suites. Assertions, malformed/truncated output, unexpected

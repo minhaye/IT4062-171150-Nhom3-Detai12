@@ -1,5 +1,10 @@
 # M3-A1 — Application guard khi pair chưa ACTIVE
 
+**Ghi chú hiện tại:** Đây là mô tả patch guard cho listener auth/WAITING.
+Router riêng tại `src/server/runtime/routing_listener.cpp` đã có activation và
+routing; xem [M3 routing demo](M3_ROUTING_DEMO.md), không áp dụng giới hạn
+“không ONLINE/routing” của listener auth cho toàn bộ repository.
+
 Patch này thêm tầng application validation cho Server đã hoàn thành M2-C:
 
 - Sau authentication, role luôn lấy từ credential map đã khóa; client không tự nhận role.
@@ -19,7 +24,7 @@ cho phép `ONLINE` và chuyển control. Không dùng Server này để điều 
 Chạy trên VM:
 
 ```bash
-bash scripts/dev/vctl.sh apply-test M3_01_waiting_application_guard.patch
-# hoặc sau khi đã apply:
+make test-m3
+# Hoặc stable regression (không apply lại patch đã có trong source):
 bash scripts/dev/vctl.sh test
 ```
