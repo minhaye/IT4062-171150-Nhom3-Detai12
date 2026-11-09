@@ -81,7 +81,9 @@ def main():
                     client_id = f'{kind}_{i:02d}'
                     key = hashlib.sha256(f'test-{client_id}'.encode()).digest()
                     test_keys[client_id] = key
-                    file.write(f'{client_id} {kind.upper()} pair_{i:02d} {key.hex()}\n')
+                file.write(f'pair_{i:02d}\tcontroller_{i:02d}\t'
+                           f'{test_keys[f"controller_{i:02d}"].hex()}\tvehicle_{i:02d}\t'
+                           f'{test_keys[f"vehicle_{i:02d}"].hex()}\n')
         os.chmod(cfg, 0o600)
 
         # Cấu hình credential sai phải fail-closed ngay lúc khởi động.

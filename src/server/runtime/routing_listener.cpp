@@ -613,7 +613,8 @@ struct Server {
 
 // Đọc toàn bộ chuỗi thành cổng 0–65535; chỉ cập nhật đầu ra nếu hợp lệ.
 bool parse_port(const std::string& text, std::uint16_t& port) {
-    if (text.empty()) return false;
+    if (text.empty() || !std::all_of(text.begin(), text.end(),
+        [](char c) { return c >= '0' && c <= '9'; })) return false;
     try {
         std::size_t parsed = 0;
         const auto value = std::stoul(text, &parsed);
@@ -713,22 +714,23 @@ int run(const std::string& ip, std::uint16_t port, const server::CredentialMap& 
 // Đọc tùy chọn/cấu hình, đăng ký tín hiệu dừng và khởi chạy router TCP thử nghiệm.
 int main(int argc, char** argv) {
     std::string ip = "127.0.0.1";
-    std::uint16_t port = 9001;
+    std::uint16_t port = 9000;
     std::string credentials_path;
     for (int i = 1; i < argc; ++i) {
         const std::string option(argv[i]);
         if (i + 1 >= argc) {
-            std::cerr << "Usage: vctl-routing-server --credentials FILE [--listen IPv4] [--port N]\n";
+            std::cerr << "Usage: vctl-server --listen IPv4 --port PORT --pairs-file PATH\n"
+                      << "Defaults: --listen 127.0.0.1 --port 9000; --pairs-file required\n";
             return 2;
         }
         const std::string value(argv[++i]);
-        if (option == "--credentials") credentials_path = value;
+        if (option == "--pairs-file") credentials_path = value;
         else if (option == "--listen") ip = value;
         else if (option == "--port") {
             if (!parse_port(value, port)) { std::cerr << "invalid port\n"; return 2; }
         } else { std::cerr << "unknown option\n"; return 2; }
     }
-    if (credentials_path.empty()) { std::cerr << "--credentials FILE is required\n"; return 2; }
+    if (credentials_path.empty()) { std::cerr << "--pairs-file PATH is required\n"; return 2; }
     server::CredentialMap credentials;
     std::string error;
     if (!server::load_credentials(credentials_path, credentials, error)) {

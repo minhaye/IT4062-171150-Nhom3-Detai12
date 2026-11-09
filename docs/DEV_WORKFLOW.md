@@ -14,12 +14,13 @@ make test
 make demo-mocks
 ```
 
-`make` chỉ hiện help. `make all` build ba listener thử nghiệm và các C++ tests hiện có, không build CLI/Agent/backend chưa tồn tại. `api-check` là compile-only, không phải runtime evidence.
+`make` chỉ hiện help. `make all` build Server routing chính, bản routing dành cho test, listener auth/presence, listener framing M1 và các C++ tests hiện có; không build CLI/Agent/backend chưa tồn tại. CLI/config Server theo [DIC-1 §4](DEVELOPMENT_INTEGRATION_CONTRACT.md#4-local-development-process-contracts-not-wire-fields). `api-check` là compile-only, không phải runtime evidence.
 
 | Target | Phạm vi |
 | --- | --- |
 | `make test-protocol` | DTO metadata, encode/decode, golden vectors, parser và socket primitives |
-| `make test-server` | M1 framing listener isolation (không auth/routing) |
+| `make test-server` | DIC-1 loader, CLI/startup, auth/pair/routing qua Server chính và M1 framing isolation qua `vctl-framing-server` |
+| `make test-server-config` | Riêng kiểm thử DIC-1; TCP endpoints là mocks, không phải CLI/Agent thật |
 | `make test-auth` | Auth crypto, pair registry, auth/presence TCP mocks |
 | `make test-m3` | Application guard unit/TCP + control gate unit tests; không phải M3 E2E |
 | `make test-control-gate` | Receipt gate độc lập socket |

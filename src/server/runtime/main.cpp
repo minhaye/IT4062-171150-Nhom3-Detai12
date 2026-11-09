@@ -183,7 +183,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string flag = argv[i];
         if (i + 1 >= argc) {
-            std::cerr << "Usage: vctl-server [--listen IPv4] [--port PORT]\n";
+            std::cerr << "Usage: vctl-framing-server [--listen IPv4] [--port PORT]\n";
             return 2;
         }
         if (flag == "--listen") ip = argv[++i];
