@@ -1,3 +1,4 @@
+#include "server/application_guard.hpp"
 #include "server/auth.hpp"
 #include "server/credentials.hpp"
 #include "server/pair_registry.hpp"
@@ -125,8 +126,17 @@ void handle_frame(Peer& peer, const protocol::RawFrame& raw,
                   const std::vector<Peer>& peers, server::PairRegistry& registry) {
     if (peer.closed || peer.phase == Phase::Closing) return;
     const auto decoded = protocol::decode_payload(raw.message_type, raw.payload);
-    if (std::holds_alternative<protocol::CodecError>(decoded)) {
-        queue_failure(peer, protocol::ErrorMessage{7, raw.message_type}); // MALFORMED_MESSAGE
+    if (const auto* error = std::get_if<protocol::CodecError>(&decoded)) {
+        // Unknown bounded type khác với known type sai exact payload length.
+        const std::uint8_t code = peer.phase == Phase::Authenticated &&
+                                   *error == protocol::CodecError::UnknownMessageType
+                                      ? 6 : 7; // UNSUPPORTED_MESSAGE / MALFORMED_MESSAGE.
+        if (peer.phase == Phase::Authenticated) {
+            if (!queue_message(peer, protocol::ErrorMessage{code, raw.message_type}))
+                peer.closed = true;
+        } else {
+            queue_failure(peer, protocol::ErrorMessage{code, raw.message_type});
+        }
         return;
     }
     const auto& message = std::get<protocol::Message>(decoded);
@@ -179,15 +189,18 @@ void handle_frame(Peer& peer, const protocol::RawFrame& raw,
         return;
     }
     if (peer.phase == Phase::Authenticated) {
-        // Giai đoạn M2-B chỉ chứng minh handshake; không nhận/routing control.
-        // Tránh queue vô hạn từ peer gửi dữ liệu liên tục.
-        if (raw.message_type == 0x02) {
-            queue_failure(peer, protocol::ErrorMessage{2, raw.message_type});
-        } else {
-            const std::uint8_t error = raw.message_type == 0x05 ? 3 : 2;
-            if (!queue_message(peer, protocol::ErrorMessage{error, raw.message_type})) {
-                peer.closed = true;
-            }
+        const auto credential = credentials.find(peer.owner_id);
+        if (credential == credentials.end()) { peer.closed = true; return; }
+
+        // M3-A1: chỉ policy khi WAITING. Chưa có receipt barrier / scheduler nên
+        // cặp KHÔNG được phát ONLINE và không có message nào được forward.
+        const auto decision = server::check_waiting_message(credential->second.role, message);
+        if (decision.action == server::WaitingAction::Drop) return;
+        const protocol::ErrorMessage error{decision.error_code, raw.message_type};
+        if (decision.action == server::WaitingAction::RejectAndClose) {
+            queue_failure(peer, error);
+        } else if (!queue_message(peer, error)) {
+            peer.closed = true;
         }
     }
 }
@@ -298,6 +311,7 @@ int run(const std::string& ip, std::uint16_t port,
     }
     std::cout << "M2-B AUTH-ONLY: NO ROUTING OR ACTUATION\n";
     std::cout << "M2-C PAIR-PRESENCE: NO ROUTING OR ACTUATION\n";
+    std::cout << "M3-A1 WAITING-GUARD: NO ROUTING OR ACTUATION\n";
     std::cout << "LISTENING " << ip << ' ' << ntohs(address.sin_port) << std::endl;
     std::vector<Peer> peers;
     server::PairRegistry registry(credentials);
