@@ -24,7 +24,9 @@ def main():
                     client_id = f'{role}_{n:02d}'
                     key = hashlib.sha256(('pair-test-' + client_id).encode()).digest()
                     keys[client_id] = key
-                    stream.write(f'{client_id} {role.upper()} pair_{n:02d} {key.hex()}\n')
+                stream.write(f'pair_{n:02d}\tcontroller_{n:02d}\t'
+                             f'{keys[f"controller_{n:02d}"].hex()}\tvehicle_{n:02d}\t'
+                             f'{keys[f"vehicle_{n:02d}"].hex()}\n')
         os.chmod(config, 0o600)
 
         out_path = os.path.join(tmp, 'listener-output.txt')

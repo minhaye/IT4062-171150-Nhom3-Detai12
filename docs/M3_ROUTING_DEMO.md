@@ -1,7 +1,9 @@
 # M3-A3 — TCP application routing prototype (Linux)
 
-**Phạm vi:** Đây là executable **riêng** `build/bin/vctl-routing-server`. M2 listener
-`vctl-auth-server` được giữ nguyên để toàn bộ test cũ vẫn có ý nghĩa. Code này
+**Phạm vi:** `build/bin/vctl-server` và executable test `build/bin/vctl-routing-server`
+đều build runtime routing này. CLI/config theo [DIC-1 §4](DEVELOPMENT_INTEGRATION_CONTRACT.md#4-local-development-process-contracts-not-wire-fields):
+`--pairs-file PATH` bắt buộc, mặc định `--listen 127.0.0.1 --port 9000`.
+M2 listener `vctl-auth-server` được giữ riêng để test WAITING vẫn có ý nghĩa. Code này
 không kết nối phần cứng, không mô phỏng VehicleSafety hoặc chứng minh 250 ms
 freshness; **không dùng trên mạng không tin cậy** (VCTL không mã hóa TCP).
 
@@ -35,7 +37,7 @@ freshness; **không dùng trên mạng không tin cậy** (VCTL không mã hóa 
 - M3-B phải tiếp tục hardened STOP/UNSTOP transaction, fairness/backpressure,
   các race liên quan nhiều control/event và test fault injection.
 - Do `vctl-auth-server` vẫn giữ chính sách WAITING, các test M2/A1 vẫn có thể
-  kiểm tra đúng logic chưa activation; chỉ `vctl-routing-server` phát ONLINE.
+  kiểm tra đúng logic chưa activation; `vctl-server` và `vctl-routing-server` phát ONLINE.
 - Không ghi PSK vào repo. Credential config phải chmod 600.
 
 ## Chạy test

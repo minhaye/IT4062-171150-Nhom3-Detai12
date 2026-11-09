@@ -2,9 +2,9 @@
 
 #include <sys/stat.h>
 
-#include <cctype>
+#include <array>
 #include <fstream>
-#include <sstream>
+#include <set>
 #include <string>
 #include <utility>
 
@@ -19,10 +19,9 @@ int hex_value(char c) {
     return -1;
 }
 
-// Giải mã khóa hex dài 32–128 byte; trả false nếu độ dài hoặc ký tự sai.
+// Giải mã khóa hex đúng 32 byte theo DIC-1; trả false nếu độ dài hoặc ký tự sai.
 bool parse_hex(const std::string& text, auth::Secret& out) {
-    // Tối thiểu 32 byte PSK thử nghiệm; tối đa 128 byte để chặn cấp phát không giới hạn.
-    if (text.size() < 64 || text.size() > 256 || text.size() % 2 != 0) return false;
+    if (text.size() != 64) return false;
     out.clear();
     for (std::size_t i = 0; i < text.size(); i += 2) {
         const int hi = hex_value(text[i]);
@@ -65,7 +64,7 @@ bool load_credentials(const std::string& path, CredentialMap& out,
     std::ifstream input(path);
     if (!input) { error = "cannot open credential file"; return false; }
     CredentialMap parsed;
-    std::map<std::string, unsigned> pair_roles;
+    std::set<std::string> pairs;
     std::string line;
     std::size_t number = 0;
     while (std::getline(input, line)) {
@@ -74,39 +73,47 @@ bool load_credentials(const std::string& path, CredentialMap& out,
             error = "credential line too long at line " + std::to_string(number);
             return false;
         }
-        const auto start = line.find_first_not_of(" \t\r");
-        if (start == std::string::npos || line[start] == '#') continue;
-        std::istringstream words(line);
-        std::string id, role_text, pair, key, extra;
-        if (!(words >> id >> role_text >> pair >> key) || (words >> extra)) {
-            error = "invalid credential line " + std::to_string(number);
-            return false;
+        // Accept LF/CRLF line endings, but never trim fields or replace TABs with spaces.
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line.front() == '#') continue;
+        std::array<std::string, 5> columns;
+        std::size_t start = 0;
+        for (std::size_t i = 0; i < columns.size(); ++i) {
+            const auto end = line.find('\t', start);
+            if ((i < 4 && end == std::string::npos) ||
+                (i == 4 && end != std::string::npos)) {
+                error = "expected five TAB-separated columns at line " + std::to_string(number);
+                return false;
+            }
+            columns[i] = line.substr(start, end == std::string::npos ? end : end - start);
+            if (end != std::string::npos) start = end + 1;
         }
+        const auto& pair = columns[0];
+        const auto& controller_id = columns[1];
+        const auto& vehicle_id = columns[3];
         auth::ClientIdField field{};
-        if (!auth::encode_client_id(id, field) || !valid_pair_id(pair)) {
+        if (!valid_pair_id(pair) || !auth::encode_client_id(controller_id, field) ||
+            !auth::encode_client_id(vehicle_id, field)) {
             error = "invalid client or pair ID at line " + std::to_string(number);
             return false;
         }
-        Credential credential{};
-        if (role_text == "CONTROLLER") credential.role = EndpointRole::Controller;
-        else if (role_text == "VEHICLE") credential.role = EndpointRole::Vehicle;
-        else {
-            error = "invalid endpoint role at line " + std::to_string(number);
-            return false;
-        }
-        credential.pair_id = pair;
-        if (!parse_hex(key, credential.secret)) {
+        Credential controller{EndpointRole::Controller, pair, {}};
+        Credential vehicle{EndpointRole::Vehicle, pair, {}};
+        if (!parse_hex(columns[2], controller.secret) || !parse_hex(columns[4], vehicle.secret)) {
             error = "invalid PSK format at line " + std::to_string(number);
             return false;
         }
-        const unsigned bit = credential.role == EndpointRole::Controller ? 1u : 2u;
-        if ((pair_roles[pair] & bit) != 0 || parsed.find(id) != parsed.end()) {
-            error = "duplicate identity or role in pair at line " + std::to_string(number);
+        if (controller_id == vehicle_id || parsed.count(controller_id) || parsed.count(vehicle_id)) {
+            error = "duplicate identity at line " + std::to_string(number);
             return false;
         }
-        pair_roles[pair] |= bit;
-        parsed.emplace(std::move(id), std::move(credential));
-        if (parsed.size() > 128 || pair_roles.size() > 64) {
+        if (!pairs.insert(pair).second) {
+            error = "duplicate pair ID at line " + std::to_string(number);
+            return false;
+        }
+        parsed.emplace(controller_id, std::move(controller));
+        parsed.emplace(vehicle_id, std::move(vehicle));
+        if (parsed.size() > 128 || pairs.size() > 64) {
             error = "credential capacity exceeded";
             return false;
         }
@@ -114,6 +121,7 @@ bool load_credentials(const std::string& path, CredentialMap& out,
     if (!input.eof()) { error = "credential read error"; return false; }
     if (parsed.empty()) { error = "credential file is empty"; return false; }
     out = std::move(parsed);
+    error.clear();
     return true;
 }
 

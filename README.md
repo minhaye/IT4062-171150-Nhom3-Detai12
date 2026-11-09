@@ -37,11 +37,21 @@ make demo-mocks      # Demo 5 bước với 16 cặp mock; tự khởi động/d
 
 | Build target | Output | Phạm vi |
 |---|---|---|
-| `make server` | `build/bin/vctl-server` | M1 framing/isolation listener, **không auth/routing** |
+| `make server` | `build/bin/vctl-server` | Server xác thực, pairing, routing và lifecycle hiện có; **không actuation/backend** |
+| `make server-framing` | `build/bin/vctl-framing-server` | M1 framing/isolation listener, **test-only, không auth/routing** |
 | `make server-auth` | `build/bin/vctl-auth-server` | Auth + presence + WAITING guard, **không ONLINE/routing** |
 | `make server-routing` | `build/bin/vctl-routing-server` | Router prototype phát ONLINE khi đủ readiness, **không actuation** |
 
-Demo nên dùng `make demo-mocks`, không cần tạo credentials thủ công. Nếu chạy listener auth/router riêng, xem [M2 auth demo](docs/M2_AUTH_DEMO.md) và [M3 routing demo](docs/M3_ROUTING_DEMO.md). Các prototype này dùng `--credentials`; không nhầm với CLI/config đích được dự trù trong integration contract. Không expose lên mạng không tin cậy: VCTL TCP **không mã hóa**.
+Server chính dùng CLI/config [DIC-1 §4](docs/DEVELOPMENT_INTEGRATION_CONTRACT.md#4-local-development-process-contracts-not-wire-fields):
+
+```bash
+make server
+build/bin/vctl-server --listen 127.0.0.1 --port 9000 --pairs-file "$HOME/.config/vctl/pairs.tsv"
+```
+
+Mặc định listen `127.0.0.1`, port `9000`; bắt buộc có `--pairs-file`. File TSV theo DIC-1 đặt ngoài repository, owner-only (`chmod 600`); không hỗ trợ format bốn cột cũ. `--port 0` dành cho test với cổng do OS cấp. `vctl-routing-server` giữ nguyên runtime routing và dùng cùng CLI/config này; `vctl-auth-server` chỉ là test auth/presence, vẫn dùng cờ riêng `--credentials` nhưng đọc cùng TSV DIC-1.
+
+Demo nên dùng `make demo-mocks`, không cần tạo credentials thủ công. Xem [M2 auth demo](docs/M2_AUTH_DEMO.md) và [M3 routing demo](docs/M3_ROUTING_DEMO.md). Không expose lên mạng không tin cậy: VCTL TCP **không mã hóa**. Canonical Server không đồng nghĩa hoàn tất live Agent/backend hoặc các audit finding khác.
 
 ## Kiến trúc
 

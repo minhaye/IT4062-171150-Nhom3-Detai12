@@ -1,7 +1,7 @@
 # M2-B Authentication-only Server (demo, không điều khiển phương tiện)
 
-Executable: `build/bin/vctl-auth-server`. Server M1 `build/bin/vctl-server`
-được **giữ nguyên** để không ảnh hưởng các test M1 hiện có.
+Executable test-only: `build/bin/vctl-auth-server`. Listener M1 được giữ ở
+`build/bin/vctl-framing-server`; `vctl-server` hiện chạy runtime routing.
 
 ## Giới hạn đã triển khai
 
@@ -15,9 +15,9 @@ Executable: `build/bin/vctl-auth-server`. Server M1 `build/bin/vctl-server`
 
 ## Cấu hình nội bộ (KHÔNG phải wire format)
 
-Mỗi dòng: `client_id ROLE pair_id PSK_HEX` (cách nhau bằng khoảng trắng).
-ROLE chỉ có `CONTROLLER` hoặc `VEHICLE`, PSK 32..128 bytes dạng hex.
-Tối đa 128 credentials / 64 pair IDs; một role trên mỗi pair ID.
+Đọc cùng TSV năm cột theo [DIC-1 §4](DEVELOPMENT_INTEGRATION_CONTRACT.md#4-local-development-process-contracts-not-wire-fields), không còn format whitespace bốn cột M2-B cũ.
+Mỗi dòng là một cặp đầy đủ Controller/Vehicle, mỗi PSK đúng 32 bytes dạng hex.
+Tối đa 128 credentials / 64 cặp; lỗi bất kỳ dòng nào từ chối toàn bộ file.
 Cấu hình bắt buộc owner-only (`chmod 600`). **Không commit PSK**.
 
 Tạo cấu hình riêng ngoài repository (ví dụ `~/IT4062/host-file/auth-local.txt`),

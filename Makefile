@@ -11,16 +11,18 @@ COMMON := src/common/protocol.cpp src/common/frame_parser.cpp src/common/transpo
 TESTS := test_protocol_metadata test_protocol_encode test_protocol_vectors test_frame_parser test_transport
 TEST_BINS := $(addprefix build/tests/,$(TESTS))
 
-.PHONY: help all server server-auth server-routing test test-protocol test-server test-auth test-m3 test-control-gate test-routing test-vehicle-safety test-routing-mocks test-routing-backpressure demo-mocks api-check check-toolchain clean
+.PHONY: help all server server-framing server-auth server-routing test test-protocol test-server test-server-config test-auth test-m3 test-control-gate test-routing test-vehicle-safety test-routing-mocks test-routing-backpressure demo-mocks api-check check-toolchain clean
 
 help:
 	@printf '%s\n' 'IT4062 Topic 12 - M1/M2 core and M3 routing prototype' \
 	  'make all            Build available executables and tests' \
-	  'make server         Build M1 test-only listener (NO auth/routing)' \
+	  'make server         Build authenticated routing Server (DIC-1 CLI/config)' \
+	  'make server-framing Build M1 test-only listener (NO auth/routing)' \
 	  'make server-auth    Build M2-C presence listener (NO routing)' \
 	  'make server-routing Build M3-A3 TCP router (NO hardware)' \
 	  'make test-protocol  Run codec/framing/socket primitive tests' \
-	  'make test-server    Run M1 listener isolation integration test' \
+	  'make test-server    Run Server CLI/config and M1 isolation tests' \
+	  'make test-server-config Run DIC-1 loader and canonical process tests' \
 	  'make test-auth      Run M2-A/B/C authentication and registry tests' \
 	  'make test-routing  Run M3-A3 routing integration test' \
 	  'make test-vehicle-safety Run VehicleSafety core tests' \
@@ -40,25 +42,28 @@ api-check:
 	@$(CXX) $(CPPFLAGS) $(CXXFLAGS) -fsyntax-only tests/api_contract_compile.cpp
 	@printf '%s\n' 'Shared API declarations compile (syntax only).'
 
-all: server server-auth server-routing $(TEST_BINS) build/tests/test_auth_crypto build/tests/test_pair_registry build/tests/test_application_guard build/tests/test_control_gate build/tests/test_vehicle_safety
+all: server server-framing server-auth server-routing $(TEST_BINS) build/tests/test_server_config build/tests/test_auth_crypto build/tests/test_pair_registry build/tests/test_application_guard build/tests/test_control_gate build/tests/test_vehicle_safety
 
 server: build/bin/vctl-server
+
+server-framing: build/bin/vctl-framing-server
 
 server-auth: build/bin/vctl-auth-server
 
 server-routing: build/bin/vctl-routing-server
 
 # Router riêng giữ nguyên M2 listener và các regression tests cũ.
-build/bin/vctl-routing-server: src/server/runtime/routing_listener.cpp src/server/control/control_gate.cpp src/server/control/control_gate.hpp src/server/auth/auth.cpp src/server/auth/credentials.cpp src/server/pairing/pair_registry.cpp src/server/control/application_guard.cpp $(COMMON)
+# Both names build the genuine routing runtime; the M1 observer has a test-only name.
+build/bin/vctl-server build/bin/vctl-routing-server: src/server/runtime/routing_listener.cpp src/server/control/control_gate.cpp src/server/control/control_gate.hpp src/server/auth/auth.cpp src/server/auth/credentials.cpp src/server/auth/credentials.hpp src/server/pairing/pair_registry.cpp src/server/control/application_guard.cpp $(COMMON)
 	@mkdir -p build/bin
 	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) src/server/runtime/routing_listener.cpp src/server/control/control_gate.cpp src/server/auth/auth.cpp src/server/auth/credentials.cpp src/server/pairing/pair_registry.cpp src/server/control/application_guard.cpp $(COMMON) -o $@ -lcrypto
 
-# Build demo riêng, giữ nguyên vctl-server M1 để regression tests không bị đổi.
+# Build demo auth/presence riêng; M1 dùng vctl-framing-server cho regression tests.
 build/bin/vctl-auth-server: src/server/runtime/auth_listener.cpp src/server/auth/auth.cpp src/server/auth/auth.hpp src/server/auth/credentials.cpp src/server/auth/credentials.hpp src/server/pairing/pair_registry.cpp src/server/pairing/pair_registry.hpp src/server/control/application_guard.cpp src/server/control/application_guard.hpp $(COMMON)
 	@mkdir -p build/bin
 	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) src/server/runtime/auth_listener.cpp src/server/auth/auth.cpp src/server/auth/credentials.cpp src/server/pairing/pair_registry.cpp src/server/control/application_guard.cpp $(COMMON) -o $@ -lcrypto
 
-build/bin/vctl-server: src/server/runtime/main.cpp $(COMMON) include/vctl/protocol.hpp include/vctl/frame_parser.hpp include/vctl/transport.hpp
+build/bin/vctl-framing-server: src/server/runtime/main.cpp $(COMMON) include/vctl/protocol.hpp include/vctl/frame_parser.hpp include/vctl/transport.hpp
 	@mkdir -p build/bin
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) src/server/runtime/main.cpp $(COMMON) -o $@ $(LDLIBS)
 
@@ -70,6 +75,10 @@ build/tests/%: tests/%.cpp $(COMMON) include/vctl/protocol.hpp include/vctl/fram
 build/tests/test_auth_crypto: tests/test_auth_crypto.cpp src/server/auth/auth.cpp src/server/auth/auth.hpp include/vctl/protocol.hpp
 	@mkdir -p build/tests
 	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_auth_crypto.cpp src/server/auth/auth.cpp -o $@ -lcrypto
+
+build/tests/test_server_config: tests/test_server_config.cpp src/server/auth/credentials.cpp src/server/auth/credentials.hpp src/server/auth/auth.cpp src/server/auth/auth.hpp include/vctl/protocol.hpp
+	@mkdir -p build/tests
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_server_config.cpp src/server/auth/credentials.cpp src/server/auth/auth.cpp -o $@ -lcrypto
 
 build/tests/test_pair_registry: tests/test_pair_registry.cpp src/server/pairing/pair_registry.cpp src/server/pairing/pair_registry.hpp src/server/auth/credentials.hpp
 	@mkdir -p build/tests
@@ -117,8 +126,12 @@ test-auth: build/tests/test_auth_crypto build/tests/test_pair_registry server-au
 test-protocol: $(TEST_BINS)
 	@set -e; for test in $(TEST_BINS); do ./$$test; done
 
-test-server: server
-	python3 tests/test_listener.py build/bin/vctl-server
+test-server-config: server build/tests/test_server_config
+	@./build/tests/test_server_config
+	@python3 tests/test_server_cli.py build/bin/vctl-server
+
+test-server: server-framing test-server-config
+	python3 tests/test_listener.py build/bin/vctl-framing-server
 
 test-routing: server-routing build/tests/test_routing_telemetry build/tests/test_routing_stop_sequence
 	@./build/tests/test_routing_telemetry

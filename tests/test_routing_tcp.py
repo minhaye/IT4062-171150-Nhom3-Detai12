@@ -50,13 +50,13 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         cfg = os.path.join(tmp, 'keys')
         with open(cfg, 'w', encoding='ascii') as f:
-            for name, role, pair in [('c1', 'CONTROLLER', 'p1'), ('v1', 'VEHICLE', 'p1'),
-                                     ('c2', 'CONTROLLER', 'p2'), ('v2', 'VEHICLE', 'p2')]:
-                f.write(f'{name} {role} {pair} {keys[name].hex()}\n')
+            for pair, controller, vehicle in [('p1', 'c1', 'v1'), ('p2', 'c2', 'v2')]:
+                f.write(f'{pair}\t{controller}\t{keys[controller].hex()}\t'
+                        f'{vehicle}\t{keys[vehicle].hex()}\n')
         os.chmod(cfg, 0o600)
         path = os.path.join(tmp, 'server.log')
         with open(path, 'w+', encoding='utf-8') as log:
-            proc = subprocess.Popen([binary, '--credentials', cfg, '--listen', '127.0.0.1',
+            proc = subprocess.Popen([binary, '--pairs-file', cfg, '--listen', '127.0.0.1',
                                      '--port', str(port)], stdout=log, stderr=subprocess.STDOUT)
             sockets = []
             try:

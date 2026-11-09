@@ -28,17 +28,19 @@ def verify(binary, demo=False):
         credentials_path = os.path.join(temp, 'credentials.txt')
         with open(credentials_path, 'w', encoding='ascii') as config:
             for number in range(1, PAIR_COUNT + 1):
-                for prefix, role in (('controller', 'CONTROLLER'), ('vehicle', 'VEHICLE')):
+                for prefix in ('controller', 'vehicle'):
                     client_id = f'{prefix}_{number:02d}'
                     secret = hashlib.sha256(f'mock-only-{client_id}'.encode('ascii')).digest()
                     keys[client_id] = secret
-                    config.write(f'{client_id} {role} pair_{number:02d} {secret.hex()}\n')
+                config.write(f'pair_{number:02d}\tcontroller_{number:02d}\t'
+                             f'{keys[f"controller_{number:02d}"].hex()}\tvehicle_{number:02d}\t'
+                             f'{keys[f"vehicle_{number:02d}"].hex()}\n')
         os.chmod(credentials_path, 0o600)
 
         output_path = os.path.join(temp, 'server-output.txt')
         with open(output_path, 'w+', encoding='utf-8') as output:
             process = subprocess.Popen(
-                [binary, '--credentials', credentials_path,
+                [binary, '--pairs-file', credentials_path,
                  '--listen', '127.0.0.1', '--port', str(port)],
                 stdout=output, stderr=subprocess.STDOUT,
             )
