@@ -11,7 +11,7 @@ COMMON := src/common/protocol.cpp src/common/frame_parser.cpp src/common/transpo
 TESTS := test_protocol_metadata test_protocol_encode test_protocol_vectors test_frame_parser test_transport
 TEST_BINS := $(addprefix build/tests/,$(TESTS))
 
-.PHONY: help all server server-auth server-routing test test-protocol test-server test-auth test-m3 test-control-gate test-routing test-vehicle-safety test-routing-mocks demo-mocks api-check check-toolchain clean
+.PHONY: help all server server-auth server-routing test test-protocol test-server test-auth test-m3 test-control-gate test-routing test-vehicle-safety test-routing-mocks test-routing-backpressure demo-mocks api-check check-toolchain clean
 
 help:
 	@printf '%s\n' 'IT4062 Topic 12 - M1/M2 core and M3 routing prototype' \
@@ -25,6 +25,7 @@ help:
 	  'make test-routing  Run M3-A3 routing integration test' \
 	  'make test-vehicle-safety Run VehicleSafety core tests' \
 	  'make test-routing-mocks Run 16 ACTIVE pair TCP mock regression' \
+	  'make test-routing-backpressure Run slow-client/TX backpressure TCP tests' \
 	  'make demo-mocks    Print 5-step, no-hardware Server demo' \
 	  'make test           Run all implemented tests' \
 	  'make api-check      Compile shared header declarations only' \
@@ -114,6 +115,9 @@ test-routing: server-routing
 
 test-routing-mocks: server-routing
 	@python3 tests/test_routing_16pairs_tcp.py build/bin/vctl-routing-server
+
+test-routing-backpressure: server-routing
+	@python3 tests/test_routing_backpressure_tcp.py build/bin/vctl-routing-server
 
 demo-mocks: server-routing
 	@python3 tests/test_routing_16pairs_tcp.py build/bin/vctl-routing-server --demo
