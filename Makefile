@@ -11,7 +11,7 @@ COMMON := src/common/protocol.cpp src/common/frame_parser.cpp src/common/transpo
 TESTS := test_protocol_metadata test_protocol_encode test_protocol_vectors test_frame_parser test_transport
 TEST_BINS := $(addprefix build/tests/,$(TESTS))
 
-.PHONY: help all server server-framing server-auth server-routing test test-protocol test-server test-server-config test-auth test-m3 test-control-gate test-routing test-vehicle-safety test-routing-mocks test-routing-backpressure demo-mocks api-check check-toolchain clean
+.PHONY: help all server server-framing server-auth server-routing test test-protocol test-server test-server-config test-auth test-m3 test-control-gate test-routing test-server-io-faults test-vehicle-safety test-routing-mocks test-routing-backpressure demo-mocks api-check check-toolchain clean
 
 help:
 	@printf '%s\n' 'IT4062 Topic 12 - M1/M2 core and M3 routing prototype' \
@@ -25,6 +25,7 @@ help:
 	  'make test-server-config Run DIC-1 loader and canonical process tests' \
 	  'make test-auth      Run M2-A/B/C authentication and registry tests' \
 	  'make test-routing  Run M3-A3 routing integration test' \
+	  'make test-server-io-faults Run deterministic private Server I/O/deadline tests' \
 	  'make test-vehicle-safety Run VehicleSafety core tests' \
 	  'make test-routing-mocks Run 16 ACTIVE pair TCP mock regression' \
 	  'make test-routing-backpressure Run slow-client/TX backpressure TCP tests' \
@@ -42,7 +43,7 @@ api-check:
 	@$(CXX) $(CPPFLAGS) $(CXXFLAGS) -fsyntax-only tests/api_contract_compile.cpp
 	@printf '%s\n' 'Shared API declarations compile (syntax only).'
 
-all: server server-framing server-auth server-routing $(TEST_BINS) build/tests/test_server_config build/tests/test_auth_crypto build/tests/test_pair_registry build/tests/test_application_guard build/tests/test_control_gate build/tests/test_vehicle_safety
+all: server server-framing server-auth server-routing $(TEST_BINS) build/tests/test_server_config build/tests/test_auth_crypto build/tests/test_pair_registry build/tests/test_application_guard build/tests/test_control_gate build/tests/test_vehicle_safety build/tests/test_routing_io_faults
 
 server: build/bin/vctl-server
 
@@ -102,6 +103,14 @@ build/tests/test_routing_stop_sequence: tests/test_routing_stop_sequence.cpp src
 	@mkdir -p build/tests
 	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_routing_stop_sequence.cpp src/server/control/control_gate.cpp src/server/auth/auth.cpp src/server/auth/credentials.cpp src/server/pairing/pair_registry.cpp src/server/control/application_guard.cpp $(COMMON) -o $@ -Wl,--wrap=send -lcrypto
 
+# F04: test-only syscall/clock seams; unchanged production scheduler and poll loop.
+build/tests/test_routing_io_faults: tests/test_routing_io_faults.cpp src/server/runtime/routing_listener.cpp $(wildcard src/server/*/*.hpp) src/server/control/control_gate.cpp src/server/auth/auth.cpp src/server/auth/credentials.cpp src/server/pairing/pair_registry.cpp src/server/control/application_guard.cpp $(COMMON) $(wildcard include/vctl/*.hpp)
+	@mkdir -p build/tests
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_routing_io_faults.cpp src/server/control/control_gate.cpp src/server/auth/auth.cpp src/server/auth/credentials.cpp src/server/pairing/pair_registry.cpp src/server/control/application_guard.cpp $(COMMON) -o $@ -Wl,--wrap=send,--wrap=recv,--wrap=poll,--wrap=accept4,--wrap=_ZNSt6chrono3_V212steady_clock3nowEv -lcrypto
+
+test-server-io-faults: build/tests/test_routing_io_faults
+	@./build/tests/test_routing_io_faults
+
 # VehicleSafety độc lập TCP và hardware: có thể unit test bằng fake monotonic clock.
 build/tests/test_vehicle_safety: tests/test_vehicle_safety.cpp src/vehicle/vehicle_safety.cpp src/vehicle/vehicle_safety.hpp include/vctl/protocol.hpp
 	@mkdir -p build/tests
@@ -133,7 +142,7 @@ test-server-config: server build/tests/test_server_config
 test-server: server-framing test-server-config
 	python3 tests/test_listener.py build/bin/vctl-framing-server
 
-test-routing: server-routing build/tests/test_routing_telemetry build/tests/test_routing_stop_sequence
+test-routing: server-routing build/tests/test_routing_telemetry build/tests/test_routing_stop_sequence test-server-io-faults
 	@./build/tests/test_routing_telemetry
 	@./build/tests/test_routing_stop_sequence
 	@python3 tests/test_routing_tcp.py build/bin/vctl-routing-server
