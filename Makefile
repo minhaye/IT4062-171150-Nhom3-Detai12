@@ -1,5 +1,4 @@
-# M1: shared protocol/transport + test-only TCP framing listener.
-# M2: Controller CLI skeleton (Member 2).
+# M1/M2/M3 core + Controller CLI.
 .DEFAULT_GOAL := help
 
 CXX ?= g++
@@ -15,17 +14,25 @@ TEST_BINS := $(addprefix build/tests/,$(TESTS))
 CONTROLLER_TESTS := test_controller
 CONTROLLER_TEST_BINS := $(addprefix build/tests/,$(CONTROLLER_TESTS))
 
-.PHONY: help all server controller test test-protocol test-server test-controller api-check check-toolchain clean
+.PHONY: help all server server-auth server-routing controller test test-protocol test-server test-auth test-m3 test-control-gate test-routing test-vehicle-safety test-routing-mocks test-routing-backpressure test-controller demo-mocks api-check check-toolchain clean
 
 help:
-	@printf '%s\n' 'IT4062 Topic 12 - M1 transport core + Controller CLI' \
-	  'make all            Build implemented executables and tests' \
+	@printf '%s\n' 'IT4062 Topic 12 - M1/M2/M3 core and Controller CLI' \
+	  'make all            Build available executables and tests' \
 	  'make server         Build M1 test-only listener (NO auth/routing)' \
-	  'make controller     Build Controller CLI executable' \
+	  'make server-auth    Build M2-C presence listener (NO routing)' \
+	  'make server-routing Build M3-A3 TCP router (NO hardware)' \
+	  'make controller     Build Controller CLI executable (Member 2)' \
 	  'make test-protocol  Run codec/framing/socket primitive tests' \
 	  'make test-controller Run Controller unit tests (Member 2)' \
 	  'make test-server    Run M1 listener isolation integration test' \
-	  'make test           Run all M1 tests' \
+	  'make test-auth      Run M2-A/B/C authentication and registry tests' \
+	  'make test-routing  Run M3-A3 routing integration test' \
+	  'make test-vehicle-safety Run VehicleSafety core tests' \
+	  'make test-routing-mocks Run 16 ACTIVE pair TCP mock regression' \
+	  'make test-routing-backpressure Run slow-client/TX backpressure TCP tests' \
+	  'make demo-mocks    Print 5-step, no-hardware Server demo' \
+	  'make test           Run all implemented tests' \
 	  'make api-check      Compile shared header declarations only' \
 	  'make clean          Remove build/ outputs'
 
@@ -38,11 +45,25 @@ api-check:
 	@$(CXX) $(CPPFLAGS) $(CXXFLAGS) -fsyntax-only tests/api_contract_compile.cpp
 	@printf '%s\n' 'Shared API declarations compile (syntax only).'
 
-all: server controller $(TEST_BINS) $(CONTROLLER_TEST_BINS)
+all: server server-auth server-routing controller $(TEST_BINS) $(CONTROLLER_TEST_BINS) build/tests/test_auth_crypto build/tests/test_pair_registry build/tests/test_application_guard build/tests/test_control_gate build/tests/test_vehicle_safety
 
 server: build/bin/vctl-server
 
+server-auth: build/bin/vctl-auth-server
+
+server-routing: build/bin/vctl-routing-server
+
 controller: build/bin/vctl-controller
+
+# Router riêng giữ nguyên M2 listener và các regression tests cũ.
+build/bin/vctl-routing-server: src/server/routing_listener.cpp src/server/control_gate.cpp src/server/control_gate.hpp src/server/auth.cpp src/server/credentials.cpp src/server/pair_registry.cpp src/server/application_guard.cpp $(COMMON)
+	@mkdir -p build/bin
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) src/server/routing_listener.cpp src/server/control_gate.cpp src/server/auth.cpp src/server/credentials.cpp src/server/pair_registry.cpp src/server/application_guard.cpp $(COMMON) -o $@ -lcrypto
+
+# Build demo riêng, giữ nguyên vctl-server M1 để regression tests không bị đổi.
+build/bin/vctl-auth-server: src/server/auth_listener.cpp src/server/auth.cpp src/server/auth.hpp src/server/credentials.cpp src/server/credentials.hpp src/server/pair_registry.cpp src/server/pair_registry.hpp src/server/application_guard.cpp src/server/application_guard.hpp $(COMMON)
+	@mkdir -p build/bin
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) src/server/auth_listener.cpp src/server/auth.cpp src/server/credentials.cpp src/server/pair_registry.cpp src/server/application_guard.cpp $(COMMON) -o $@ -lcrypto
 
 build/bin/vctl-server: src/server/main.cpp $(COMMON) include/vctl/protocol.hpp include/vctl/frame_parser.hpp include/vctl/transport.hpp
 	@mkdir -p build/bin
@@ -56,6 +77,44 @@ build/tests/%: tests/%.cpp $(COMMON) include/vctl/protocol.hpp include/vctl/fram
 	@mkdir -p build/tests
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $< $(COMMON) -o $@ $(LDLIBS)
 
+# OpenSSL libcrypto chỉ dùng trong module auth, không thêm dependency cho M1.
+build/tests/test_auth_crypto: tests/test_auth_crypto.cpp src/server/auth.cpp src/server/auth.hpp include/vctl/protocol.hpp
+	@mkdir -p build/tests
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_auth_crypto.cpp src/server/auth.cpp -o $@ -lcrypto
+
+build/tests/test_pair_registry: tests/test_pair_registry.cpp src/server/pair_registry.cpp src/server/pair_registry.hpp src/server/credentials.hpp
+	@mkdir -p build/tests
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_pair_registry.cpp src/server/pair_registry.cpp -o $@
+
+build/tests/test_application_guard: tests/test_application_guard.cpp src/server/application_guard.cpp src/server/application_guard.hpp
+	@mkdir -p build/tests
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_application_guard.cpp src/server/application_guard.cpp -o $@
+
+build/tests/test_control_gate: tests/test_control_gate.cpp src/server/control_gate.cpp src/server/control_gate.hpp
+	@mkdir -p build/tests
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_control_gate.cpp src/server/control_gate.cpp -o $@
+
+# VehicleSafety độc lập TCP và hardware: có thể unit test bằng fake monotonic clock.
+build/tests/test_vehicle_safety: tests/test_vehicle_safety.cpp src/vehicle/vehicle_safety.cpp src/vehicle/vehicle_safety.hpp include/vctl/protocol.hpp
+	@mkdir -p build/tests
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_vehicle_safety.cpp src/vehicle/vehicle_safety.cpp -o $@
+
+test-vehicle-safety: build/tests/test_vehicle_safety
+	@./build/tests/test_vehicle_safety
+
+test-control-gate: build/tests/test_control_gate
+	@./build/tests/test_control_gate
+
+test-m3: build/tests/test_application_guard server-auth test-control-gate
+	@./build/tests/test_application_guard
+	@python3 tests/test_application_guard_tcp.py build/bin/vctl-auth-server
+
+test-auth: build/tests/test_auth_crypto build/tests/test_pair_registry server-auth
+	@./build/tests/test_auth_crypto
+	@./build/tests/test_pair_registry
+	@python3 tests/test_auth_listener.py build/bin/vctl-auth-server
+	@python3 tests/test_pair_registry_tcp.py build/bin/vctl-auth-server
+
 test-protocol: $(TEST_BINS)
 	@set -e; for test in $(TEST_BINS); do ./$$test; done
 
@@ -65,7 +124,19 @@ test-controller: $(CONTROLLER_TEST_BINS)
 test-server: server
 	python3 tests/test_listener.py build/bin/vctl-server
 
-test: test-protocol test-server test-controller
+test-routing: server-routing
+	@python3 tests/test_routing_tcp.py build/bin/vctl-routing-server
+
+test-routing-mocks: server-routing
+	@python3 tests/test_routing_16pairs_tcp.py build/bin/vctl-routing-server
+
+test-routing-backpressure: server-routing
+	@python3 tests/test_routing_backpressure_tcp.py build/bin/vctl-routing-server
+
+demo-mocks: server-routing
+	@python3 tests/test_routing_16pairs_tcp.py build/bin/vctl-routing-server --demo
+
+test: test-protocol test-server test-auth test-m3 test-routing test-routing-mocks test-vehicle-safety test-controller
 
 clean:
 	@rm -rf build/

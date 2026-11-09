@@ -6,8 +6,8 @@ BasedOnStyle: LLVM
 Language: Cpp
 Standard: c++17
 
-# Editor width: start at 120 columns; raise to 140 if needed on a 2K/4K monitor.
-ColumnLimit: 120
+# Editor width: start at 200 columns; raise to 140 if needed on a 2K/4K monitor.
+ColumnLimit: 300
 IndentWidth: 4
 ContinuationIndentWidth: 4
 TabWidth: 4
