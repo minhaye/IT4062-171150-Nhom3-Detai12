@@ -1,5 +1,6 @@
 #include "server/auth.hpp"
 #include "server/credentials.hpp"
+#include "server/pair_registry.hpp"
 #include "vctl/frame_parser.hpp"
 #include "vctl/protocol.hpp"
 #include "vctl/transport.hpp"
@@ -28,6 +29,7 @@ namespace {
 namespace protocol = vctl::protocol;
 namespace net = vctl::net;
 namespace auth = vctl::server::auth;
+namespace server = vctl::server;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 
@@ -50,6 +52,9 @@ struct Peer {
     Clock::time_point deadline{};
     Clock::time_point tx_progress = Clock::now();
     std::string owner_id;
+    std::string pair_id;
+    server::ConnectionGeneration generation = 0;
+    std::uint8_t disconnect_reason = 3; // CONNECTION_FAILED mặc định.
     bool closed = false;
 
     explicit Peer(int fd) : socket(fd) {}
@@ -117,7 +122,7 @@ void flush_tx(Peer& peer) {
 
 void handle_frame(Peer& peer, const protocol::RawFrame& raw,
                   const vctl::server::CredentialMap& credentials,
-                  const std::vector<Peer>& peers) {
+                  const std::vector<Peer>& peers, server::PairRegistry& registry) {
     if (peer.closed || peer.phase == Phase::Closing) return;
     const auto decoded = protocol::decode_payload(raw.message_type, raw.payload);
     if (std::holds_alternative<protocol::CodecError>(decoded)) {
@@ -154,12 +159,22 @@ void handle_frame(Peer& peer, const protocol::RawFrame& raw,
                 return;
             }
         }
+        // Ràng buộc generation với role/pair đã cấu hình, không lấy từ client.
+        if (!registry.attach(*id, peer.generation)) {
+            queue_failure(peer, protocol::AuthResult{3}); // ALREADY_CONNECTED.
+            return;
+        }
         peer.owner_id = *id;
+        peer.pair_id = identity->second.pair_id;
         peer.phase = Phase::Authenticated;
-        // Status OFFLINE cho M2-B: chưa có pair activation / routing.
+        // Có đủ hai socket auth KHÔNG đồng nghĩa đã application-active.
+        // M3 mới có routing + receipt barrier nên tuyệt đối chưa phát ONLINE.
         if (!queue_message(peer, protocol::AuthResult{0}) ||
             !queue_message(peer, protocol::PeerStatus{0, 0})) {
             peer.closed = true;
+        }
+        if (registry.both_authenticated(peer.pair_id)) {
+            std::cout << "PAIR_PRESENT_WAITING " << peer.pair_id << '\n';
         }
         return;
     }
@@ -178,7 +193,7 @@ void handle_frame(Peer& peer, const protocol::RawFrame& raw,
 }
 
 void receive_peer(Peer& peer, const vctl::server::CredentialMap& credentials,
-                  const std::vector<Peer>& peers) {
+                  const std::vector<Peer>& peers, server::PairRegistry& registry) {
     std::array<std::uint8_t, 1024> buffer{};
     for (int i = 0; i < 4 && !peer.closed; ++i) {
         const auto io = net::recv_some(peer.socket.get(), buffer.data(), buffer.size());
@@ -186,18 +201,54 @@ void receive_peer(Peer& peer, const vctl::server::CredentialMap& credentials,
         if (io.status == net::IoStatus::Interrupted) continue;
         if (io.status == net::IoStatus::Closed) {
             // EOF giữa frame là lỗi framing; cả hai đều phải teardown connection.
-            (void)peer.parser.finish_on_eof();
+            peer.disconnect_reason = peer.parser.finish_on_eof() == protocol::ParseStatus::Ok
+                                         ? 2 : 3; // DISCONNECTED hoặc CONNECTION_FAILED.
             peer.closed = true;
             return;
         }
         if (io.status != net::IoStatus::Progress) { peer.closed = true; return; }
         const auto result = peer.parser.feed(buffer.data(), io.bytes,
-            [&](protocol::RawFrame&& raw) { handle_frame(peer, raw, credentials, peers); });
+            [&](protocol::RawFrame&& raw) { handle_frame(peer, raw, credentials, peers, registry); });
         if (result.status != protocol::ParseStatus::Ok) {
             peer.closed = true; // Không resynchronize stream bị lỗi fatal.
             return;
         }
     }
+}
+
+// Teardown tách khỏi vector::erase để stale generation không làm mất slot mới.
+// Nếu counterpart còn sống, gửi OFFLINE với lý do disconnect; không gửi ONLINE
+// vì M2-C chưa cho phép cặp bắt đầu traffic điều khiển.
+void cleanup_peers(std::vector<Peer>& peers, server::PairRegistry& registry) {
+    // Có thể đóng thêm một socket khi thông báo OFFLINE bị backpressure.
+    // Duyệt đến khi mọi owner đóng đều được detach, tránh quên slot khi
+    // peer cần detach nằm trước peer vừa gây lỗi gửi thông báo.
+    bool released = false;
+    do {
+        released = false;
+        for (auto& peer : peers) {
+            if (!peer.closed || peer.owner_id.empty()) continue;
+            const auto owner_id = std::move(peer.owner_id);
+            peer.owner_id.clear(); // Mỗi generation chỉ release đúng một lần.
+            released = true;
+            const auto counterpart = registry.counterpart(owner_id);
+            if (!registry.detach(owner_id, peer.generation)) continue;
+            if (counterpart) {
+                for (auto& other : peers) {
+                    if (!other.closed && other.generation == *counterpart &&
+                        other.phase == Phase::Authenticated) {
+                        if (!queue_message(other,
+                              protocol::PeerStatus{0, peer.disconnect_reason})) {
+                            other.closed = true;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    } while (released);
+    peers.erase(std::remove_if(peers.begin(), peers.end(),
+                [](const Peer& p) { return p.closed; }), peers.end());
 }
 
 bool parse_port(const std::string& text, std::uint16_t& port) {
@@ -246,12 +297,14 @@ int run(const std::string& ip, std::uint16_t port,
         std::perror("getsockname"); return 1;
     }
     std::cout << "M2-B AUTH-ONLY: NO ROUTING OR ACTUATION\n";
+    std::cout << "M2-C PAIR-PRESENCE: NO ROUTING OR ACTUATION\n";
     std::cout << "LISTENING " << ip << ' ' << ntohs(address.sin_port) << std::endl;
     std::vector<Peer> peers;
+    server::PairRegistry registry(credentials);
+    server::ConnectionGeneration next_generation = 1;
     while (!stop_requested) {
         enforce_deadlines(peers, Clock::now());
-        peers.erase(std::remove_if(peers.begin(), peers.end(),
-                    [](const Peer& p) { return p.closed; }), peers.end());
+        cleanup_peers(peers, registry);
 
         std::vector<pollfd> pollfds;
         pollfds.reserve(peers.size() + 1);
@@ -276,7 +329,7 @@ int run(const std::string& ip, std::uint16_t port,
             if (events & POLLOUT) flush_tx(peer);
             if (!peer.closed && (events & (POLLIN | POLLHUP)) &&
                 (peer.phase == Phase::AwaitResponse || peer.phase == Phase::Authenticated)) {
-                receive_peer(peer, credentials, peers);
+                receive_peer(peer, credentials, peers, registry);
             }
         }
         if (pollfds[0].revents & POLLIN) {
@@ -291,8 +344,11 @@ int run(const std::string& ip, std::uint16_t port,
                     break;
                 }
                 if (peers.size() >= MAX_PEERS) { (void)::close(fd); continue; }
+                // Không dùng fd làm identity: fd có thể tái sử dụng sau close().
+                if (next_generation == 0) { (void)::close(fd); continue; }
                 peers.emplace_back(fd);
                 auto& peer = peers.back();
+                peer.generation = next_generation++;
                 if (!auth::generate_nonce(peer.nonce) ||
                     !queue_message(peer, protocol::AuthChallenge{peer.nonce})) {
                     peer.closed = true;

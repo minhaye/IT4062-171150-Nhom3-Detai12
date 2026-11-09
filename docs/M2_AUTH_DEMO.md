@@ -46,3 +46,10 @@ kiểm tra thành công, unknown ID, sai HMAC, duplicate, bad frame, sai độ d
 
 Khi test M2-B PASS vẫn **chưa được tuyên bố toàn M2 PASS**; cần patch M2-C pair registry,
 trạng thái ONLINE/OFFLINE và integration test Controller-first/Vehicle-first.
+
+## Phần mở rộng M2-C
+
+Xem `docs/M2_PAIR_REGISTRY.md`: registry đã biết cả hai owner của 16 cặp,
+nhưng demo này vẫn **không routing và không phát ONLINE** trước khi M3 cung
+cấp application readiness. Kiểm thử qua `tests/test_pair_registry.cpp` và
+`tests/test_pair_registry_tcp.py`.
