@@ -1,0 +1,48 @@
+name: IT4062 stable regression
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  stable-regression:
+    name: stable-regression
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install C++ dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ make python3 libssl-dev
+      - name: API declaration check
+        run: make api-check
+      - name: Build with warnings as errors
+        run: make CXXFLAGS='-std=c++17 -Wall -Wextra -Wpedantic -Werror -O0 -g' all
+      - name: Stable unit and TCP regression tests
+        run: |
+          make CXXFLAGS='-std=c++17 -Wall -Wextra -Wpedantic -Werror -O0 -g' \
+            test-protocol test-server test-auth test-m3 test-routing \
+            test-routing-mocks test-vehicle-safety
+      - name: Note on exploratory checks
+        run: echo 'Scheduling-sensitive backpressure stress test is NOT a required CI gate.'
+
+  exploratory-backpressure:
+    name: exploratory-backpressure
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ make python3 libssl-dev
+      - name: Run observational TCP stress test
+        run: make test-routing-backpressure
