@@ -1,0 +1,164 @@
+#include "vehicle/vehicle_safety.hpp"
+
+namespace vctl::vehicle {
+namespace {
+constexpr std::uint8_t WAITING_FOR_CONTROL = 2;
+constexpr std::uint8_t FRESH_CONTROL = 3;
+constexpr std::uint8_t EXPLICIT_STOP = 4;
+constexpr std::uint8_t CONTROL_TIMEOUT_REASON = 5;
+constexpr std::uint8_t BACKEND_FAULT_REASON = 6;
+
+bool normalized(std::int16_t value) noexcept {
+    return value >= -100 && value <= 100;
+}
+} // namespace
+
+VehicleSafety::VehicleSafety(bool backend_ready) noexcept : backend_ready_(backend_ready) {}
+
+void VehicleSafety::enter_safe(std::uint8_t reason) noexcept {
+    // Mọi SAFE transition vô hiệu hóa backend work của episode trước.
+    ++epoch_;
+    armed_ = false;
+    controlled_ = false;
+    freshness_active_ = false;
+    last_valid_control_.reset();
+    pending_backend_.reset();
+    applied_throttle_ = 0;
+    applied_steering_ = 0;
+    safe_reason_ = reason;
+}
+
+void VehicleSafety::peer_online() noexcept {
+    if (peer_active_) return;
+    peer_active_ = true;
+    highest_command_seq_ = 0;
+    armed_after_seq_ = 0;
+    last_applied_seq_ = 0;
+    // Lỗi backend/STOP/timeout còn ý nghĩa phải được giữ đến backend ACK mới.
+    const auto reason = backend_fault_ || safe_reason_ == BACKEND_FAULT_REASON
+        ? BACKEND_FAULT_REASON
+        : (safe_reason_ == EXPLICIT_STOP || safe_reason_ == CONTROL_TIMEOUT_REASON
+            ? safe_reason_ : WAITING_FOR_CONTROL);
+    enter_safe(reason);
+}
+
+void VehicleSafety::peer_offline() noexcept {
+    peer_active_ = false;
+    // OFFLINE chốt SAFE; không ghi đè lý do SAFE có ý nghĩa bằng WAITING.
+    const auto reason = backend_fault_ || safe_reason_ == BACKEND_FAULT_REASON
+        ? BACKEND_FAULT_REASON
+        : (safe_reason_ == EXPLICIT_STOP || safe_reason_ == CONTROL_TIMEOUT_REASON
+            ? safe_reason_ : WAITING_FOR_CONTROL);
+    enter_safe(reason);
+}
+
+void VehicleSafety::transport_lost() noexcept {
+    // TCP EOF/lỗi => SAFE ngay; không đợi 250 ms hoặc Server gửi STOP.
+    peer_offline();
+}
+
+bool VehicleSafety::valid_new_sequence(std::uint32_t sequence) const noexcept {
+    // Vehicle không đòi seq đầu tiên = 1: Vehicle-only reconnect có thể nhận seq 53.
+    return sequence > 0 && sequence > highest_command_seq_;
+}
+
+VehicleSafety::ControlDecision VehicleSafety::control(
+    const protocol::ControlState& input, TimePoint now) noexcept {
+    tick(now);
+    if (!peer_active_ || !valid_new_sequence(input.control_seq) ||
+        !normalized(input.throttle) || !normalized(input.steering)) {
+        return {};
+    }
+    highest_command_seq_ = input.control_seq;
+    // Receipt xác nhận nhận và kiểm tra hợp lệ, KHÔNG xác nhận backend đã áp dụng.
+    ControlDecision decision;
+    decision.receipt = true;
+    last_valid_control_ = now;
+    if (!armed_ || backend_fault_ || input.control_seq <= armed_after_seq_) {
+        return decision;
+    }
+    freshness_active_ = true;
+    pending_backend_ = BackendCommand{input.control_seq, input.throttle,
+                                      input.steering, epoch_};
+    decision.command = pending_backend_;
+    return decision;
+}
+
+bool VehicleSafety::stop(const protocol::Stop& input) noexcept {
+    const bool from_server = input.command_seq == 0 && input.reason == 2;
+    const bool from_controller = input.command_seq != 0 &&
+                                 (input.reason == 1 || input.reason == 3);
+    if (!from_server && !from_controller) return false;
+    // STOP cũ vẫn an toàn và có tác dụng, nhưng không được giảm watermark.
+    if (input.command_seq > highest_command_seq_)
+        highest_command_seq_ = input.command_seq;
+    enter_safe(EXPLICIT_STOP);
+    return true;
+}
+
+VehicleSafety::ArmResult VehicleSafety::unstop(const protocol::Unstop& input,
+                                                TimePoint now) noexcept {
+    tick(now);
+    if (!valid_new_sequence(input.command_seq)) return ArmResult::StaleSequence;
+    if (!peer_active_) return ArmResult::NotReady;
+    highest_command_seq_ = input.command_seq;
+    if (backend_fault_) return ArmResult::BackendFault;
+    if (!backend_ready_) return ArmResult::NotReady;
+    if (armed_) return ArmResult::InvalidState;
+
+    // Thành công chỉ mở latch SAFE_ARMED, không chạy xe và không xóa SAFE reason.
+    armed_ = true;
+    controlled_ = false;
+    armed_after_seq_ = input.command_seq;
+    pending_backend_.reset();
+    freshness_active_ = false;
+    last_valid_control_.reset();
+    return ArmResult::Ok;
+}
+
+bool VehicleSafety::backend_accepted(std::uint32_t sequence,
+                                      std::uint64_t epoch, TimePoint now) noexcept {
+    tick(now);
+    if (!peer_active_ || !armed_ || backend_fault_ || !freshness_active_ ||
+        !pending_backend_ || epoch != epoch_ ||
+        pending_backend_->epoch != epoch ||
+        pending_backend_->sequence != sequence) return false;
+
+    // Chỉ ACK của setpoint đang còn hiệu lực mới được chuyển sang CONTROLLED.
+    controlled_ = true;
+    last_applied_seq_ = sequence;
+    applied_throttle_ = pending_backend_->throttle;
+    applied_steering_ = pending_backend_->steering;
+    safe_reason_ = FRESH_CONTROL;
+    pending_backend_.reset();
+    return true;
+}
+
+void VehicleSafety::backend_fault() noexcept {
+    backend_fault_ = true;
+    enter_safe(BACKEND_FAULT_REASON);
+}
+
+void VehicleSafety::backend_recovered() noexcept {
+    // Hết lỗi backend KHÔNG tự arm hoặc replay lệnh điều khiển cũ.
+    backend_fault_ = false;
+}
+
+void VehicleSafety::set_backend_ready(bool ready) noexcept {
+    backend_ready_ = ready;
+    if (!ready) enter_safe(backend_fault_ ? BACKEND_FAULT_REASON : WAITING_FOR_CONTROL);
+}
+
+bool VehicleSafety::tick(TimePoint now) noexcept {
+    if (!freshness_active_ || !last_valid_control_) return false;
+    if (now - *last_valid_control_ < CONTROL_TIMEOUT) return false;
+    enter_safe(CONTROL_TIMEOUT_REASON);
+    return true;
+}
+
+protocol::VehicleStatus VehicleSafety::status() const noexcept {
+    return protocol::VehicleStatus{static_cast<std::uint8_t>(controlled_ ? 1 : 0),
+                                   static_cast<std::uint8_t>(controlled_ ? FRESH_CONTROL : safe_reason_)};
+}
+
+} // namespace vctl::vehicle

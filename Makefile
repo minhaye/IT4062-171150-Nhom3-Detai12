@@ -11,7 +11,7 @@ COMMON := src/common/protocol.cpp src/common/frame_parser.cpp src/common/transpo
 TESTS := test_protocol_metadata test_protocol_encode test_protocol_vectors test_frame_parser test_transport
 TEST_BINS := $(addprefix build/tests/,$(TESTS))
 
-.PHONY: help all server server-auth server-routing test test-protocol test-server test-auth test-m3 test-control-gate test-routing api-check check-toolchain clean
+.PHONY: help all server server-auth server-routing test test-protocol test-server test-auth test-m3 test-control-gate test-routing test-vehicle-safety api-check check-toolchain clean
 
 help:
 	@printf '%s\n' 'IT4062 Topic 12 - M1/M2 core and M3 routing prototype' \
@@ -23,6 +23,7 @@ help:
 	  'make test-server    Run M1 listener isolation integration test' \
 	  'make test-auth      Run M2-A/B/C authentication and registry tests' \
 	  'make test-routing  Run M3-A3 routing integration test' \
+	  'make test-vehicle-safety Run VehicleSafety core tests' \
 	  'make test           Run all implemented tests' \
 	  'make api-check      Compile shared header declarations only' \
 	  'make clean          Remove build/ outputs'
@@ -36,7 +37,7 @@ api-check:
 	@$(CXX) $(CPPFLAGS) $(CXXFLAGS) -fsyntax-only tests/api_contract_compile.cpp
 	@printf '%s\n' 'Shared API declarations compile (syntax only).'
 
-all: server server-auth server-routing $(TEST_BINS) build/tests/test_auth_crypto build/tests/test_pair_registry build/tests/test_application_guard build/tests/test_control_gate
+all: server server-auth server-routing $(TEST_BINS) build/tests/test_auth_crypto build/tests/test_pair_registry build/tests/test_application_guard build/tests/test_control_gate build/tests/test_vehicle_safety
 
 server: build/bin/vctl-server
 
@@ -79,6 +80,14 @@ build/tests/test_control_gate: tests/test_control_gate.cpp src/server/control_ga
 	@mkdir -p build/tests
 	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_control_gate.cpp src/server/control_gate.cpp -o $@
 
+# VehicleSafety độc lập TCP và hardware: có thể unit test bằng fake monotonic clock.
+build/tests/test_vehicle_safety: tests/test_vehicle_safety.cpp src/vehicle/vehicle_safety.cpp src/vehicle/vehicle_safety.hpp include/vctl/protocol.hpp
+	@mkdir -p build/tests
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_vehicle_safety.cpp src/vehicle/vehicle_safety.cpp -o $@
+
+test-vehicle-safety: build/tests/test_vehicle_safety
+	@./build/tests/test_vehicle_safety
+
 test-control-gate: build/tests/test_control_gate
 	@./build/tests/test_control_gate
 
@@ -101,7 +110,7 @@ test-server: server
 test-routing: server-routing
 	@python3 tests/test_routing_tcp.py build/bin/vctl-routing-server
 
-test: test-protocol test-server test-auth test-m3 test-routing
+test: test-protocol test-server test-auth test-m3 test-routing test-vehicle-safety
 
 clean:
 	@rm -rf build/
