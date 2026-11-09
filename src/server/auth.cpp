@@ -14,6 +14,7 @@
 namespace vctl::server::auth {
 namespace {
 
+// Kiểm tra byte có thuộc tập ký tự ASCII hợp lệ của client_id hay không.
 bool valid_id_char(std::uint8_t c) noexcept {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
            (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
@@ -21,6 +22,7 @@ bool valid_id_char(std::uint8_t c) noexcept {
 
 } // namespace
 
+// Mã hóa ID dài 1–32 ký tự hợp lệ và đệm NUL; xóa đầu ra khi thất bại.
 bool encode_client_id(std::string_view id, ClientIdField& out) noexcept {
     out.fill(0);
     if (id.empty() || id.size() > out.size()) return false;
@@ -35,6 +37,7 @@ bool encode_client_id(std::string_view id, ClientIdField& out) noexcept {
     return true;
 }
 
+// Đọc ID chuẩn từ trường cố định; trả nullopt nếu ký tự hoặc đệm NUL sai.
 std::optional<std::string> decode_client_id(const ClientIdField& field) {
     std::size_t length = 0;
     bool in_padding = false;
@@ -50,6 +53,7 @@ std::optional<std::string> decode_client_id(const ClientIdField& field) {
     return std::string(reinterpret_cast<const char*>(field.data()), length);
 }
 
+// Lấy đủ nonce ngẫu nhiên từ hệ điều hành; xóa đầu ra và trả false nếu lỗi.
 bool generate_nonce(Nonce& out) noexcept {
     out.fill(0);
     std::size_t written = 0;
@@ -67,6 +71,8 @@ bool generate_nonce(Nonce& out) noexcept {
     return true;
 }
 
+// Tính HMAC-SHA256 của nonce nối với trường ID có đệm bằng khóa bí mật.
+// Trả nullopt nếu khóa không hợp lệ hoặc thư viện mật mã thất bại.
 std::optional<Authenticator> compute_authenticator(
     const Secret& secret, const Nonce& nonce, const ClientIdField& id) {
     if (secret.empty() || secret.size() > static_cast<std::size_t>(INT_MAX)) {
@@ -87,6 +93,7 @@ std::optional<Authenticator> compute_authenticator(
     return output;
 }
 
+// Tính HMAC kỳ vọng và so sánh thời gian hằng với giá trị nhận được.
 bool verify_authenticator(const Secret& secret, const Nonce& nonce,
                           const ClientIdField& id, const Authenticator& received) {
     const auto expected = compute_authenticator(secret, nonce, id);

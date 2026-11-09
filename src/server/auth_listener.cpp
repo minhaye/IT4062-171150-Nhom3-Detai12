@@ -39,6 +39,7 @@ constexpr auto TX_STALL_TIMEOUT = 1000ms;
 constexpr std::size_t MAX_PEERS = 64; // M2-B test capacity; không phải số cặp đã active.
 constexpr std::size_t MAX_PENDING_FRAMES = 3;
 volatile std::sig_atomic_t stop_requested = 0;
+// Đặt cờ yêu cầu vòng lặp chính dừng khi nhận tín hiệu.
 void on_signal(int) { stop_requested = 1; }
 
 enum class Phase { SendingChallenge, AwaitResponse, Authenticated, Closing };
@@ -58,9 +59,11 @@ struct Peer {
     std::uint8_t disconnect_reason = 3; // CONNECTION_FAILED mặc định.
     bool closed = false;
 
+    // Nhận quyền sở hữu socket cùng trạng thái xác thực riêng của kết nối.
     explicit Peer(int fd) : socket(fd) {}
 };
 
+// Mã hóa và xếp khung theo thứ tự gửi; trả false nếu lỗi hoặc hàng đợi đầy.
 bool queue_message(Peer& peer, const protocol::Message& message) {
     auto encoded = protocol::encode_frame(message);
     auto* frame = std::get_if<std::vector<std::uint8_t>>(&encoded);
@@ -74,6 +77,7 @@ bool queue_message(Peer& peer, const protocol::Message& message) {
     return true;
 }
 
+// Xếp phản hồi lỗi rồi chuyển sang đóng sau khi gửi; đóng ngay nếu không xếp được.
 void queue_failure(Peer& peer, const protocol::Message& message) {
     if (!queue_message(peer, message)) {
         peer.closed = true;
@@ -82,6 +86,8 @@ void queue_failure(Peer& peer, const protocol::Message& message) {
     peer.phase = Phase::Closing; // Chỉ đóng sau khi byte trả lời đã được gửi hết.
 }
 
+// Gửi tối đa bốn lượt không chặn và giữ nguyên khung đang gửi dở.
+// Chỉ bắt đầu hạn xác thực sau khi gửi trọn challenge; đóng sau phản hồi cuối.
 void flush_tx(Peer& peer) {
     for (int attempts = 0; attempts < 4 && !peer.closed; ++attempts) {
         if (peer.tx.empty()) {
@@ -121,6 +127,8 @@ void flush_tx(Peer& peer) {
     }
 }
 
+// Giải mã khung, xác thực ID/HMAC và gắn quyền sở hữu phiên vào registry.
+// Sau xác thực chỉ áp dụng chính sách WAITING, không phát ONLINE hay định tuyến.
 void handle_frame(Peer& peer, const protocol::RawFrame& raw,
                   const vctl::server::CredentialMap& credentials,
                   const std::vector<Peer>& peers, server::PairRegistry& registry) {
@@ -205,6 +213,8 @@ void handle_frame(Peer& peer, const protocol::RawFrame& raw,
     }
 }
 
+// Nhận tối đa bốn lượt byte và chuyển khung đầy đủ sang xử lý xác thực/WAITING.
+// Đánh dấu đóng khi EOF hoặc lỗi luồng; không cố đồng bộ lại framing hỏng.
 void receive_peer(Peer& peer, const vctl::server::CredentialMap& credentials,
                   const std::vector<Peer>& peers, server::PairRegistry& registry) {
     std::array<std::uint8_t, 1024> buffer{};
@@ -264,6 +274,7 @@ void cleanup_peers(std::vector<Peer>& peers, server::PairRegistry& registry) {
                 [](const Peer& p) { return p.closed; }), peers.end());
 }
 
+// Đọc toàn bộ chuỗi thành cổng 0–65535; trả false nếu chuyển đổi thất bại.
 bool parse_port(const std::string& text, std::uint16_t& port) {
     if (text.empty()) return false;
     try {
@@ -275,6 +286,7 @@ bool parse_port(const std::string& text, std::uint16_t& port) {
     } catch (...) { return false; }
 }
 
+// Đóng kết nối gửi không tiến triển và xếp AUTH_TIMEOUT khi quá hạn xác thực.
 void enforce_deadlines(std::vector<Peer>& peers, Clock::time_point now) {
     for (auto& peer : peers) {
         if (peer.closed) continue;
@@ -289,6 +301,8 @@ void enforce_deadlines(std::vector<Peer>& peers, Clock::time_point now) {
     }
 }
 
+// Chạy vòng poll không chặn để nhận kết nối, xác thực và quản lý hiện diện cặp.
+// Kiểm tra hạn và dọn quyền sở hữu từng phiên; không định tuyến dữ liệu điều khiển.
 int run(const std::string& ip, std::uint16_t port,
         const vctl::server::CredentialMap& credentials) {
     net::UniqueFd listener(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
@@ -374,6 +388,7 @@ int run(const std::string& ip, std::uint16_t port,
 }
 } // namespace
 
+// Đọc tùy chọn và cấu hình xác thực, đăng ký tín hiệu rồi chạy listener auth-only.
 int main(int argc, char** argv) {
     std::string ip = "127.0.0.1";
     std::uint16_t port = 9001;

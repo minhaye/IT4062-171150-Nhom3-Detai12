@@ -4,6 +4,8 @@
 
 namespace vctl::protocol {
 
+// Ghép các đoạn byte và gọi callback ngay khi đủ khung; chỉ giữ một khung dở.
+// Trả số byte đã nhận, số khung đã phát và lỗi framing; không dò lại magic khi lỗi.
 ParseResult FrameParser::feed(const std::uint8_t* data, std::size_t length,
                               const FrameHandler& on_frame) {
     ParseResult result;
@@ -52,12 +54,15 @@ ParseResult FrameParser::feed(const std::uint8_t* data, std::size_t length,
     return result;
 }
 
+// Báo lỗi EOF bị cắt cụt nếu vẫn còn byte của khung chưa hoàn chỉnh.
 ParseStatus FrameParser::finish_on_eof() const noexcept {
     return buffered_ == 0 ? ParseStatus::Ok : ParseStatus::TruncatedAtEof;
 }
 
+// Xóa dữ liệu dở để dùng cho kết nối mới, không sửa luồng đang bị hỏng.
 void FrameParser::reset() noexcept { buffered_ = 0; }
 
+// Trả số byte của khung dở đang được giữ trong bộ đệm.
 std::size_t FrameParser::buffered_bytes() const noexcept { return buffered_; }
 
 } // namespace vctl::protocol

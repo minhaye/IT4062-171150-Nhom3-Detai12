@@ -33,37 +33,54 @@ public:
         std::optional<BackendCommand> command; // Không có => không được tác động backend.
     };
 
+    // Khởi tạo SAFE_LOCKED với mức sẵn sàng backend được cung cấp.
     explicit VehicleSafety(bool backend_ready = false) noexcept;
 
     // PEER_STATUS(ONLINE) mở một lifecycle Controller mới; không tự arm.
     // Nếu TCP Vehicle kết nối lại, đối tượng mới cũng bắt đầu SAFE_LOCKED.
     void peer_online() noexcept;
+    // Đánh dấu peer OFFLINE và khóa SAFE ngay, giữ lý do an toàn còn ý nghĩa.
     void peer_offline() noexcept;
+    // Khóa SAFE ngay khi mất TCP tới Server, không chờ timeout điều khiển.
     void transport_lost() noexcept;
 
+    // Trả quyết định receipt và lệnh backend tùy chọn; control khi khóa không được phát lại.
     ControlDecision control(const protocol::ControlState& input, TimePoint now) noexcept;
+    // Áp dụng STOP hợp lệ kể cả số thứ tự cũ, nhưng không giảm mốc đã thấy.
     bool stop(const protocol::Stop& input) noexcept;
+    // Trả kết quả mở khóa; thành công chỉ arm, không trực tiếp tạo chuyển động.
     ArmResult unstop(const protocol::Unstop& input, TimePoint now) noexcept;
 
     // Mô phỏng/backend thật phải chỉ xác nhận lệnh hiện hành, đúng epoch.
     bool backend_accepted(std::uint32_t sequence, std::uint64_t epoch,
                           TimePoint now) noexcept;
+    // Ghi nhận lỗi backend và khóa SAFE, vô hiệu hóa lệnh/ACK cũ.
     void backend_fault() noexcept;
+    // Xóa cờ lỗi backend mà không tự arm hay khôi phục lệnh cũ.
     void backend_recovered() noexcept;
+    // Cập nhật mức sẵn sàng; chuyển sang không sẵn sàng buộc khóa SAFE.
     void set_backend_ready(bool ready) noexcept;
 
     // Trả true nếu tick này phát hiện mất control freshness và chuyển SAFE.
     bool tick(TimePoint now) noexcept;
 
+    // Trả chế độ và lý do an toàn hiện tại để Agent tạo VEHICLE_STATUS.
     protocol::VehicleStatus status() const noexcept;
+    // Trả số thứ tự control cuối được backend chấp nhận, không phải receipt mạng.
     std::uint32_t last_applied_control_seq() const noexcept { return last_applied_seq_; }
+    // Trả giá trị ga đã áp dụng, bằng 0 khi chuyển SAFE.
     std::int16_t applied_throttle() const noexcept { return applied_throttle_; }
+    // Trả giá trị góc lái đã áp dụng, bằng 0 khi chuyển SAFE.
     std::int16_t applied_steering() const noexcept { return applied_steering_; }
+    // Cho biết vòng đời peer Controller có đang hoạt động hay không.
     bool peer_active() const noexcept { return peer_active_; }
+    // Cho biết UNSTOP đã mở khóa nội bộ; không đồng nghĩa xe đang CONTROLLED.
     bool armed() const noexcept { return armed_; }
 
 private:
+    // Khóa SAFE với lý do cho trước và tăng epoch để vô hiệu hóa công việc cũ.
     void enter_safe(std::uint8_t reason) noexcept;
+    // Kiểm tra số thứ tự dương mới hơn mốc đã thấy trong vòng đời hiện tại.
     bool valid_new_sequence(std::uint32_t sequence) const noexcept;
 
     bool peer_active_ = false;

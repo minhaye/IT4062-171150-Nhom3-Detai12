@@ -10,13 +10,17 @@ constexpr std::uint8_t INVALID_CONTROL_VALUE = 4;
 constexpr std::uint8_t INVALID_SEQUENCE = 5;
 constexpr std::uint8_t MALFORMED_MESSAGE = 7;
 
+// Kiểm tra giá trị ga hoặc góc lái nằm trong miền chuẩn hóa [-100, 100].
 bool normalized(std::int16_t x) noexcept { return x >= -100 && x <= 100; }
 
+// Tạo quyết định từ chối thông điệp nhưng giữ kết nối, kèm mã ERROR.
 WaitingDecision reject(std::uint8_t code) noexcept {
     return {WaitingAction::Reject, code};
 }
 } // namespace
 
+// Kiểm tra thông điệp theo vai trò khi cặp WAITING và trả chính sách xử lý.
+// Không lưu hay định tuyến dữ liệu; receipt hoặc kết quả UNSTOP lạc yêu cầu phải đóng.
 WaitingDecision check_waiting_message(EndpointRole role,
                                       const protocol::Message& message) noexcept {
     if (role == EndpointRole::Controller) {

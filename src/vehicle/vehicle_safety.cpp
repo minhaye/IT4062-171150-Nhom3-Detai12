@@ -8,13 +8,17 @@ constexpr std::uint8_t EXPLICIT_STOP = 4;
 constexpr std::uint8_t CONTROL_TIMEOUT_REASON = 5;
 constexpr std::uint8_t BACKEND_FAULT_REASON = 6;
 
+// Kiểm tra giá trị điều khiển thuộc miền chuẩn hóa [-100, 100].
 bool normalized(std::int16_t value) noexcept {
     return value >= -100 && value <= 100;
 }
 } // namespace
 
+// Khởi tạo SAFE_LOCKED và ghi nhận mức sẵn sàng ban đầu của backend.
 VehicleSafety::VehicleSafety(bool backend_ready) noexcept : backend_ready_(backend_ready) {}
 
+// Khóa SAFE với lý do cho trước, tăng epoch để vô hiệu hóa ACK backend cũ.
+// Xóa lệnh chờ, dừng theo dõi độ mới và đưa ga/góc lái áp dụng về 0.
 void VehicleSafety::enter_safe(std::uint8_t reason) noexcept {
     // Mọi SAFE transition vô hiệu hóa backend work của episode trước.
     ++epoch_;
@@ -28,6 +32,8 @@ void VehicleSafety::enter_safe(std::uint8_t reason) noexcept {
     safe_reason_ = reason;
 }
 
+// Bắt đầu vòng đời Controller mới, đặt lại số thứ tự nhưng không tự mở khóa.
+// Giữ lý do SAFE còn ý nghĩa cho đến khi backend chấp nhận lệnh mới.
 void VehicleSafety::peer_online() noexcept {
     if (peer_active_) return;
     peer_active_ = true;
@@ -42,6 +48,7 @@ void VehicleSafety::peer_online() noexcept {
     enter_safe(reason);
 }
 
+// Đánh dấu peer vắng mặt và khóa SAFE ngay, giữ lý do STOP/timeout/lỗi backend.
 void VehicleSafety::peer_offline() noexcept {
     peer_active_ = false;
     // OFFLINE chốt SAFE; không ghi đè lý do SAFE có ý nghĩa bằng WAITING.
@@ -52,16 +59,20 @@ void VehicleSafety::peer_offline() noexcept {
     enter_safe(reason);
 }
 
+// Xử lý mất kết nối Server bằng cách khóa SAFE tức thì như khi peer OFFLINE.
 void VehicleSafety::transport_lost() noexcept {
     // TCP EOF/lỗi => SAFE ngay; không đợi 250 ms hoặc Server gửi STOP.
     peer_offline();
 }
 
+// Chấp nhận số thứ tự dương lớn hơn mốc đã thấy, không bắt buộc bắt đầu từ 1.
 bool VehicleSafety::valid_new_sequence(std::uint32_t sequence) const noexcept {
     // Vehicle không đòi seq đầu tiên = 1: Vehicle-only reconnect có thể nhận seq 53.
     return sequence > 0 && sequence > highest_command_seq_;
 }
 
+// Kiểm tra control và thời gian, trả quyền gửi receipt độc lập với backend.
+// Chỉ tạo lệnh backend khi đã arm và control mới hơn UNSTOP; không lưu lệnh để phát lại khi khóa.
 VehicleSafety::ControlDecision VehicleSafety::control(
     const protocol::ControlState& input, TimePoint now) noexcept {
     tick(now);
@@ -84,6 +95,8 @@ VehicleSafety::ControlDecision VehicleSafety::control(
     return decision;
 }
 
+// Khóa SAFE với STOP hợp lệ, kể cả số thứ tự cũ; không giảm mốc đã thấy.
+// Chấp nhận riêng STOP tắt Server có số thứ tự 0 và lý do SERVER_SHUTDOWN.
 bool VehicleSafety::stop(const protocol::Stop& input) noexcept {
     const bool from_server = input.command_seq == 0 && input.reason == 2;
     const bool from_controller = input.command_seq != 0 &&
@@ -96,6 +109,8 @@ bool VehicleSafety::stop(const protocol::Stop& input) noexcept {
     return true;
 }
 
+// Kiểm tra phiên, số thứ tự và backend rồi trả kết quả mở khóa.
+// Thành công chỉ vào SAFE_ARMED; cần control mới và ACK backend trước khi CONTROLLED.
 VehicleSafety::ArmResult VehicleSafety::unstop(const protocol::Unstop& input,
                                                 TimePoint now) noexcept {
     tick(now);
@@ -116,6 +131,8 @@ VehicleSafety::ArmResult VehicleSafety::unstop(const protocol::Unstop& input,
     return ArmResult::Ok;
 }
 
+// Chỉ nhận ACK đúng lệnh đang chờ và epoch còn hiệu lực sau khi kiểm tra timeout.
+// Khi hợp lệ, vào CONTROLLED và cập nhật số thứ tự, ga/góc lái đã áp dụng.
 bool VehicleSafety::backend_accepted(std::uint32_t sequence,
                                       std::uint64_t epoch, TimePoint now) noexcept {
     tick(now);
@@ -134,21 +151,26 @@ bool VehicleSafety::backend_accepted(std::uint32_t sequence,
     return true;
 }
 
+// Ghi nhận lỗi backend và khóa SAFE, vô hiệu hóa các lệnh của đợt điều khiển cũ.
 void VehicleSafety::backend_fault() noexcept {
     backend_fault_ = true;
     enter_safe(BACKEND_FAULT_REASON);
 }
 
+// Xóa cờ lỗi backend nhưng giữ khóa và lý do SAFE, không tự khôi phục chuyển động.
 void VehicleSafety::backend_recovered() noexcept {
     // Hết lỗi backend KHÔNG tự arm hoặc replay lệnh điều khiển cũ.
     backend_fault_ = false;
 }
 
+// Cập nhật mức sẵn sàng backend; mất sẵn sàng buộc SAFE, sẵn sàng không tự arm.
 void VehicleSafety::set_backend_ready(bool ready) noexcept {
     backend_ready_ = ready;
     if (!ready) enter_safe(backend_fault_ ? BACKEND_FAULT_REASON : WAITING_FOR_CONTROL);
 }
 
+// Khóa SAFE khi control của đợt đang hoạt động cũ ít nhất 250 ms.
+// Trả true chỉ khi lần kiểm tra này gây chuyển trạng thái do timeout.
 bool VehicleSafety::tick(TimePoint now) noexcept {
     if (!freshness_active_ || !last_valid_control_) return false;
     if (now - *last_valid_control_ < CONTROL_TIMEOUT) return false;
@@ -156,6 +178,7 @@ bool VehicleSafety::tick(TimePoint now) noexcept {
     return true;
 }
 
+// Tạo trạng thái wire: chỉ báo CONTROLLED sau ACK hợp lệ, còn lại báo SAFE cùng lý do.
 protocol::VehicleStatus VehicleSafety::status() const noexcept {
     return protocol::VehicleStatus{static_cast<std::uint8_t>(controlled_ ? 1 : 0),
                                    static_cast<std::uint8_t>(controlled_ ? FRESH_CONTROL : safe_reason_)};

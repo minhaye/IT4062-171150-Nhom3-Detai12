@@ -45,6 +45,7 @@ constexpr auto TX_STALL_TIMEOUT = 1000ms;
 constexpr std::size_t MAX_PEERS = 64;
 constexpr std::size_t MAX_REQUIRED_EVENTS = 16;
 volatile std::sig_atomic_t stop_requested = 0;
+// Đặt cờ để vòng lặp chính kết thúc khi nhận tín hiệu dừng.
 void on_signal(int) { stop_requested = 1; }
 
 enum class Phase { SendingChallenge, AwaitResponse, Authenticated, Closing };
@@ -70,6 +71,7 @@ struct Peer {
     server::ConnectionGeneration generation = 0;
     std::uint8_t disconnect_reason = 3; // CONNECTION_FAILED
     bool closed = false;
+    // Nhận quyền sở hữu socket và tạo trạng thái RX/TX riêng cho kết nối.
     explicit Peer(int fd) : socket(fd) {}
 };
 
@@ -98,10 +100,12 @@ struct Server {
     std::vector<Peer> peers;
     server::ConnectionGeneration next_generation = 1;
 
+    // Giữ cấu hình xác thực và tạo trạng thái luồng riêng cho từng cặp.
     explicit Server(const server::CredentialMap& config) : credentials(config), registry(config) {
         for (const auto& entry : config) flows.try_emplace(entry.second.pair_id);
     }
 
+    // Tìm phiên đã xác thực còn sống theo generation, không dựa trên fd tái sử dụng.
     Peer* find(server::ConnectionGeneration generation) {
         if (generation == 0) return nullptr;
         for (auto& peer : peers)
@@ -110,13 +114,16 @@ struct Server {
         return nullptr;
     }
 
+    // Tìm peer đối diện cùng cặp qua generation đang được registry giữ.
     Peer* counterpart(const Peer& peer) {
         const auto generation = registry.counterpart(peer.owner_id);
         return generation ? find(*generation) : nullptr;
     }
 
+    // Trả trạng thái luồng của cặp đã gắn với peer.
     PairFlow& flow(const Peer& peer) { return flows.at(peer.pair_id); }
 
+    // Xếp sự kiện bắt buộc không gộp; đánh dấu đóng kết nối nếu hàng đợi đầy.
     bool required(Peer& peer, const protocol::Message& message) {
         if (peer.closed || peer.required.size() >= MAX_REQUIRED_EVENTS) {
             peer.closed = true;
@@ -126,10 +133,12 @@ struct Server {
         return true;
     }
 
+    // Xếp ERROR cho loại thông điệp liên quan qua hàng đợi sự kiện bắt buộc.
     void error(Peer& peer, std::uint8_t code, std::uint8_t related) {
         (void)required(peer, protocol::ErrorMessage{code, related});
     }
 
+    // Xếp phản hồi cuối và chuyển sang đóng sau khi gửi, nếu còn chỗ trong hàng đợi.
     void failure(Peer& peer, const protocol::Message& message) {
         if (required(peer, message)) peer.phase = Phase::Closing;
     }
@@ -177,6 +186,7 @@ struct Server {
         std::cout << "PAIR_ACTIVE " << peer.pair_id << '\n';
     }
 
+    // Kiểm tra Vehicle của cặp ACTIVE có snapshot được gate cho phép gửi hay không.
     bool has_control_work(const Peer& peer) {
         if (peer.phase != Phase::Authenticated || peer.owner_id.empty()) return false;
         const auto c = credentials.find(peer.owner_id);
@@ -185,6 +195,7 @@ struct Server {
         return state.active && state.gate.stage() == server::ControlGate::Stage::Selected;
     }
 
+    // Cho biết còn khung, sự kiện hoặc snapshot cần gửi để đăng ký POLLOUT.
     bool has_tx_work(const Peer& peer) {
         return !peer.tx.empty() || !peer.required.empty() ||
                peer.latest_telemetry.has_value() || has_control_work(peer);
@@ -212,6 +223,8 @@ struct Server {
         }
     }
 
+    // Giữ khung hiện tại hoặc chọn sự kiện trước control/telemetry khi TX rỗng.
+    // Mã hóa khung và ghi thông tin tương quan; đóng kết nối nếu không cài được khung.
     bool choose_next(Peer& peer) {
         if (!peer.tx.empty()) return true;
         peer.tx_kind = TxKind::None;
@@ -248,6 +261,8 @@ struct Server {
         return true;
     }
 
+    // Gửi có giới hạn, không thay khung dở; giữ barrier từ byte control đầu tiên.
+    // Chỉ bắt đầu hạn receipt sau khi gửi trọn control và ghi nhận tiến độ UNSTOP.
     void flush(Peer& peer) {
         for (int budget = 0; budget < 4 && !peer.closed; ++budget) {
             sync_zero_byte_tx(peer);
@@ -307,6 +322,8 @@ struct Server {
         }
     }
 
+    // Kiểm tra lệnh Controller theo trạng thái cặp, giá trị và số thứ tự chung.
+    // STOP hợp lệ vẫn có tác dụng khi cũ; hủy control chưa gửi và giao dịch UNSTOP.
     void handle_controller(Peer& peer, const protocol::Message& message) {
         PairFlow& state = flow(peer);
         // Dù đang WAITING vẫn giữ nguyên validation/ERROR behavior của M3-A1.
@@ -324,11 +341,13 @@ struct Server {
         Peer* vehicle = counterpart(peer);
         if (!vehicle) { state.active = false; error(peer, 3, type); return; }
 
+        // Kiểm tra số thứ tự mới: bắt đầu từ 1 và luôn lớn hơn mốc đã chấp nhận.
         auto check_seq = [&](std::uint32_t seq) {
             if (seq == 0 || (state.controller_watermark == 0 && seq != 1) ||
                 seq <= state.controller_watermark) return false;
             return true;
         };
+        // Kiểm tra ga hoặc góc lái nằm trong miền [-100, 100].
         auto normalized = [](std::int16_t x) { return x >= -100 && x <= 100; };
         if (const auto* control = std::get_if<protocol::ControlState>(&message)) {
             if (!normalized(control->throttle) || !normalized(control->steering)) {
@@ -358,12 +377,15 @@ struct Server {
         }
     }
 
+    // Ngừng định tuyến cặp và xếp lỗi đóng Vehicle khi mất đồng bộ receipt/giao dịch.
     void fatal_vehicle(Peer& peer, std::uint8_t related) {
         // Unsolicited receipt/result là mất đồng bộ. Không route thêm dữ liệu.
         flow(peer).active = false;
         failure(peer, protocol::ErrorMessage{5, related});
     }
 
+    // Kiểm tra receipt, kết quả UNSTOP, telemetry và trạng thái do Vehicle gửi.
+    // Chỉ chuyển kết quả đúng phiên/cặp ACTIVE; bỏ kết quả bị hủy và không tạo trạng thái giả.
     void handle_vehicle(Peer& peer, const protocol::Message& message) {
         PairFlow& state = flow(peer);
         const auto type = static_cast<std::uint8_t>(protocol::message_type(message));
@@ -419,6 +441,8 @@ struct Server {
         error(peer, 2, type);
     }
 
+    // Giải mã rồi xử lý xác thực hoặc phân luồng theo vai trò lấy từ cấu hình.
+    // Giữ AUTH_RESULT trước trạng thái peer và chỉ kích hoạt khi barrier cũ đã hết.
     void handle_frame(Peer& peer, const protocol::RawFrame& raw) {
         if (peer.closed || peer.phase == Phase::Closing) return;
         const auto decoded = protocol::decode_payload(raw.message_type, raw.payload);
@@ -472,6 +496,8 @@ struct Server {
         }
     }
 
+    // Nhận tối đa bốn lượt không chặn và xử lý các khung đầy đủ của riêng peer.
+    // Đánh dấu đóng khi EOF, lỗi socket hoặc framing hỏng.
     void receive(Peer& peer) {
         std::array<std::uint8_t, 1024> buffer{};
         for (int i = 0; i < 4 && !peer.closed; ++i) {
@@ -493,6 +519,8 @@ struct Server {
         }
     }
 
+    // Giải phóng đúng generation của phiên đóng, dọn giao dịch và thông báo OFFLINE.
+    // Giữ barrier Controller cũ đến receipt; xử lý cả các lần đóng lan do hàng đợi đầy.
     void cleanup() {
         bool released;
         do {
@@ -536,6 +564,8 @@ struct Server {
                     [](const Peer& p) { return p.closed; }), peers.end());
     }
 
+    // Kiểm tra hạn xác thực, TX không tiến triển, receipt và UNSTOP đã bị hủy.
+    // Đóng đúng kết nối lỗi theo thời gian đơn điệu, kể cả khi RX liên tục sẵn sàng.
     void deadlines(Clock::time_point now) {
         for (auto& peer : peers) {
             if (peer.closed) continue;
@@ -569,6 +599,7 @@ struct Server {
     }
 };
 
+// Đọc toàn bộ chuỗi thành cổng 0–65535; chỉ cập nhật đầu ra nếu hợp lệ.
 bool parse_port(const std::string& text, std::uint16_t& port) {
     if (text.empty()) return false;
     try {
@@ -580,6 +611,7 @@ bool parse_port(const std::string& text, std::uint16_t& port) {
     } catch (...) { return false; }
 }
 
+// Cấu hình TCP keepalive 5/2/3 để phát hiện kết nối nhàn rỗi đã mất.
 void configure_keepalive(int fd) {
     const int yes = 1, idle = 5, interval = 2, count = 3;
     (void)::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &yes, sizeof(yes));
@@ -588,6 +620,8 @@ void configure_keepalive(int fd) {
     (void)::setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
 }
 
+// Chạy router thử nghiệm trên một vòng poll với RX/TX và số lần accept có giới hạn.
+// Quản lý xác thực, hạn và vòng đời cặp; không trực tiếp điều khiển phần cứng.
 int run(const std::string& ip, std::uint16_t port, const server::CredentialMap& credentials) {
     net::UniqueFd listener(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
     if (!listener) { std::perror("socket"); return 1; }
@@ -664,6 +698,7 @@ int run(const std::string& ip, std::uint16_t port, const server::CredentialMap& 
 }
 } // namespace
 
+// Đọc tùy chọn/cấu hình, đăng ký tín hiệu dừng và khởi chạy router TCP thử nghiệm.
 int main(int argc, char** argv) {
     std::string ip = "127.0.0.1";
     std::uint16_t port = 9001;
