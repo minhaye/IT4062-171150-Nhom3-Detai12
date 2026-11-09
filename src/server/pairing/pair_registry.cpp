@@ -1,4 +1,4 @@
-#include "server/pair_registry.hpp"
+#include "server/pairing/pair_registry.hpp"
 
 namespace vctl::server {
 

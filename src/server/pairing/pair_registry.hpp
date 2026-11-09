@@ -1,6 +1,6 @@
 #pragma once
 
-#include "server/credentials.hpp"
+#include "server/auth/credentials.hpp"
 
 #include <cstdint>
 #include <map>

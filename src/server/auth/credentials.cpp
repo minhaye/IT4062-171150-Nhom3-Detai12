@@ -1,4 +1,4 @@
-#include "server/credentials.hpp"
+#include "server/auth/credentials.hpp"
 
 #include <sys/stat.h>
 

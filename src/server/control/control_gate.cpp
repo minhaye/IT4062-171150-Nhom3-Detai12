@@ -1,4 +1,4 @@
-#include "server/control_gate.hpp"
+#include "server/control/control_gate.hpp"
 
 namespace vctl::server {
 

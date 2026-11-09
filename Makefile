@@ -49,39 +49,39 @@ server-auth: build/bin/vctl-auth-server
 server-routing: build/bin/vctl-routing-server
 
 # Router riêng giữ nguyên M2 listener và các regression tests cũ.
-build/bin/vctl-routing-server: src/server/routing_listener.cpp src/server/control_gate.cpp src/server/control_gate.hpp src/server/auth.cpp src/server/credentials.cpp src/server/pair_registry.cpp src/server/application_guard.cpp $(COMMON)
+build/bin/vctl-routing-server: src/server/runtime/routing_listener.cpp src/server/control/control_gate.cpp src/server/control/control_gate.hpp src/server/auth/auth.cpp src/server/auth/credentials.cpp src/server/pairing/pair_registry.cpp src/server/control/application_guard.cpp $(COMMON)
 	@mkdir -p build/bin
-	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) src/server/routing_listener.cpp src/server/control_gate.cpp src/server/auth.cpp src/server/credentials.cpp src/server/pair_registry.cpp src/server/application_guard.cpp $(COMMON) -o $@ -lcrypto
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) src/server/runtime/routing_listener.cpp src/server/control/control_gate.cpp src/server/auth/auth.cpp src/server/auth/credentials.cpp src/server/pairing/pair_registry.cpp src/server/control/application_guard.cpp $(COMMON) -o $@ -lcrypto
 
 # Build demo riêng, giữ nguyên vctl-server M1 để regression tests không bị đổi.
-build/bin/vctl-auth-server: src/server/auth_listener.cpp src/server/auth.cpp src/server/auth.hpp src/server/credentials.cpp src/server/credentials.hpp src/server/pair_registry.cpp src/server/pair_registry.hpp src/server/application_guard.cpp src/server/application_guard.hpp $(COMMON)
+build/bin/vctl-auth-server: src/server/runtime/auth_listener.cpp src/server/auth/auth.cpp src/server/auth/auth.hpp src/server/auth/credentials.cpp src/server/auth/credentials.hpp src/server/pairing/pair_registry.cpp src/server/pairing/pair_registry.hpp src/server/control/application_guard.cpp src/server/control/application_guard.hpp $(COMMON)
 	@mkdir -p build/bin
-	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) src/server/auth_listener.cpp src/server/auth.cpp src/server/credentials.cpp src/server/pair_registry.cpp src/server/application_guard.cpp $(COMMON) -o $@ -lcrypto
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) src/server/runtime/auth_listener.cpp src/server/auth/auth.cpp src/server/auth/credentials.cpp src/server/pairing/pair_registry.cpp src/server/control/application_guard.cpp $(COMMON) -o $@ -lcrypto
 
-build/bin/vctl-server: src/server/main.cpp $(COMMON) include/vctl/protocol.hpp include/vctl/frame_parser.hpp include/vctl/transport.hpp
+build/bin/vctl-server: src/server/runtime/main.cpp $(COMMON) include/vctl/protocol.hpp include/vctl/frame_parser.hpp include/vctl/transport.hpp
 	@mkdir -p build/bin
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) src/server/main.cpp $(COMMON) -o $@ $(LDLIBS)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) src/server/runtime/main.cpp $(COMMON) -o $@ $(LDLIBS)
 
 build/tests/%: tests/%.cpp $(COMMON) include/vctl/protocol.hpp include/vctl/frame_parser.hpp include/vctl/transport.hpp
 	@mkdir -p build/tests
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $< $(COMMON) -o $@ $(LDLIBS)
 
 # OpenSSL libcrypto chỉ dùng trong module auth, không thêm dependency cho M1.
-build/tests/test_auth_crypto: tests/test_auth_crypto.cpp src/server/auth.cpp src/server/auth.hpp include/vctl/protocol.hpp
+build/tests/test_auth_crypto: tests/test_auth_crypto.cpp src/server/auth/auth.cpp src/server/auth/auth.hpp include/vctl/protocol.hpp
 	@mkdir -p build/tests
-	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_auth_crypto.cpp src/server/auth.cpp -o $@ -lcrypto
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_auth_crypto.cpp src/server/auth/auth.cpp -o $@ -lcrypto
 
-build/tests/test_pair_registry: tests/test_pair_registry.cpp src/server/pair_registry.cpp src/server/pair_registry.hpp src/server/credentials.hpp
+build/tests/test_pair_registry: tests/test_pair_registry.cpp src/server/pairing/pair_registry.cpp src/server/pairing/pair_registry.hpp src/server/auth/credentials.hpp
 	@mkdir -p build/tests
-	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_pair_registry.cpp src/server/pair_registry.cpp -o $@
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_pair_registry.cpp src/server/pairing/pair_registry.cpp -o $@
 
-build/tests/test_application_guard: tests/test_application_guard.cpp src/server/application_guard.cpp src/server/application_guard.hpp
+build/tests/test_application_guard: tests/test_application_guard.cpp src/server/control/application_guard.cpp src/server/control/application_guard.hpp
 	@mkdir -p build/tests
-	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_application_guard.cpp src/server/application_guard.cpp -o $@
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_application_guard.cpp src/server/control/application_guard.cpp -o $@
 
-build/tests/test_control_gate: tests/test_control_gate.cpp src/server/control_gate.cpp src/server/control_gate.hpp
+build/tests/test_control_gate: tests/test_control_gate.cpp src/server/control/control_gate.cpp src/server/control/control_gate.hpp
 	@mkdir -p build/tests
-	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_control_gate.cpp src/server/control_gate.cpp -o $@
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_control_gate.cpp src/server/control/control_gate.cpp -o $@
 
 # VehicleSafety độc lập TCP và hardware: có thể unit test bằng fake monotonic clock.
 build/tests/test_vehicle_safety: tests/test_vehicle_safety.cpp src/vehicle/vehicle_safety.cpp src/vehicle/vehicle_safety.hpp include/vctl/protocol.hpp

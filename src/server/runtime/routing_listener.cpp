@@ -1,10 +1,10 @@
 // M3-A3: TCP router thử nghiệm. Giữ nguyên vctl-auth-server để regression M2.
 // Không điều khiển phần cứng; Vehicle Agent vẫn tự chịu trách nhiệm SAFE.
-#include "server/application_guard.hpp"
-#include "server/auth.hpp"
-#include "server/control_gate.hpp"
-#include "server/credentials.hpp"
-#include "server/pair_registry.hpp"
+#include "server/control/application_guard.hpp"
+#include "server/auth/auth.hpp"
+#include "server/control/control_gate.hpp"
+#include "server/auth/credentials.hpp"
+#include "server/pairing/pair_registry.hpp"
 #include "vctl/frame_parser.hpp"
 #include "vctl/protocol.hpp"
 #include "vctl/transport.hpp"

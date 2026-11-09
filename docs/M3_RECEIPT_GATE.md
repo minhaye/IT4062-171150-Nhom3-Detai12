@@ -5,7 +5,7 @@
 
 ## Nội dung đã triển khai
 
-`ControlGate` (`src/server/control_gate.hpp/.cpp`) là state machine độc lập TCP:
+`ControlGate` (`src/server/control/control_gate.hpp/.cpp`) là state machine độc lập TCP:
 
 - `Idle` → `Selected`: một snapshot có thể thay thế khi **chưa gửi byte nào**.
 - `Selected` → `PartialTx`: chỉ sau `send()` thực sự ghi số byte dương;

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "server/pair_registry.hpp"
+#include "server/pairing/pair_registry.hpp"
 #include "vctl/protocol.hpp"
 
 #include <chrono>
