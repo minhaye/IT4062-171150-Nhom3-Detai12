@@ -83,6 +83,11 @@ build/tests/test_control_gate: tests/test_control_gate.cpp src/server/control/co
 	@mkdir -p build/tests
 	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_control_gate.cpp src/server/control/control_gate.cpp -o $@
 
+# F02: actual private scheduler, deterministic test-only partial send/EAGAIN.
+build/tests/test_routing_telemetry: tests/test_routing_telemetry.cpp src/server/runtime/routing_listener.cpp src/server/control/control_gate.cpp src/server/control/control_gate.hpp src/server/auth/auth.cpp src/server/auth/auth.hpp src/server/auth/credentials.cpp src/server/auth/credentials.hpp src/server/pairing/pair_registry.cpp src/server/pairing/pair_registry.hpp src/server/control/application_guard.cpp src/server/control/application_guard.hpp $(COMMON) include/vctl/protocol.hpp include/vctl/frame_parser.hpp include/vctl/transport.hpp
+	@mkdir -p build/tests
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_routing_telemetry.cpp src/server/control/control_gate.cpp src/server/auth/auth.cpp src/server/auth/credentials.cpp src/server/pairing/pair_registry.cpp src/server/control/application_guard.cpp $(COMMON) -o $@ -Wl,--wrap=send -lcrypto
+
 # VehicleSafety độc lập TCP và hardware: có thể unit test bằng fake monotonic clock.
 build/tests/test_vehicle_safety: tests/test_vehicle_safety.cpp src/vehicle/vehicle_safety.cpp src/vehicle/vehicle_safety.hpp include/vctl/protocol.hpp
 	@mkdir -p build/tests
@@ -110,7 +115,8 @@ test-protocol: $(TEST_BINS)
 test-server: server
 	python3 tests/test_listener.py build/bin/vctl-server
 
-test-routing: server-routing
+test-routing: server-routing build/tests/test_routing_telemetry
+	@./build/tests/test_routing_telemetry
 	@python3 tests/test_routing_tcp.py build/bin/vctl-routing-server
 
 test-routing-mocks: server-routing

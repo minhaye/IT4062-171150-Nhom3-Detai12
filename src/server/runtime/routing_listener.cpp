@@ -214,7 +214,8 @@ struct Server {
                 peer.tx.clear();
                 peer.tx_kind = TxKind::None;
             }
-        } else if (peer.tx_kind == TxKind::Telemetry && !peer.required.empty()) {
+        } else if (peer.tx_kind == TxKind::Telemetry &&
+                   (!peer.required.empty() || peer.latest_telemetry)) {
             if (peer.tx_telemetry && !peer.latest_telemetry)
                 peer.latest_telemetry = peer.tx_telemetry;
             peer.tx_telemetry.reset();
@@ -556,6 +557,13 @@ struct Server {
                     if (Peer* other = find(*remote_generation)) {
                         (void)required(*other, protocol::PeerStatus{0, peer.disconnect_reason});
                         other->latest_telemetry.reset();
+                        // Drop the retired peer's selected unsent telemetry too.
+                        // A partial frame must finish before OFFLINE, never be requeued.
+                        if (other->tx_kind == TxKind::Telemetry && !other->tx.started()) {
+                            other->tx_telemetry.reset();
+                            other->tx.clear();
+                            other->tx_kind = TxKind::None;
+                        }
                     }
                 }
             }
