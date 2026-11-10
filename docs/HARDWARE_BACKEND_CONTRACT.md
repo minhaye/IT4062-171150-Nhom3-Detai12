@@ -63,6 +63,83 @@ a fresh fence instead of replaying old truth. Dev2 must preserve ownership,
 bounds and event/snapshot/fault consistency in production simulation. Historical
 proposal checkboxes below are not newly claimed joint approval or hardware proof.
 
+### I-03D minimal production implementation (interface unchanged)
+
+**Dev1 independently authorized the minimal production backend foundation** against
+merged I-03A/B/C base `9c8094e9aa2e3dfcac4b9b0dbf0e87034c6a0ce1`. This is a scoped
+implementation ownership adjustment, **not historical Dev2 or joint approval**.
+Dev2 can extend simulation/world/visualizer work through this unchanged boundary.
+The historical proposal/checklists below are retained, not silently approved or
+rewritten. No VCTL/public API, VehicleSafety, Server or Controller change is made.
+
+Production files: `src/backends/simulated_backend.{hpp,cpp}` implement the exact
+`vctl::backend::VehicleHardwareInterface`; `production_backend()` in
+`src/vehicle/main.cpp` constructs it for `--backend simulated` and transfers unique
+ownership to the existing AgentRuntime → AgentApplication. Production never links
+`tests/fake_vehicle_backend.hpp`. All methods remain single-owner-thread/noexcept.
+
+- Construct/initialize: unready, applied unknown, SAFE pending, no accepted token.
+  Agent startup SAFE immediately assigns logical neutral; the next service queues
+  SafeApplied(F) before Ready. Confirmation advances `last_safe_request_id` only
+  when its required event capacity has been reserved. Ready is not permission to
+  move; only the unchanged Agent/core can arm and submit an eligible control.
+- Submit validates readiness, pending SAFE, fault, positive sequence/nonzero epoch
+  and normalized axes without clamp/rewrite. Queued copies the exact command into
+  one in-flight + one replaceable latest-pending slot, not the applied snapshot.
+  Service accepts at most one command, updates actual logical setpoint/token and
+  queues exact Accepted. A promoted pending command gets the next service turn.
+  Agent's existing per-frame turn prevents latest-only core supersession in normal
+  runtime operation; general delayed physical ACK handling remains deferred.
+- SAFE immediately zeros both logical axes, removes the active token and clears
+  both command slots. No reentrant events/callbacks exist. Unresolved requests
+  combine at the newest positive increasing ID; obsolete/duplicate IDs cannot
+  replace it. Already-queued events retain their true old identity and never
+  mutate applied state when taken. SafeApplied(F) is delivered by service/drain;
+  old confirmations cannot satisfy the Agent's latest-fence confirmed-SAFE gate.
+- Snapshot is authoritative logical truth: `applied_known=false` at initialization
+  despite numeric zeros; immediate SAFE assignment is known but `safe_pending=true`
+  until event admission. Confirmed SAFE has zero axes/no token/current confirmed
+  fence; accepted zero-axis normal control still has its exact active token.
+  Ready can remain true during the ordinary bounded SAFE turn, but submissions
+  cannot pass `safe_pending`. Telemetry construction/counters belong only to Agent.
+- Storage is fixed: two command slots, one latest SafeRequest, 16 FIFO events and
+  a reserved Fault slot. Before any required event overflow, fail neutral/unready,
+  explicitly quarantine the undelivered FIFO at an EventOverflow fault fence and
+  deliver that reserved Fault before further progress. Do not silently continue
+  acceptance after losing an event. This exceptional invalidation is not normal
+  event coalescing. All ordinary required events preserve causal order.
+  Ordinary Fault notifications use that FIFO after earlier retired notifications;
+  the reserved priority slot is used only for the explicit overflow fault fence.
+- BackendFault SAFE cause latches/reports a logical DeviceFault once per fault
+  episode. Fault inhibits controls immediately and neutralizes old work. Deliver
+  Fault, confirm the latest SAFE fence, then on a **separate** service turn after
+  event drain verify known neutral/no old work and emit Recovered/ready. No device
+  reconnect/ACK exists in this logical backend. Recovery never arms/replays.
+  Event saturation is an actual internal fault source; tests also exercise the
+  existing BackendFault cause. There is no public fault-injection CLI.
+- Service does constant work: either SAFE (+ optional Ready), recovery, or one
+  acceptance; no I/O, allocation, loops, threads, sleeps or blocking waits.
+  `next_deadline()` schedules prompt outstanding work/events/recovery, nullopt
+  when quiescent. Shutdown/destructor are idempotent, neutral/unready, discard
+  delivery and inhibit reinitialization. Shutdown itself emits no confirmation
+  and sets SAFE pending while retaining the last genuinely confirmed fence;
+  runtime obtains confirmation *before* final shutdown.
+
+Tests/procedures: [Development workflow — I-03D](DEV_WORKFLOW.md#i-03d-production-logical-simulated-backend).
+The new C++ tests exercise production logic, including real AgentRuntime ownership;
+only negative delivery tests wrap it to suppress/substitute SafeApplied or hold
+one genuine Accepted event across a SAFE fence.
+Existing Fake Backend tests remain explicitly separate. The production TCP test
+launches actual `build/bin/vctl-server` and `build/bin/vctl-vehicle-agent`; only the
+Controller is a Python mock, not real Controller CLI E2E or hardware proof.
+
+Dev2 extension point: extend this backend's internal logical/simulation resources
+and add a local read-only world/visualizer boundary without changing this interface,
+Agent policy, VCTL, or Server. Visualization must not block service/SAFE. Explicitly
+deferred: physics, x/y position, speed, heading, environment boundaries, rendering,
+ESP32 serial/ACK/reset and hardware watchdog implementation. Logical neutral does
+not prove physical stopping, and delayed physical R1–R3 issues remain unresolved.
+
 ## 1. Scope and authority
 
 One Agent-facing C++17 interface serves the first **in-process logical Simulated

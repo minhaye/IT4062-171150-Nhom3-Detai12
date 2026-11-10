@@ -337,6 +337,57 @@ Real-Server smoke uses production Server/runtime/network/application/safety,
 test-only C++ Fake Backend and Python mock Controller in both connection orders;
 not full real Controller + production Simulated Backend E2E or hardware proof.
 
+### I-03D production simulated backend integration
+
+Dev1 independently authorizes the minimal production backend foundation against
+merged base `9c8094e9aa2e3dfcac4b9b0dbf0e87034c6a0ce1`. This scoped ownership
+adjustment asserts **no Dev2/joint approval**. Historical I-03A/B/C descriptions
+above retain their original task boundaries; current `--backend simulated` is now
+operational, not I-03C's unavailable-backend refusal.
+
+`src/backends/simulated_backend.{hpp,cpp}` implements the unchanged internal
+VehicleHardwareInterface. The factory `production_backend()` in
+`src/vehicle/main.cpp` constructs it after successful existing CLI/environment
+validation; unique ownership flows unchanged through AgentRuntime/AgentApplication.
+No test backend is linked into the production executable. All existing flags,
+defaults, TCP/HMAC, lifecycle, per-frame bounded backend turns, required-event TX,
+250 ms freshness, 100 ms confirmed telemetry and unchanged VehicleSafety remain.
+Unsupported selectors including `esp32`/`fake` still fail configuration (exit2).
+Existing preparation failures, including DNS failure, also remain exit2.
+
+Startup SAFE establishes actual logical neutral and service emits SafeApplied
+before Ready. Submission only admits bounded work; next-turn Accepted contains
+the exact sequence/epoch/axes and matches the authoritative applied snapshot.
+SAFE immediately neutralizes and fences all old commands, but UNSTOP still needs
+the consumed latest SafeApplied and coherent confirmed neutral readiness. Neither
+initialization, reconnect, fault recovery nor UNSTOP applies a normal setpoint.
+Fault/overflow inhibits acceptance; recovery verifies neutral/readiness in a
+separate turn, without command replay. See [implementation guarantees and Dev2
+extension boundary](HARDWARE_BACKEND_CONTRACT.md#i-03d-minimal-production-implementation-interface-unchanged).
+
+The composition root emits nonsecret change-driven logical-state and network
+diagnostics, including applied correlation, arm/mode/reason, ready/faulted/known,
+SAFE pending, axes and confirmed fence. These are read-only observations, not
+backend callbacks, additional telemetry or an independent safety/sequence machine.
+Live diagnostics use an owned nonblocking stderr description and one fixed-buffer
+write per line, without retries/queues; slow or unavailable diagnostic sinks may
+drop lines but cannot wait in the safety loop. Startup failure text remains stderr.
+Live diagnostics are disabled for regular files/arbitrary devices (O_NONBLOCK
+cannot bound disk writes); use a pipe/terminal, with an external logger if needed.
+Clean SIGTERM/SIGINT still requires the runtime's bounded confirmed-SAFE shutdown.
+
+New deterministic tests use the production backend, actual runtime/application/
+safety/parser and existing linker-only clock/I/O seams. A test-only forwarding
+delivery impairment exercises missing/stale SafeApplied and delayed delivery of
+one genuine pre-SAFE Accepted without duplicating backend logic. Real TCP tests
+launch the actual production Agent and canonical Server in
+both connection orders, with temporary credentials and a Python **mock Controller**.
+They cover correlation/acceptance/telemetry, STOP, timeout, Controller disconnect,
+Server loss/retry, Vehicle-only replacement/continued Controller sequence and no
+stale replay. This is the I-03D production-backend gate, **not real Controller CLI
+E2E**, simulation physics or hardware evidence. Build/run/test procedures are in
+[Development workflow — I-03D](DEV_WORKFLOW.md#i-03d-production-logical-simulated-backend).
+
 ## 1. Authority, scope and responsibility boundary
 
 Read [VCTL v0.4](PROTOCOL_SPEC_v0.4.md), [shared API contract](SHARED_API_CONTRACT.md)

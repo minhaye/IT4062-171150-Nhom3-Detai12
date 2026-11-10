@@ -15,7 +15,7 @@ make test            # Stable unit + TCP mock regression
 make demo-mocks      # Demo 5 bước với 16 cặp mock; tự khởi động/dừng Server
 ```
 
-`make` mặc định chỉ hiện hướng dẫn. `make all` không chạy test và không tạo Controller/Vehicle Agent vận hành đầy đủ. I-03C builds a fail-closed Agent executable and separate test-only runtime harness; no production backend exists. `make test` không chạy stress test backpressure quan sát. Lệnh và giới hạn chi tiết nằm ở [Development workflow](docs/DEV_WORKFLOW.md).
+`make` mặc định chỉ hiện hướng dẫn. `make all` không chạy test. I-03D builds an operational Vehicle Agent with a production logical Simulated Backend; no real Controller CLI, physics or hardware backend is supplied. `make test` không chạy stress test backpressure quan sát. Lệnh và giới hạn chi tiết nằm ở [Development workflow](docs/DEV_WORKFLOW.md).
 
 ## Trạng thái implementation
 
@@ -29,12 +29,12 @@ make demo-mocks      # Demo 5 bước với 16 cặp mock; tự khởi động/d
 | Multi-pair / backpressure | Một phần | 16 ACTIVE pairs / 32 mock TCP endpoints; bounded TX trong source. Stress test quan sát chưa chứng minh fairness/partial TX/TX stall đầy đủ |
 | VehicleSafety / I-03B application integration | Existing core integrated with reusable Agent networking | `src/vehicle/agent_application.*`; deterministic fake-clock/syscall/backend tests and canonical Server smoke; **test-only backend, not production actuation/E2E** |
 | Controller CLI | Chưa có trong repository này | Chưa có target `make controller` |
-| I-03C Vehicle runtime / telemetry | Production composition and 100 ms confirmed logical telemetry implemented; **no production backend** | `make vehicle` builds `build/bin/vctl-vehicle-agent`, which refuses startup; `make test-vehicle-runtime test-vehicle-runtime-real` use test-only injected backend |
+| I-03C Vehicle runtime / telemetry | Production composition and 100 ms confirmed logical telemetry implemented; I-03D supplies production backend | `make vehicle` builds operational `build/bin/vctl-vehicle-agent --backend simulated`; prior runtime suites still use test-only injected backend |
 | I-03A Agent networking/authentication core | Reusable TCP/auth; optional I-03B application port | `src/vehicle/agent_network.*`; `make test-vehicle-network test-vehicle-network-real`. Original network-only harness stays fail-closed; application integration is tested separately below |
 | I-03B optional application port | Network → dispatch → unchanged VehicleSafety → exact internal backend interface | `make test-vehicle-application test-vehicle-application-real`; fake backend only in `tests/`; I-03C supplies runtime/telemetry separately |
-| Simulated Backend, world/map, visualizer | Chưa có trong repository này | Không được thay bằng mock Python |
+| I-03D logical Simulated Backend | Production C++17 implementation; world/map/visualizer deferred | `src/backends/simulated_backend.*`; `make test-simulated-backend test-vehicle-simulated-real`; real Server+Agent, mock Controller only |
 | ESP32 backend, serial, Raspberry Pi/hardware | Chưa có implementation/evidence trong repository này | Chưa test phần cứng |
-| Live Controller + Server + Agent + backend E2E | Chưa có | Không suy ra M3 E2E hoặc M4 hoàn tất từ test Server |
+| Live real Controller CLI + Server + Agent + backend E2E | Chưa có | I-03D tests production Server+Agent+backend with **mock Controller**, not real Controller CLI E2E or full M3/M4 |
 
 ### Các executable không tương đương nhau
 
@@ -44,7 +44,7 @@ make demo-mocks      # Demo 5 bước với 16 cặp mock; tự khởi động/d
 | `make server-framing` | `build/bin/vctl-framing-server` | M1 framing/isolation listener, **test-only, không auth/routing** |
 | `make server-auth` | `build/bin/vctl-auth-server` | Auth + presence + WAITING guard, **không ONLINE/routing** |
 | `make server-routing` | `build/bin/vctl-routing-server` | Router prototype phát ONLINE khi đủ readiness, **không actuation** |
-| `make vehicle` | `build/bin/vctl-vehicle-agent` | Production entrypoint validates CLI/env then **fails closed**, exit 1 for absent production backend; not an operational simulator |
+| `make vehicle` | `build/bin/vctl-vehicle-agent` | Production CLI/TCP/HMAC/runtime + in-process logical Simulated Backend; no physics/graphics/hardware |
 | `make vehicle-runtime-harness` | `build/tests/vehicle-runtime-harness` | **Test-only** fake injected into actual production AgentRuntime, including telemetry; not complete production Agent/E2E |
 | `make vehicle-network-harness` | `build/tests/vehicle-network-harness` | **Test-only** Agent network/auth observer; closes on CONTROL_STATE/STOP/UNSTOP, no fabricated receipts/status/results/telemetry |
 | `make vehicle-application-harness` | `build/tests/vehicle-application-harness` | **Test-only** actual integrated Agent/Safety + deterministic C++ fake backend, not production simulation or full real E2E |
@@ -95,7 +95,7 @@ sequenceDiagram
     S->>C: TELEMETRY
 ```
 
-### I-03B application integration + I-03C production runtime (no production backend)
+### I-03B application + I-03C runtime + I-03D production logical backend
 
 ```mermaid
 flowchart LR
@@ -107,33 +107,36 @@ flowchart LR
     A --> V["Unchanged VehicleSafety: sequence / arm / freshness / epoch"]
     A --> T["100 ms confirmed telemetry / one latest unsent slot"]
     A --> I["Exact internal VehicleHardwareInterface"]
-    I --> F["Deterministic TEST-ONLY fake in tests/"]
+    I --> B["Production SimulatedBackend: logical acceptance / SAFE / snapshots"]
+    I -. "prior test suites only" .-> F["Deterministic TEST-ONLY fake in tests/"]
 ```
 
 The application enqueues validated receipts before backend submission; only genuine
 matching acceptance advances applied correlation. STOP/loss/fault fences normal
 work immediately. A current confirmed neutral SAFE fence is required before new
 arming. I-03C adds periodic confirmed logical TELEMETRY, bounded runtime/retry/
-shutdown and a production entrypoint that refuses absent backends. This supplies
-no physical motion proof or operational production backend. See
+shutdown. I-03D wires the genuine logical Simulated Backend into the production
+entrypoint; real TCP integration uses a Python **mock Controller**, not real CLI
+E2E or physical motion proof. Dev1 independently authorized this minimal foundation
+as a scoped ownership adjustment; no Dev2/joint approval is asserted. See
 [I-03C architecture and Dev2 boundary](docs/VEHICLE_AGENT_SPEC.md#i-03c-scoped-runtime-and-telemetry-implementation)
-and [commands/limitations](docs/DEV_WORKFLOW.md#i-03c-runtime-and-telemetry).
+and [current production commands/limitations](docs/DEV_WORKFLOW.md#i-03d-production-logical-simulated-backend).
 
 ### Kiến trúc đích (chưa tích hợp đầy đủ)
 
 ```mermaid
 flowchart LR
     C["Controller CLI (missing)"] <-->|"TCP / VCTL"| S["Server (prototype exists)"]
-    S <-->|"TCP / VCTL"| V["Vehicle Agent (runtime exists; production backend missing)"]
+    S <-->|"TCP / VCTL"| V["Vehicle Agent (production simulated runtime exists)"]
     V --> Safety["VehicleSafety (core exists)"]
-    V --> I["Internal hardware interface (I-03B exact declarations; no production backend)"]
-    I --> Sim["Simulated Backend + World (missing)"]
+    V --> I["Internal hardware interface (I-03B unchanged exact declarations)"]
+    I --> Sim["Logical Simulated Backend exists; World missing"]
     Sim --> View["Read-only Visualizer (missing)"]
     I --> E["ESP32 Backend (missing)"]
     E -->|"UART / USB serial, not VCTL TCP"| H["ESP32 + motor/sensors (not tested)"]
 ```
 
-Server không sở hữu SAFE/actuation. VehicleSafety mặc định SAFE_LOCKED; UNSTOP chỉ arm, không gây chuyển động; cần control mới và backend acceptance hợp lệ. I-03B connects that unchanged core to the reusable TCP loop, 250 ms watchdog and bounded required TX; only a test-only backend exists. Production Agent/backend E2E remains unproven. See [Agent architecture and Dev1 scoped authorization](docs/VEHICLE_AGENT_SPEC.md#i-03b-scoped-implementation-authorization-and-current-integration) and [test commands/limits](docs/DEV_WORKFLOW.md#i-03b-applicationsafety-integration).
+Server không sở hữu SAFE/actuation. VehicleSafety mặc định SAFE_LOCKED; UNSTOP chỉ arm, không gây chuyển động; cần control mới và backend acceptance hợp lệ. I-03B connects that unchanged core to the reusable TCP loop, 250 ms watchdog and bounded required TX. I-03D adds genuine production logical acceptance/SAFE through the existing interface; real Controller CLI E2E remains separate. See [Agent architecture and scoped authorization](docs/VEHICLE_AGENT_SPEC.md#i-03d-production-simulated-backend-integration) and [test commands/limits](docs/DEV_WORKFLOW.md#i-03d-production-logical-simulated-backend).
 
 ## Bố cục repository
 
@@ -146,7 +149,7 @@ src/server/
   control/             application_guard.*, control_gate.*
   runtime/             main.cpp, auth_listener.cpp, routing_listener.cpp
 src/vehicle/           vehicle_safety.*; agent_network.*; agent_application.*; agent_runtime.*; main.cpp
-src/backends/          Exact internal interface only; no production backend implementation
+src/backends/          Exact internal interface; production logical simulated_backend.*
 tests/                 C++ unit/compile checks và Python TCP mock tests
 scripts/dev/           Linux workflow, test/demo/export helpers
 docs/                  Specs, contracts, workflow và module/demo evidence
@@ -155,7 +158,7 @@ ai-docs/               AI collaboration notes (không thay specs)
 build/                 Generated binaries/tests (không commit)
 ```
 
-`src/controller/` là **đường dẫn dự kiến**, chưa có source trong checkout này. `src/backends/` contains only the I-03B internal interface header; production simulation remains Member 2's work. Sau refactor, tìm Server entrypoints trong `src/server/runtime/`, không phải trực tiếp `src/server/main.cpp`; include nội bộ dùng các subfolder `auth/`, `pairing/`, `control/` tương ứng.
+`src/controller/` là **đường dẫn dự kiến**, chưa có source trong checkout này. `src/backends/` contains the unchanged interface and I-03D minimal production foundation independently authorized by Dev1; Dev2 can extend simulation world/visualizer through that boundary. Sau refactor, tìm Server entrypoints trong `src/server/runtime/`, không phải trực tiếp `src/server/main.cpp`; include nội bộ dùng các subfolder `auth/`, `pairing/`, `control/` tương ứng.
 
 ## Test và giới hạn bằng chứng
 

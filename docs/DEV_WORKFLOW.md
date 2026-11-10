@@ -2,10 +2,10 @@
 
 Entrypoint trong repository: `bash scripts/dev/vctl.sh`.
 
-Current I-03C inventory: `make all` also builds the fail-closed production Agent
-entrypoint and test-only runtime harness; `make vehicle` is now implemented.
-No production backend or Controller CLI is provided. Historical I-03A/I-03B
-subset descriptions below do not override the current I-03C section.
+Current I-03D inventory: `make vehicle` builds an operational production Agent
+with an in-process logical Simulated Backend. No real Controller CLI, physics,
+visualizer or hardware backend is supplied. Historical I-03A/B/C subset sections
+retain their recorded scope; the I-03D section below describes current operation.
 
 Đọc [README](../README.md) để xem architecture, inventory và bản đồ tài liệu; đọc [Team engineering rules](TEAM_ENGINEERING_RULES.md) trước khi sửa file. Các lệnh dưới chạy từ repository root trên Linux; cần `g++` C++17, GNU Make, Python 3 và OpenSSL development headers/`libcrypto`.
 
@@ -239,6 +239,100 @@ Vehicle reconnect is deterministic-only in this smoke. A harness is not a comple
 production vehicle executable, real Controller CLI, production simulation, physical
 actuation or full real E2E. Delayed physical ACK/SAFE/unknown truth and v0.4's
 delayed-UNSTOP residual risk remain unverified for hardware.
+
+### I-03D production logical Simulated Backend
+
+Dev1 independently authorized this minimal foundation against merged I-03A/B/C base
+`9c8094e9aa2e3dfcac4b9b0dbf0e87034c6a0ce1`; this is a scoped ownership adjustment,
+**not Dev2/joint approval**. Production implementation, lifecycle/event/snapshot
+guarantees, fixed bounds and extension boundaries:
+[backend implementation status](HARDWARE_BACKEND_CONTRACT.md#i-03d-minimal-production-implementation-interface-unchanged).
+No wire, public/shared backend interface, Server, Controller or VehicleSafety edit.
+
+| Target | Backend and evidence boundary |
+| --- | --- |
+| `make vehicle` | `build/bin/vctl-vehicle-agent`, production `src/backends/simulated_backend.{hpp,cpp}`; factory in `src/vehicle/main.cpp`, unique AgentRuntime ownership |
+| `make test-simulated-backend` | Actual production backend + deterministic actual Agent application/runtime, controlled time/I/O; no Fake Backend |
+| `make test-vehicle-simulated-real` | Actual production Agent + canonical Server over real TCP; Python **mock Controller** only, both connection orders |
+| `make test-vehicle-runtime` | Existing I-03C deterministic **Fake Backend** tests preserved; CLI checks now assert production neutral startup/TCP instead of obsolete refusal |
+| `make test-vehicle-runtime-real` | Existing **test-only Fake Backend** harness smoke unchanged; not production-backend evidence |
+
+`all` builds the new deterministic test; `test` includes both new targets in addition
+to all prior regressions. Existing CI's explicit target list still does not run
+Agent tests; use the full local command below. Dependencies unchanged: Linux/POSIX,
+C++17, Make, OpenSSL/libcrypto, Python3; GNU ld wrappers only in deterministic tests.
+No package installation, graphical runtime, Python Vehicle or separate backend
+process is needed. Valgrind/strace are optional preinstalled evidence tools.
+
+```bash
+make -B -j2 CXXFLAGS='-std=c++17 -Wall -Wextra -Wpedantic -Werror -O0 -g' check-toolchain api-check all
+make CXXFLAGS='-std=c++17 -Wall -Wextra -Wpedantic -Werror -O0 -g' test-simulated-backend test-vehicle-simulated-real
+make CXXFLAGS='-std=c++17 -Wall -Wextra -Wpedantic -Werror -O0 -g' test
+bash scripts/dev/vctl.sh test
+bash scripts/dev/vctl.sh demo-mocks
+for i in $(seq 1 20); do ./build/tests/test_simulated_backend || exit 1; done
+valgrind --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=definite,indirect --track-fds=yes --error-exitcode=99 ./build/tests/test_simulated_backend
+git diff --check
+```
+
+Manual launch, with private `VCTL_PSK_HEX` already supplied in the Agent environment
+and matching random owner-only external DIC-1 pair file for the Server:
+
+```bash
+build/bin/vctl-server --listen 127.0.0.1 --port 9000 --pairs-file "$HOME/.config/vctl/pairs.tsv"
+# Separate terminal/environment; never echo/pass the PSK on command line:
+build/bin/vctl-vehicle-agent --host 127.0.0.1 --port 9000 --id vehicle_01 --backend simulated
+```
+
+Defaults remain host127.0.0.1/port9000, connect5000ms/auth7000ms/reconnect1000ms;
+optional `--connect-timeout-ms`, `--auth-timeout-ms`, `--reconnect-ms` are unchanged.
+Backend starts neutral/locked before connecting; ONLINE is not movement authority.
+Live nonsecret diagnostics are best effort to a pipe/terminal through a separate
+nonblocking descriptor, with no retries/queue. Full/closed sinks cannot stall/kill
+the loop. Regular-file/arbitrary-device live logging is disabled because O_NONBLOCK
+does not bound disk writes; pipe to an external logger instead.
+Use deliberate UNSTOP then a fresh control; Queued and CONTROL_RECEIVED are not
+acceptance. Normal successful shutdown exits0 after confirmed SAFE; configuration
+and preparation failures exit2, terminal runtime failures exit1. Invalid selectors
+(`esp32`, `fake`) still fail clearly, without a fake fallback.
+
+Reproducible production integration (no manually shared credentials):
+
+```bash
+python3 tests/test_vehicle_simulated_real.py build/bin/vctl-server build/bin/vctl-vehicle-agent
+```
+
+The test generates two different random keys, writes an owner-only temporary file
+in Python's standard temporary directory (honoring `TMPDIR`), and removes it
+afterward. No harness-specific directory is required. It launches the actual production
+binaries, authenticates a mock Controller, observes application ACTIVE, correlated
+UNSTOP_RESULT, genuine accepted axes/sequence in telemetry, STOP/latest SAFE,
+timeout without STOP, Controller loss and replacement, forced Server loss and actual
+Agent retry/auth, and Vehicle-only process replacement with the Controller session
+surviving and continued command53/54/55. It asserts fresh neutral/correlation0 and
+telemetry1 after Vehicle authentication, continued telemetry sequence after only
+Controller replacement, no automatic actuation/replay, and clean signal shutdown.
+Receipt2→control3 progress through the real Server barrier demonstrates actual
+CONTROL_RECEIVED (this message is **not forwarded to the Controller**). Optional
+strace `sendto` decoding can additionally witness the actual Agent receipt frames;
+raw traces contain auth material and must remain temporary/private, not handoff
+contents. Live timing is observational; exact249/250ms boundaries use fake time.
+
+Fault limitations: only logical integration faults/EventOverflow, not an elaborate
+device-failure simulator. No public fault CLI; deterministic tests exercise the
+existing BackendFault cause and event saturation. Missing/stale confirmation tests
+use a **test-only event-delivery impairment forwarding to the production backend**;
+it also holds one genuine Accepted across SAFE, not a second implementation.
+Existing Fake Backend remains solely in prior test
+fixtures for delayed/unknown/I/O-negative scenarios, never in production.
+
+Dev2 can extend this backend internally and add local read-only world/visualizer
+snapshots while preserving bounded service/SAFE, interface and ownership. Explicitly
+deferred: simulation physics, x/y, speed, heading, environment boundaries, rendering,
+ESP32 serial, hardware watchdog, general delayed physical ACK/SAFE/unknown-state
+design, real Controller CLI E2E, multi-pair production Agent load and cross-VM tests.
+Logical accepted setpoints/neutral are not measured motion or hardware safety proof;
+the existing delayed-UNSTOP residual risk and lack of TLS remain.
 
 ## Helper trên VM
 
