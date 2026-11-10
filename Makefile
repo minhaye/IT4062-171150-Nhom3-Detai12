@@ -8,10 +8,12 @@ LDFLAGS ?=
 LDLIBS ?=
 
 COMMON := src/common/protocol.cpp src/common/frame_parser.cpp src/common/transport.cpp
+AGENT_NETWORK := src/vehicle/agent_network.cpp
 TESTS := test_protocol_metadata test_protocol_encode test_protocol_vectors test_frame_parser test_transport
 TEST_BINS := $(addprefix build/tests/,$(TESTS))
 
 .PHONY: help all server server-framing server-auth server-routing test test-protocol test-server test-server-config test-auth test-m3 test-control-gate test-routing test-server-io-faults test-vehicle-safety test-routing-mocks test-routing-backpressure demo-mocks api-check check-toolchain clean
+.PHONY: vehicle-network-harness test-vehicle-network test-vehicle-network-real
 
 help:
 	@printf '%s\n' 'IT4062 Topic 12 - M1/M2 core and M3 routing prototype' \
@@ -27,6 +29,9 @@ help:
 	  'make test-routing  Run M3-A3 routing integration test' \
 	  'make test-server-io-faults Run deterministic private Server I/O/deadline tests' \
 	  'make test-vehicle-safety Run VehicleSafety core tests' \
+	  'make vehicle-network-harness Build I-03A network/auth TEST HARNESS (not full Agent)' \
+	  'make test-vehicle-network Run deterministic Agent network tests' \
+	  'make test-vehicle-network-real Run canonical Server + Agent network harness smoke' \
 	  'make test-routing-mocks Run 16 ACTIVE pair TCP mock regression' \
 	  'make test-routing-backpressure Run slow-client/TX backpressure TCP tests' \
 	  'make demo-mocks    Print 5-step, no-hardware Server demo' \
@@ -44,6 +49,25 @@ api-check:
 	@printf '%s\n' 'Shared API declarations compile (syntax only).'
 
 all: server server-framing server-auth server-routing $(TEST_BINS) build/tests/test_server_config build/tests/test_auth_crypto build/tests/test_pair_registry build/tests/test_application_guard build/tests/test_control_gate build/tests/test_vehicle_safety build/tests/test_routing_io_faults
+all: vehicle-network-harness build/tests/test_vehicle_network
+
+# The production name vctl-vehicle-agent / make vehicle remains reserved until
+# VehicleSafety and a genuine backend are integrated. This is test-only.
+vehicle-network-harness: build/tests/vehicle-network-harness
+
+build/tests/vehicle-network-harness: tests/vehicle_network_harness.cpp $(AGENT_NETWORK) src/vehicle/agent_network.hpp $(COMMON) $(wildcard include/vctl/*.hpp)
+	@mkdir -p build/tests
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/vehicle_network_harness.cpp $(AGENT_NETWORK) $(COMMON) -o $@ -lcrypto
+
+build/tests/test_vehicle_network: tests/test_vehicle_network.cpp $(AGENT_NETWORK) src/vehicle/agent_network.hpp $(COMMON) $(wildcard include/vctl/*.hpp)
+	@mkdir -p build/tests
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_vehicle_network.cpp $(AGENT_NETWORK) $(COMMON) -o $@ -Wl,--wrap=connect,--wrap=getsockopt,--wrap=poll,--wrap=send,--wrap=recv,--wrap=_ZNSt6chrono3_V212steady_clock3nowEv -lcrypto
+
+test-vehicle-network: build/tests/test_vehicle_network
+	@./build/tests/test_vehicle_network
+
+test-vehicle-network-real: server vehicle-network-harness
+	@python3 tests/test_vehicle_network_real.py build/bin/vctl-server build/tests/vehicle-network-harness
 
 server: build/bin/vctl-server
 
@@ -157,6 +181,7 @@ demo-mocks: server-routing
 	@python3 tests/test_routing_16pairs_tcp.py build/bin/vctl-routing-server --demo
 
 test: test-protocol test-server test-auth test-m3 test-routing test-routing-mocks test-vehicle-safety
+test: test-vehicle-network test-vehicle-network-real
 
 clean:
 	@rm -rf build/

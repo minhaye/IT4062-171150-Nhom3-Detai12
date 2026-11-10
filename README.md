@@ -15,7 +15,7 @@ make test            # Stable unit + TCP mock regression
 make demo-mocks      # Demo 5 bước với 16 cặp mock; tự khởi động/dừng Server
 ```
 
-`make` mặc định chỉ hiện hướng dẫn. `make all` không chạy test và không tạo Controller/Vehicle Agent. `make test` không chạy stress test backpressure quan sát. Lệnh và giới hạn chi tiết nằm ở [Development workflow](docs/DEV_WORKFLOW.md).
+`make` mặc định chỉ hiện hướng dẫn. `make all` không chạy test và không tạo Controller/Vehicle Agent đầy đủ; có build I-03A network/auth test harness riêng. `make test` không chạy stress test backpressure quan sát. Lệnh và giới hạn chi tiết nằm ở [Development workflow](docs/DEV_WORKFLOW.md).
 
 ## Trạng thái implementation
 
@@ -29,6 +29,7 @@ make demo-mocks      # Demo 5 bước với 16 cặp mock; tự khởi động/d
 | Multi-pair / backpressure | Một phần | 16 ACTIVE pairs / 32 mock TCP endpoints; bounded TX trong source. Stress test quan sát chưa chứng minh fairness/partial TX/TX stall đầy đủ |
 | VehicleSafety | Core đã triển khai, tích hợp còn thiếu | `src/vehicle/vehicle_safety.*`, fake-clock unit tests; chưa nối socket/backend |
 | Controller CLI và Vehicle Agent TCP process | Chưa có trong repository này | Chưa có target `make controller` hoặc `make vehicle` |
+| I-03A Agent networking/authentication core | Reusable TCP/auth + lifecycle observation only | `src/vehicle/agent_network.*`; `make test-vehicle-network test-vehicle-network-real`. Separate test harness, **no VehicleSafety/backend integration or application E2E** |
 | Simulated Backend, world/map, visualizer | Chưa có trong repository này | Không được thay bằng mock Python |
 | ESP32 backend, serial, Raspberry Pi/hardware | Chưa có implementation/evidence trong repository này | Chưa test phần cứng |
 | Live Controller + Server + Agent + backend E2E | Chưa có | Không suy ra M3 E2E hoặc M4 hoàn tất từ test Server |
@@ -41,6 +42,7 @@ make demo-mocks      # Demo 5 bước với 16 cặp mock; tự khởi động/d
 | `make server-framing` | `build/bin/vctl-framing-server` | M1 framing/isolation listener, **test-only, không auth/routing** |
 | `make server-auth` | `build/bin/vctl-auth-server` | Auth + presence + WAITING guard, **không ONLINE/routing** |
 | `make server-routing` | `build/bin/vctl-routing-server` | Router prototype phát ONLINE khi đủ readiness, **không actuation** |
+| `make vehicle-network-harness` | `build/tests/vehicle-network-harness` | **Test-only** Agent network/auth observer; closes on CONTROL_STATE/STOP/UNSTOP, no fabricated receipts/status/results/telemetry |
 
 Server chính dùng CLI/config [DIC-1 §4](docs/DEVELOPMENT_INTEGRATION_CONTRACT.md#4-local-development-process-contracts-not-wire-fields):
 
@@ -114,7 +116,7 @@ src/server/
   pairing/             pair_registry.*
   control/             application_guard.*, control_gate.*
   runtime/             main.cpp, auth_listener.cpp, routing_listener.cpp
-src/vehicle/           vehicle_safety.hpp/.cpp (chưa có Agent TCP main)
+src/vehicle/           vehicle_safety.*; agent_network.* (no production Agent main)
 tests/                 C++ unit/compile checks và Python TCP mock tests
 scripts/dev/           Linux workflow, test/demo/export helpers
 docs/                  Specs, contracts, workflow và module/demo evidence
