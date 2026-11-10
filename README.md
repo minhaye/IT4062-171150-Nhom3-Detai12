@@ -27,9 +27,10 @@ make demo-mocks      # Demo 5 bước với 16 cặp mock; tự khởi động/d
 | Server auth và pair presence | Đã triển khai trong listener thử nghiệm | HMAC-SHA256, credential map, identity/generation ownership; `make test-auth` |
 | Application guard, receipt gate, TCP routing | Đã triển khai ở mức prototype | STOP/UNSTOP correlation, latest control/telemetry, timeout và reconnect; `make test-m3 test-routing` |
 | Multi-pair / backpressure | Một phần | 16 ACTIVE pairs / 32 mock TCP endpoints; bounded TX trong source. Stress test quan sát chưa chứng minh fairness/partial TX/TX stall đầy đủ |
-| VehicleSafety | Core đã triển khai, tích hợp còn thiếu | `src/vehicle/vehicle_safety.*`, fake-clock unit tests; chưa nối socket/backend |
+| VehicleSafety / I-03B application integration | Existing core integrated with reusable Agent networking | `src/vehicle/agent_application.*`; deterministic fake-clock/syscall/backend tests and canonical Server smoke; **test-only backend, not production actuation/E2E** |
 | Controller CLI và Vehicle Agent TCP process | Chưa có trong repository này | Chưa có target `make controller` hoặc `make vehicle` |
-| I-03A Agent networking/authentication core | Reusable TCP/auth + lifecycle observation only | `src/vehicle/agent_network.*`; `make test-vehicle-network test-vehicle-network-real`. Separate test harness, **no VehicleSafety/backend integration or application E2E** |
+| I-03A Agent networking/authentication core | Reusable TCP/auth; optional I-03B application port | `src/vehicle/agent_network.*`; `make test-vehicle-network test-vehicle-network-real`. Original network-only harness stays fail-closed; application integration is tested separately below |
+| I-03B optional application port | Network → dispatch → unchanged VehicleSafety → exact internal backend interface | `make test-vehicle-application test-vehicle-application-real`; fake backend only in `tests/`; no production backend, telemetry or vehicle executable |
 | Simulated Backend, world/map, visualizer | Chưa có trong repository này | Không được thay bằng mock Python |
 | ESP32 backend, serial, Raspberry Pi/hardware | Chưa có implementation/evidence trong repository này | Chưa test phần cứng |
 | Live Controller + Server + Agent + backend E2E | Chưa có | Không suy ra M3 E2E hoặc M4 hoàn tất từ test Server |
@@ -43,6 +44,7 @@ make demo-mocks      # Demo 5 bước với 16 cặp mock; tự khởi động/d
 | `make server-auth` | `build/bin/vctl-auth-server` | Auth + presence + WAITING guard, **không ONLINE/routing** |
 | `make server-routing` | `build/bin/vctl-routing-server` | Router prototype phát ONLINE khi đủ readiness, **không actuation** |
 | `make vehicle-network-harness` | `build/tests/vehicle-network-harness` | **Test-only** Agent network/auth observer; closes on CONTROL_STATE/STOP/UNSTOP, no fabricated receipts/status/results/telemetry |
+| `make vehicle-application-harness` | `build/tests/vehicle-application-harness` | **Test-only** actual integrated Agent/Safety + deterministic C++ fake backend, not production simulation or full real E2E |
 
 Server chính dùng CLI/config [DIC-1 §4](docs/DEVELOPMENT_INTEGRATION_CONTRACT.md#4-local-development-process-contracts-not-wire-fields):
 
@@ -90,6 +92,23 @@ sequenceDiagram
     S->>C: TELEMETRY
 ```
 
+### I-03B reusable application integration (no production backend/main)
+
+```mermaid
+flowchart LR
+    S["Canonical Server"] <-->|"VCTL v0.4"| N["AgentNetwork: socket/auth/parser/current TX"]
+    N --> P["Non-reentrant application port"]
+    P --> A["AgentApplication: bounded required FIFO / backend events"]
+    A --> V["Unchanged VehicleSafety: sequence / arm / freshness / epoch"]
+    A --> I["Exact internal VehicleHardwareInterface"]
+    I --> F["Deterministic TEST-ONLY fake in tests/"]
+```
+
+The application enqueues validated receipts before backend submission; only genuine
+matching acceptance advances applied correlation. STOP/loss/fault fences normal
+work immediately. A current confirmed neutral SAFE fence is required before new
+arming. No periodic TELEMETRY or physical motion proof is supplied by this scope.
+
 ### Kiến trúc đích (chưa tích hợp đầy đủ)
 
 ```mermaid
@@ -97,14 +116,14 @@ flowchart LR
     C["Controller CLI (missing)"] <-->|"TCP / VCTL"| S["Server (prototype exists)"]
     S <-->|"TCP / VCTL"| V["Vehicle Agent (TCP process missing)"]
     V --> Safety["VehicleSafety (core exists)"]
-    V --> I["Shared hardware interface (contract pending)"]
+    V --> I["Internal hardware interface (I-03B exact declarations; no production backend)"]
     I --> Sim["Simulated Backend + World (missing)"]
     Sim --> View["Read-only Visualizer (missing)"]
     I --> E["ESP32 Backend (missing)"]
     E -->|"UART / USB serial, not VCTL TCP"| H["ESP32 + motor/sensors (not tested)"]
 ```
 
-Server không sở hữu SAFE/actuation. VehicleSafety mặc định SAFE_LOCKED; UNSTOP chỉ arm, không gây chuyển động; cần control mới và backend acceptance hợp lệ. Core kiểm tra freshness 250 ms bằng timestamp do caller cung cấp, nhưng chưa có Agent loop/backend để chứng minh an toàn E2E. Trước khi code backend cần review các spec Agent/backend còn thiếu theo integration contract.
+Server không sở hữu SAFE/actuation. VehicleSafety mặc định SAFE_LOCKED; UNSTOP chỉ arm, không gây chuyển động; cần control mới và backend acceptance hợp lệ. I-03B connects that unchanged core to the reusable TCP loop, 250 ms watchdog and bounded required TX; only a test-only backend exists. Production Agent/backend E2E remains unproven. See [Agent architecture and Dev1 scoped authorization](docs/VEHICLE_AGENT_SPEC.md#i-03b-scoped-implementation-authorization-and-current-integration) and [test commands/limits](docs/DEV_WORKFLOW.md#i-03b-applicationsafety-integration).
 
 ## Bố cục repository
 
@@ -116,7 +135,8 @@ src/server/
   pairing/             pair_registry.*
   control/             application_guard.*, control_gate.*
   runtime/             main.cpp, auth_listener.cpp, routing_listener.cpp
-src/vehicle/           vehicle_safety.*; agent_network.* (no production Agent main)
+src/vehicle/           vehicle_safety.*; agent_network.*; agent_application.* (no production Agent main)
+src/backends/          Exact internal interface only; no production backend implementation
 tests/                 C++ unit/compile checks và Python TCP mock tests
 scripts/dev/           Linux workflow, test/demo/export helpers
 docs/                  Specs, contracts, workflow và module/demo evidence
@@ -125,7 +145,7 @@ ai-docs/               AI collaboration notes (không thay specs)
 build/                 Generated binaries/tests (không commit)
 ```
 
-`src/controller/` và `src/backends/` là **đường dẫn dự kiến**, chưa có source trong checkout này. Sau refactor, tìm Server entrypoints trong `src/server/runtime/`, không phải trực tiếp `src/server/main.cpp`; include nội bộ dùng các subfolder `auth/`, `pairing/`, `control/` tương ứng.
+`src/controller/` là **đường dẫn dự kiến**, chưa có source trong checkout này. `src/backends/` contains only the I-03B internal interface header; production simulation remains Member 2's work. Sau refactor, tìm Server entrypoints trong `src/server/runtime/`, không phải trực tiếp `src/server/main.cpp`; include nội bộ dùng các subfolder `auth/`, `pairing/`, `control/` tương ứng.
 
 ## Test và giới hạn bằng chứng
 

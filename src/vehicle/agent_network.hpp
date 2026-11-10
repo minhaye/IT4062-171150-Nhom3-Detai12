@@ -53,10 +53,28 @@ public:
     virtual void observe(const NetworkEvent& event) noexcept = 0;
 };
 
+// Internal, single-thread application port. Unlike the diagnostic observer,
+// this port may update its OWN safety/backend/outbox state, never AgentNetwork.
+// Network pulls owned required events after a callback returns. No inline calls
+// back into the network, retained Message references or blocking work are legal.
+class NetworkApplication {
+public:
+    using TimePoint = std::chrono::steady_clock::time_point;
+    virtual ~NetworkApplication() = default;
+    virtual void network_event(const NetworkEvent& event) noexcept = 0;
+    virtual bool dispatch(const protocol::Message& message) noexcept = 0;
+    virtual void check_time() noexcept = 0;
+    virtual void service() noexcept = 0;
+    virtual std::optional<TimePoint> next_deadline() const noexcept = 0;
+    virtual std::optional<protocol::Message> take_required() noexcept = 0;
+    virtual bool healthy() const noexcept = 0;
+};
+
 class AgentNetwork {
 public:
     using Clock = std::chrono::steady_clock;
-    explicit AgentNetwork(NetworkConfig config, NetworkObserver& observer);
+    explicit AgentNetwork(NetworkConfig config, NetworkObserver& observer,
+                          NetworkApplication* application = nullptr);
     ~AgentNetwork();
     AgentNetwork(const AgentNetwork&) = delete;
     AgentNetwork& operator=(const AgentNetwork&) = delete;
@@ -85,6 +103,7 @@ private:
     void flush();
     void dispatch(protocol::RawFrame&& frame);
     void check_deadlines();
+    void select_required() noexcept;
     int wait_ms(int cap) const;
     void retire(NetworkFailure failure, std::uint8_t code = 0) noexcept;
     void emit(NetworkEventKind kind, std::uint8_t code = 0,
@@ -92,6 +111,7 @@ private:
 
     NetworkConfig config_;
     NetworkObserver& observer_;
+    NetworkApplication* application_; // borrowed; must outlive this network
     net::UniqueFd socket_;
     protocol::FrameParser parser_;
     net::TxCursor tx_;
@@ -101,6 +121,8 @@ private:
     socklen_t address_length_ = 0;
     int family_ = 0;
     bool prepared_ = false;
+    bool feeding_ = false;
+    bool tx_auth_ = false;
     NetworkPhase phase_ = NetworkPhase::Disconnected;
     NetworkFailure failure_ = NetworkFailure::None;
     std::uint64_t incarnation_ = 0;

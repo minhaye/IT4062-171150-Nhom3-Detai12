@@ -40,12 +40,16 @@ bool keepalive(int fd) noexcept {
 }
 } // namespace
 
-AgentNetwork::AgentNetwork(NetworkConfig config, NetworkObserver& observer)
-    : config_(std::move(config)), observer_(observer) {}
+AgentNetwork::AgentNetwork(NetworkConfig config, NetworkObserver& observer,
+                           NetworkApplication* application)
+    : config_(std::move(config)), observer_(observer), application_(application) {}
 
 AgentNetwork::~AgentNetwork() {
     // Destruction closes silently: observer may already be tearing down.
     socket_.reset();
+    if (application_ && phase_ != NetworkPhase::Disconnected)
+        application_->network_event({NetworkEventKind::Disconnected, incarnation_,
+            peer_lifecycle_, NetworkPhase::Disconnected, NetworkFailure::Requested});
     OPENSSL_cleanse(psk_.data(), psk_.size());
 }
 
@@ -109,7 +113,7 @@ bool AgentNetwork::connect() {
         retire(NetworkFailure::IncarnationExhausted); return false;
     }
     ++incarnation_;
-    parser_.reset(); tx_.clear(); tx_progress_.reset();
+    parser_.reset(); tx_.clear(); tx_progress_.reset(); tx_auth_ = false;
     peer_lifecycle_ = 0;
     failure_ = NetworkFailure::None;
     socket_.reset(::socket(family_, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_TCP));
@@ -141,7 +145,9 @@ bool AgentNetwork::authenticated() const noexcept {
 }
 
 void AgentNetwork::emit(NetworkEventKind kind, std::uint8_t code, std::uint8_t reason) noexcept {
-    observer_.observe({kind, incarnation_, peer_lifecycle_, phase_, failure_, code, reason});
+    const NetworkEvent event{kind, incarnation_, peer_lifecycle_, phase_, failure_, code, reason};
+    if (application_) application_->network_event(event);
+    observer_.observe(event);
 }
 
 void AgentNetwork::retire(NetworkFailure failure, std::uint8_t code) noexcept {
@@ -149,7 +155,9 @@ void AgentNetwork::retire(NetworkFailure failure, std::uint8_t code) noexcept {
     phase_ = NetworkPhase::Disconnected;
     failure_ = failure;
     deadline_.reset(); tx_progress_.reset();
-    tx_.clear(); parser_.reset();
+    tx_.clear(); tx_auth_ = false;
+    // FrameParser::feed owns its active stack; reset only after it returns.
+    if (!feeding_) parser_.reset();
     emit(NetworkEventKind::Disconnected, code);
     peer_lifecycle_ = 0;
 }
@@ -158,6 +166,10 @@ void AgentNetwork::disconnect() noexcept { retire(NetworkFailure::Requested); }
 
 void AgentNetwork::check_deadlines() {
     if (phase_ == NetworkPhase::Disconnected) return;
+    if (application_) {
+        application_->check_time();
+        if (!application_->healthy()) { retire(NetworkFailure::Resource); return; }
+    }
     const auto now = Clock::now();
     if (deadline_ && now >= *deadline_) {
         retire(phase_ == NetworkPhase::Connecting ? NetworkFailure::ConnectTimeout
@@ -167,8 +179,29 @@ void AgentNetwork::check_deadlines() {
     }
 }
 
+void AgentNetwork::select_required() noexcept {
+    if (!application_ || !authenticated() || !tx_.empty()) return;
+    const auto message = application_->take_required();
+    if (!message) return;
+    try {
+        auto encoded = protocol::encode_frame(*message);
+        auto* bytes = std::get_if<std::vector<std::uint8_t>>(&encoded);
+        if (!bytes || !tx_.set_unsent_frame(std::move(*bytes))) {
+            retire(NetworkFailure::Resource); return;
+        }
+        tx_auth_ = false;
+        tx_progress_ = Clock::now();
+    } catch (...) {
+        retire(NetworkFailure::Resource);
+    }
+}
+
 int AgentNetwork::wait_ms(int cap) const {
     auto next = deadline_;
+    if (application_) {
+        const auto app = application_->next_deadline();
+        if (app && (!next || *app < *next)) next = app;
+    }
     if (tx_progress_ && !tx_.empty()) {
         const auto stall = *tx_progress_ + TX_STALL;
         if (!next || stall < *next) next = stall;
@@ -182,9 +215,19 @@ int AgentNetwork::wait_ms(int cap) const {
 }
 
 void AgentNetwork::poll_once(int max_wait_ms) {
-    if (phase_ == NetworkPhase::Disconnected) return;
+    // Backend SAFE/recovery continues while disconnected; no network replay.
+    if (phase_ == NetworkPhase::Disconnected) {
+        if (application_) application_->service();
+        return;
+    }
     if (max_wait_ms < 0) { retire(NetworkFailure::Configuration); return; }
+    // An already-expired network deadline must retire/fence before backend
+    // progress can accept even a still-fresh candidate on this unusable session.
     check_deadlines();
+    if (phase_ == NetworkPhase::Disconnected) return;
+    if (application_) application_->service();
+    check_deadlines();
+    select_required();
     if (phase_ == NetworkPhase::Disconnected) return;
     const auto generation = incarnation_;
     pollfd pfd{socket_.get(), POLLIN, 0};
@@ -197,7 +240,11 @@ void AgentNetwork::poll_once(int max_wait_ms) {
         if (error != EINTR) retire(NetworkFailure::Poll);
         return;
     }
-    if (result == 0) return;
+    if (result == 0) {
+        if (application_) application_->service();
+        check_deadlines();
+        return;
+    }
     if (pfd.revents & POLLNVAL) { retire(NetworkFailure::Socket); return; }
     if (phase_ == NetworkPhase::Connecting && (pfd.revents & (POLLOUT | POLLIN | POLLERR | POLLHUP))) {
         int socket_error = 0;
@@ -211,6 +258,7 @@ void AgentNetwork::poll_once(int max_wait_ms) {
     if (pfd.revents & (POLLERR | POLLHUP)) { retire(NetworkFailure::Socket); return; }
     if (pfd.revents & POLLIN) receive();
     if (phase_ != NetworkPhase::Disconnected && (pfd.revents & POLLOUT)) flush();
+    if (application_) application_->service();
     check_deadlines();
 }
 
@@ -223,17 +271,23 @@ void AgentNetwork::receive() {
         switch (io.status) {
         case net::IoStatus::Progress:
             try {
+                feeding_ = true;
                 const auto parsed = parser_.feed(bytes.data(), io.bytes,
                     [this](protocol::RawFrame&& frame) noexcept {
                         if (phase_ == NetworkPhase::Disconnected) return;
                         try {
                             check_deadlines();
-                            if (phase_ != NetworkPhase::Disconnected) dispatch(std::move(frame));
+                            if (phase_ != NetworkPhase::Disconnected) {
+                                dispatch(std::move(frame));
+                                check_deadlines();
+                                select_required();
+                            }
                         } catch (...) { retire(NetworkFailure::Resource); }
                     });
+                feeding_ = false;
                 if (phase_ != NetworkPhase::Disconnected && parsed.status != protocol::ParseStatus::Ok)
                     retire(NetworkFailure::Framing);
-            } catch (...) { retire(NetworkFailure::Resource); }
+            } catch (...) { feeding_ = false; retire(NetworkFailure::Resource); }
             if (phase_ == NetworkPhase::Disconnected) { parser_.reset(); return; }
             break;
         case net::IoStatus::Interrupted: break;
@@ -250,6 +304,7 @@ void AgentNetwork::receive() {
 void AgentNetwork::flush() {
     for (unsigned budget = 0; budget < 4; ++budget) {
         check_deadlines();
+        select_required();
         if (phase_ == NetworkPhase::Disconnected || tx_.empty()) return;
         const auto io = net::send_some(socket_.get(), tx_.current_data(), tx_.remaining());
         switch (io.status) {
@@ -258,7 +313,8 @@ void AgentNetwork::flush() {
             tx_progress_ = Clock::now();
             if (tx_.empty()) {
                 tx_progress_.reset();
-                emit(NetworkEventKind::ResponseSent);
+                if (tx_auth_) { tx_auth_ = false; emit(NetworkEventKind::ResponseSent); }
+                select_required();
             }
             break;
         case net::IoStatus::Interrupted: break;
@@ -293,6 +349,7 @@ void AgentNetwork::dispatch(protocol::RawFrame&& frame) {
             retire(NetworkFailure::Resource); return;
         }
         tx_progress_ = Clock::now();
+        tx_auth_ = true;
         phase_ = NetworkPhase::WaitAuthResult;
         emit(NetworkEventKind::Challenge);
         return;
@@ -338,7 +395,11 @@ void AgentNetwork::dispatch(protocol::RawFrame&& frame) {
     if (std::holds_alternative<protocol::ControlState>(*message) ||
         std::holds_alternative<protocol::Stop>(*message) ||
         std::holds_alternative<protocol::Unstop>(*message)) {
-        retire(NetworkFailure::UnsupportedApplication); return;
+        if (!application_) { retire(NetworkFailure::UnsupportedApplication); return; }
+        const bool valid = application_->dispatch(*message);
+        if (!application_->healthy()) retire(NetworkFailure::Resource);
+        else if (!valid) retire(NetworkFailure::Protocol);
+        return;
     }
     retire(NetworkFailure::Protocol); // wrong direction, duplicate auth, etc.
 }

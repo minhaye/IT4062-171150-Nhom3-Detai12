@@ -92,6 +92,131 @@ by the harness; credential rejection must not be retried automatically.
 Build dependencies, exact test commands and the implemented harness flags are in
 [Development workflow — I-03A](DEV_WORKFLOW.md#i-03a-networkauth-procedures-for-dev2).
 
+### I-03B scoped implementation authorization and current integration
+
+**Dev1 project-owner decision:** the I-03B task authorizes independent application/
+safety integration against merged I-03A base
+`2848413b6ebf6b17302f3f84e9172d6d340d7c20` (PR #12). Dev2 approval is **not an
+implementation prerequisite**, and no joint/Dev2 approval is asserted. This
+decision extends the earlier I-03A scope only for the task described here; the
+historical proposal/checklists elsewhere in these documents are not evidence of
+whole-contract approval. VCTL v0.4, public headers, VehicleSafety, DIC-1 executable
+names/CLI, Server and Controller behavior remain unchanged.
+
+The implemented chain is `AgentNetwork → NetworkApplication → AgentApplication
+→ VehicleSafety → VehicleHardwareInterface`. The last interface's exact §2 backend
+declarations are now in `src/backends/vehicle_hardware_interface.hpp`. This task
+implements **no production backend or production vehicle executable**. The only
+backend implementation is `tests/fake_vehicle_backend.hpp`, a deterministic
+test fixture, not Member 2's Simulated Backend or a physics/vehicle model.
+
+#### Internal interfaces and ownership
+
+- `AgentNetwork(config, observer, application=nullptr)` preserves I-03A behavior
+  without the optional borrowed `NetworkApplication*`. The application and
+  observer must outlive the network; neither may re-enter it. Its diagnostic
+  observer is unchanged. Network alone owns fd/parser/auth/current TX frame.
+- `NetworkApplication` callbacks are synchronous/noexcept on that owner thread:
+  `network_event`, `dispatch`, `check_time`, `service`, `next_deadline`,
+  `take_required`, `healthy`. They update application-owned state only. Network
+  pulls an owned required message **after** dispatch returns, encodes it through
+  the shared codec and retains partial TX. There is no socket mutation through
+  an application callback. Parser retirement defers `reset()` until `feed()`
+  returns; remaining callbacks in that chunk see Disconnected and do nothing.
+- Construct `AgentApplication(unique_ptr<VehicleHardwareInterface>)` before the
+  network. It owns one process-lifetime unchanged VehicleSafety and exactly one
+  backend incarnation, initializes it, requests startup SAFE and does a bounded
+  service turn. No hot replacement or external backend callback delivery exists.
+  Backend events come only from that owned instance's `take_event()`; shutdown/
+  destruction drains that instance, never transfers its events to a new object.
+- Application owns a fixed 16-message required FIFO, excluding the network's
+  one current frame. No telemetry slot/publication exists in I-03B. `take_required`
+  is network-owner-only, not a second consumer API. Read-only `safety`, `last_fault`
+  and `queued_events` provide diagnostics, not mutation/arming authority.
+- Application destructor makes one bounded SAFE/service attempt then backend
+  shutdown; this is not a hardware-neutral confirmation guarantee. Production
+  signal/retry/backoff/shutdown runtime remains a later task. Network destruction
+  stays silent to its observer but notifies its still-live application of loss.
+
+#### Safety and scheduling decisions (Dev1-scoped, not joint approval)
+
+I-03B uses R1(a), R2(a) and R4 from the companion contract for the initial fast
+backend integration boundary. R3 telemetry publication is deferred entirely.
+Normal backend calls and events must be bounded/nonblocking; no callback may
+throw, wait for an ACK or call back into AgentNetwork/VehicleSafety.
+
+1. Network decodes exact payload lengths, authenticates, validates peer enums and
+   restricts application direction. Application rejects inactive-peer controls/
+   UNSTOP/Controller STOP; only authenticated Server `(STOP seq=0, reason=2)` is
+   allowed while waiting. VehicleSafety alone validates shared command sequence,
+   axes and STOP variants. Zero UNSTOP is invalid; positive stale UNSTOP gets its
+   actual correlated core negative. Invalid input closes locally/SAFE without an
+   unauthorized receipt; Agent never fabricates Server ERROR.
+2. Control performs a pre-dispatch backend turn and core call, enqueues exactly
+   one receipt before submission, forwards only the exact returned command, then
+   performs one post-control turn **inside the callback**, before another frame
+   from the same TCP chunk. Queued/receipt/UNSTOP OK never advances applied seq.
+   Only an exact current Accepted with matching token/axes and coherent backend
+   snapshot/current SAFE fence calls `backend_accepted`. Unresolved previous
+   candidate at the next eligible control fails safe rather than replacing it.
+3. STOP has no pre-dispatch normal backend service: core locks, adapter drops its
+   candidate and requests a new SAFE fence immediately, even for duplicate/stale
+   positive STOP or unchanged status. It neither drops prior required receipts/
+   results nor splices a partial frame; Server's receipt barrier is untouched.
+4. UNSTOP gets one bounded pre-turn and checks possible **new** arming against a
+   consumed latest SafeApplied and ready/healthy/known neutral coherent snapshot.
+   Missing confirmation in an already-ready backend is the documented integration
+   fault: core backend_fault → unready → new backend SAFE → core unstop **once** →
+   actual result. Initially unready remains NOT_READY; already-armed healthy
+   remains INVALID_STATE; core alone chooses STALE_SEQUENCE. No delayed replay,
+   rewritten OK or additional arm/sequence state machine exists.
+5. Adapter retains only candidate/current accepted token metadata and a retired
+   epoch watermark learned from actual commands, never guesses core epoch.
+   Retired queued acceptance cannot restore correlation. If an old acceptance
+   describes a **newly active stale backend setpoint**, or a live event/snapshot
+   is inconsistent, it faults and requests SAFE instead of silently ignoring
+   actual backend truth. Unknown/runtime-unready snapshot likewise faults.
+6. Every ONLINE episode, OFFLINE, own transport loss, STOP, freshness expiry and
+   backend fault locks/fences through existing core methods and requests backend
+   SAFE. Genuine backend recovery needs Recovered plus confirmed neutral readiness,
+   preserves the reason and never arms. One core persists across reconnect; no
+   seq=1 rule is introduced. TCP retirement clears all application TX; peer
+   OFFLINE alone retains already-generated ordered receipts/results for Server
+   correlation/cancellation. Current status is emitted on activation and each
+   mode/reason change while active, never just on authentication.
+7. The 250 ms monotonic watchdog is checked before each semantic action and each
+   acceptance, including inside coalesced parsing. Its nearest deadline caps
+   poll alongside network/backend deadlines. Timeout requests SAFE but retains
+   healthy TCP. Each backend turn is one service call plus at most 16 regular
+   events and one reserved fault; each control has at most two turns, UNSTOP one,
+   STOP none before fencing. Socket limits remain four calls/direction, 1024
+   bytes/RX call. Outer poll turns service backend before and after I/O (also
+   while disconnected when explicitly polled). Overflow fails locally/SAFE;
+   required FIFO is causal, non-coalescible, partial-frame safe. TX stall remains
+   1000 ms without positive progress, not an absolute frame-age bound.
+   Already-expired network deadlines are checked before backend progress, so a
+   still-fresh pending command cannot be accepted on a TX-stalled retired session.
+
+Build and reproducible test commands are in [Development workflow — I-03B](DEV_WORKFLOW.md#i-03b-applicationsafety-integration).
+Tests use serialized VCTL and production state transitions. The live smoke is
+canonical Server + actual integrated Agent + test-only C++ backend + Python
+**mock Controller**, not a complete real Controller/Simulated Backend E2E system.
+
+#### Remaining collaboration and physical-backend limitations
+
+Member 2 still implements the genuine Simulated Backend through the exact internal
+interface, including immediate logical neutral on SAFE, asynchronous events,
+coherent snapshots, capacity/fault/recovery ordering and bounded next deadlines.
+The fake must not become a production backend/factory or `--backend simulated`.
+Periodic TELEMETRY, real Controller integration and production Agent runtime are
+deferred. For physical hardware, R1 delayed/superseded ACK design, non-faulting
+pending-SAFE rearm/reason preservation, unknown-state telemetry, serial bytes,
+ACK deadlines, device reset/watchdog and physical shutdown confirmation remain
+unresolved. This conservative path faults on missing fast-backend confirmation;
+it does not claim general delayed-hardware support. VCTL still lacks sender-age/
+rearm token proof for a delayed UNSTOP arriving after recovery; a successful arm
+never actuates without a later fresh control and matching acceptance.
+
 ## 1. Authority, scope and responsibility boundary
 
 Read [VCTL v0.4](PROTOCOL_SPEC_v0.4.md), [shared API contract](SHARED_API_CONTRACT.md)
