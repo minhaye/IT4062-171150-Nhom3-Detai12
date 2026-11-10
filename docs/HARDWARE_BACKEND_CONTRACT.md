@@ -19,6 +19,29 @@ It authorizes no backend implementation/interface or VehicleSafety integration.
 The proposal status, R1–R4 decisions and unchecked §8 approval gates below remain
 unchanged; network/auth test results cannot establish backend or full E2E readiness.
 
+### I-03B scoped interface implementation
+
+Dev1 independently authorizes I-03B application/safety integration against merged
+I-03A base `2848413b6ebf6b17302f3f84e9172d6d340d7c20`. Dev2 approval is not an
+implementation prerequisite; **no joint/Dev2 approval is asserted**. Under that
+scoped decision, §2's exact internal declarations are materialized at
+`src/backends/vehicle_hardware_interface.hpp`; no public `include/vctl/` API,
+wire, VehicleSafety or DIC-1 change is made. `AgentApplication` uniquely owns the
+backend instance, with no hot replacement/external callback injection. Destroyed
+instances cannot transfer events to a replacement. Detailed implemented ordering,
+ownership, failure policy and interface obligations are documented in the
+[Agent I-03B section](VEHICLE_AGENT_SPEC.md#i-03b-scoped-implementation-authorization-and-current-integration).
+
+I-03B applies conservative R1(a)/R2(a)/R4 at the application integration boundary;
+it defers all telemetry publication (R3) and production backend implementations.
+The only implementation of this interface in this task is the deterministic
+**test-only** fake in `tests/fake_vehicle_backend.hpp`. It is not a production
+Simulated Backend, ESP32 backend or proof of physical actuation. Member 2 retains
+ownership of production simulation. The historical proposal and unchecked joint
+review gates below remain visible for later collaboration; this is not whole-
+contract joint approval. Delayed physical ACK/SAFE/unknown-state behavior remains
+unsupported/unverified and must not be inferred from the fast test fixture.
+
 ## 1. Scope and authority
 
 One Agent-facing C++17 interface serves the first **in-process logical Simulated

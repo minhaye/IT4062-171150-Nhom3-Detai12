@@ -1,0 +1,247 @@
+#include "vehicle/agent_application.hpp"
+
+#include <algorithm>
+#include <limits>
+#include <stdexcept>
+#include <utility>
+
+namespace vctl::vehicle {
+namespace {
+using Clock = VehicleSafety::Clock;
+bool same(backend::Token token, const backend::Command& command) noexcept {
+    return token.sequence == command.sequence && token.epoch == command.epoch;
+}
+} // namespace
+
+AgentApplication::AgentApplication(std::unique_ptr<backend::VehicleHardwareInterface> backend)
+    : backend_(std::move(backend)) {
+    if (!backend_) throw std::invalid_argument("Agent requires an owned backend");
+    const auto now = Clock::now();
+    backend_->initialize(now);
+    request_safe(backend::SafeCause::Startup, now);
+    turn();
+}
+
+AgentApplication::~AgentApplication() {
+    const auto now = Clock::now();
+    safety_.transport_lost();
+    request_safe(backend::SafeCause::Shutdown, now);
+    // One bounded attempt, not a hardware-stop guarantee or wait for device ACK.
+    backend_->service(now);
+    backend_->shutdown(Clock::now());
+}
+
+void AgentApplication::request_safe(backend::SafeCause cause, TimePoint now) noexcept {
+    if (candidate_) retired_epoch_ = std::max(retired_epoch_, candidate_->epoch);
+    if (active_) retired_epoch_ = std::max(retired_epoch_, active_->epoch);
+    candidate_.reset(); active_.reset(); freshness_deadline_.reset();
+    confirmed_fence_ = 0;
+    if (fence_ == std::numeric_limits<std::uint64_t>::max()) {
+        // Never wrap a fence; inhibit further network/application work.
+        failed_ = true;
+        safety_.backend_fault();
+        backend_->shutdown(now);
+        return;
+    }
+    backend_->request_safe({++fence_, cause}, now);
+}
+
+void AgentApplication::fault(backend::FaultCode code, TimePoint now) noexcept {
+    last_fault_ = code;
+    faulted_ = true; ready_ = false;
+    safety_.backend_fault();
+    safety_.set_backend_ready(false); // fault first preserves BACKEND_FAULT reason
+    request_safe(backend::SafeCause::BackendFault, now);
+    status();
+}
+
+bool AgentApplication::enqueue(protocol::Message message) noexcept {
+    if (failed_) return false;
+    if (count_ == events_.size()) {
+        failed_ = true;
+        safety_.transport_lost();
+        request_safe(backend::SafeCause::TransportLost, Clock::now());
+        return false;
+    }
+    events_[(head_ + count_) % events_.size()] = std::move(message);
+    ++count_;
+    return true;
+}
+
+std::optional<protocol::Message> AgentApplication::take_required() noexcept {
+    if (!authenticated_ || failed_ || count_ == 0) return std::nullopt;
+    auto message = events_[head_];
+    head_ = (head_ + 1) % events_.size(); --count_;
+    return message;
+}
+
+void AgentApplication::status(bool activation) noexcept {
+    if (!authenticated_ || !safety_.peer_active() || failed_) return;
+    const auto current = safety_.status();
+    if (activation || !last_status_ || last_status_->control_mode != current.control_mode ||
+        last_status_->reason != current.reason) {
+        if (enqueue(current)) last_status_ = current;
+    }
+}
+
+void AgentApplication::tick(TimePoint now) noexcept {
+    if (safety_.tick(now)) {
+        request_safe(backend::SafeCause::ControlTimeout, now);
+        status();
+    }
+}
+
+void AgentApplication::check_time() noexcept { tick(Clock::now()); }
+
+std::optional<AgentApplication::TimePoint> AgentApplication::next_deadline() const noexcept {
+    auto next = backend_->next_deadline();
+    if (freshness_deadline_ && (!next || *freshness_deadline_ < *next)) next = freshness_deadline_;
+    return next;
+}
+
+bool AgentApplication::confirmed_neutral() const noexcept {
+    const auto s = backend_->snapshot();
+    return fence_ != 0 && confirmed_fence_ == fence_ &&
+           s.last_safe_request_id == fence_ && !s.safe_pending && s.applied_known &&
+           !s.active_control && s.throttle == 0 && s.steering == 0 && s.ready && !s.faulted;
+}
+
+void AgentApplication::event(const backend::Event& value, TimePoint now) noexcept {
+    tick(now); // expiry beats an acceptance, including exactly at 250 ms
+    if (const auto* f = std::get_if<backend::Fault>(&value)) {
+        fault(f->code, now);
+    } else if (const auto* safe = std::get_if<backend::SafeApplied>(&value)) {
+        if (safe->request_id == fence_) confirmed_fence_ = fence_;
+    } else if (std::holds_alternative<backend::Ready>(value)) {
+        if (!faulted_ && confirmed_neutral()) {
+            ready_ = true; safety_.set_backend_ready(true);
+        }
+    } else if (std::holds_alternative<backend::Recovered>(value)) {
+        if (confirmed_neutral()) {
+            faulted_ = false; ready_ = true;
+            safety_.backend_recovered(); safety_.set_backend_ready(true);
+        }
+    } else if (const auto* accepted = std::get_if<backend::Accepted>(&value)) {
+        // No replaceable backend object or externally delivered callbacks exist.
+        // Events from retired episodes cannot update this process-lifetime core.
+        const auto snapshot = backend_->snapshot();
+        if (accepted->token.epoch <= retired_epoch_) {
+            // A queued retired notification is harmless only if it no longer
+            // describes the active setpoint. Newly active stale work is a fault,
+            // not something epoch filtering can physically undo.
+            if (snapshot.active_control && snapshot.active_control->sequence == accepted->token.sequence &&
+                snapshot.active_control->epoch == accepted->token.epoch)
+                fault(backend::FaultCode::InconsistentAcceptance, now);
+            return;
+        }
+        if (!candidate_ || !same(accepted->token, *candidate_) ||
+            accepted->throttle != candidate_->throttle || accepted->steering != candidate_->steering ||
+            !snapshot.ready || snapshot.faulted || !snapshot.applied_known || snapshot.safe_pending ||
+            confirmed_fence_ != fence_ || snapshot.last_safe_request_id != fence_ ||
+            !snapshot.active_control || !same(*snapshot.active_control, *candidate_) ||
+            snapshot.throttle != candidate_->throttle || snapshot.steering != candidate_->steering ||
+            !safety_.backend_accepted(accepted->token.sequence, accepted->token.epoch, now)) {
+            fault(backend::FaultCode::InconsistentAcceptance, now);
+            return;
+        }
+        active_ = candidate_; candidate_.reset();
+        status();
+    }
+}
+
+void AgentApplication::turn() noexcept {
+    tick(Clock::now());
+    backend_->service(Clock::now());
+    // At most 16 regular events plus the contract's reserved latched Fault slot.
+    unsigned regular = 0;
+    for (unsigned i = 0; i < 17; ++i) {
+        const auto value = backend_->take_event();
+        if (!value) break;
+        if (!std::holds_alternative<backend::Fault>(*value) && ++regular > 16) {
+            fault(backend::FaultCode::EventOverflow, Clock::now());
+            break;
+        }
+        event(*value, Clock::now());
+    }
+    tick(Clock::now());
+    const auto snapshot = backend_->snapshot();
+    if (ready_ && !faulted_ && (!snapshot.ready || snapshot.faulted || !snapshot.applied_known))
+        fault(backend::FaultCode::DeviceFault, Clock::now());
+    status();
+}
+
+void AgentApplication::service() noexcept { turn(); }
+
+void AgentApplication::network_event(const NetworkEvent& value) noexcept {
+    const auto now = Clock::now();
+    if (value.kind == NetworkEventKind::Connected) {
+        connection_ = value.connection;
+        head_ = count_ = 0; failed_ = false; authenticated_ = false;
+        last_status_.reset();
+    } else if (value.kind == NetworkEventKind::Authenticated && value.connection == connection_) {
+        authenticated_ = true; // never arm or emit an initial status
+    } else if (value.kind == NetworkEventKind::Disconnected) {
+        authenticated_ = false; head_ = count_ = 0; last_status_.reset();
+        safety_.transport_lost();
+        request_safe(backend::SafeCause::TransportLost, now);
+    } else if (value.kind == NetworkEventKind::PeerStatus && value.connection == connection_) {
+        if (value.code == 0) {
+            safety_.peer_offline();
+            request_safe(backend::SafeCause::PeerOffline, now);
+            last_status_.reset();
+        } else if (!safety_.peer_active()) {
+            safety_.peer_online();
+            request_safe(backend::SafeCause::SessionChange, now);
+            status(true);
+        }
+    }
+}
+
+bool AgentApplication::dispatch(const protocol::Message& message) noexcept {
+    if (!authenticated_ || failed_) return false;
+    // STOP wins over servicing pending normal acceptances from the old episode.
+    if (const auto* stop = std::get_if<protocol::Stop>(&message)) {
+        if (!(stop->command_seq == 0 && stop->reason == 2) && !safety_.peer_active()) return false;
+        if (!safety_.stop(*stop)) return false;
+        request_safe(backend::SafeCause::Stop, Clock::now());
+        status();
+        return !failed_;
+    }
+    turn();
+    const auto now = Clock::now();
+    tick(now);
+    if (!safety_.peer_active() || failed_) return false;
+    if (const auto* control = std::get_if<protocol::ControlState>(&message)) {
+        const auto decision = safety_.control(*control, now);
+        if (!decision.receipt) return false;
+        // Required receipt admission precedes any submit/service/acceptance.
+        if (!enqueue(protocol::ControlReceived{control->control_seq})) return false;
+        if (decision.command) {
+            if (candidate_) {
+                fault(backend::FaultCode::InconsistentAcceptance, now);
+            } else {
+                candidate_ = decision.command;
+                freshness_deadline_ = now + VehicleSafety::CONTROL_TIMEOUT;
+                const auto submitted = backend_->submit_control(*candidate_, now);
+                if (submitted != backend::SubmitResult::Queued)
+                    fault(backend::FaultCode::InconsistentAcceptance, now);
+            }
+        }
+        turn(); // mandatory bounded per-frame progress, even within one feed()
+        return !failed_;
+    }
+    if (const auto* unstop = std::get_if<protocol::Unstop>(&message)) {
+        if (unstop->command_seq == 0) return false;
+        // Gate only a possible new arm transition; core owns all sequence/result
+        // decisions. Initial unready and already-armed negatives stay unchanged.
+        if (!safety_.armed() && ready_ && !faulted_ && !confirmed_neutral())
+            fault(backend::FaultCode::SafeTimeout, now);
+        const auto result = safety_.unstop(*unstop, now); // exactly once
+        if (!enqueue(protocol::UnstopResult{unstop->command_seq, static_cast<std::uint8_t>(result)}))
+            return false;
+        status();
+        return !failed_;
+    }
+    return false;
+}
+} // namespace vctl::vehicle

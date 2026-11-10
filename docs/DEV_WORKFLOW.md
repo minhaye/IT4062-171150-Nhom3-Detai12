@@ -122,6 +122,55 @@ make CXXFLAGS='-std=c++17 -Wall -Wextra -Wpedantic -Werror -O0 -g' test
 
 `-B` buộc rebuild vì Make không tự nhận ra thay đổi CXXFLAGS. Wrapper `test` bên dưới dùng `make clean` trước khi build lại; chỉ chạy khi chấp nhận xóa generated outputs trong `build/`.
 
+### I-03B application/safety integration
+
+Dev1 authorizes independent scoped I-03B implementation; no Dev2/joint approval is
+asserted. Current architecture/ownership and the exact internal backend interface
+are documented in [Agent spec](VEHICLE_AGENT_SPEC.md#i-03b-scoped-implementation-authorization-and-current-integration)
+and [backend contract](HARDWARE_BACKEND_CONTRACT.md#i-03b-scoped-interface-implementation).
+
+`make all` additionally builds `build/tests/test_vehicle_application` and the
+separate **test-only** `build/tests/vehicle-application-harness`. `make test` adds
+both application targets below. No `make vehicle`/`vctl-vehicle-agent`, production
+Simulated/ESP32 Backend, periodic TELEMETRY or new production CLI is introduced.
+Dependencies remain Linux C++17, OpenSSL/libcrypto and Python 3; deterministic
+tests reuse I-03A's linker-only syscall/clock fixture, actual production parser,
+codec/network/application/safety code and a controlled test-only C++ backend.
+The fake uses bounded value event storage, not a second Agent/safety state machine.
+
+```bash
+make -B -j2 CXXFLAGS='-std=c++17 -Wall -Wextra -Wpedantic -Werror -O0 -g' check-toolchain api-check all
+make CXXFLAGS='-std=c++17 -Wall -Wextra -Wpedantic -Werror -O0 -g' test-vehicle-application test-vehicle-application-real
+make CXXFLAGS='-std=c++17 -Wall -Wextra -Wpedantic -Werror -O0 -g' test
+bash scripts/dev/vctl.sh test
+bash scripts/dev/vctl.sh demo-mocks
+git diff --check
+# Repeat deterministic regression, without sleep-based scheduling:
+for i in $(seq 1 10); do ./build/tests/test_vehicle_application || break; done
+# Optional, only if already installed:
+valgrind --leak-check=full --show-leak-kinds=definite,indirect --errors-for-leak-kinds=definite,indirect --track-fds=yes --error-exitcode=99 ./build/tests/test_vehicle_application
+```
+
+`test-vehicle-application-real` exercises both Vehicle-first and Controller-first
+connection orders, starts canonical `build/bin/vctl-server` and the
+unwrapped integrated application harness on localhost, creates random owner-only
+temporary credentials outside Git, and uses a Python **mock Controller**. It
+checks real HMAC/pair activation/current status, actual receipt-barrier release,
+locked control/no submission, correlated UNSTOP, controlled acceptance, STOP,
+deliberate rearm and Controller-OFFLINE immediate neutral. There is no Vehicle
+mock, but the backend is a **test fixture**, not the production simulator. Do not
+claim full real E2E, physical movement or telemetry acceptance from this smoke.
+Run logs/exit codes belong in task evidence, not implied by these instructions.
+
+The application harness accepts only `--host`, `--port`, `--id` plus environment
+PSK; its backend is always the explicitly labeled test fixture. It has a 20-second
+test cap, a 10 ms poll cap and bounded signal cleanup, no production selector or
+automatic reconnect. Do not use it to operate a vehicle. Later real backend work
+must honor latest-fence SafeApplied-before-Ready/Recovered, truthful current
+Accepted/snapshots, bounded service/events and fault latching. Missing confirmation
+faults rather than inventing NOT_READY/replaying UNSTOP; general delayed-hardware
+ACK handling, production runtime/retry/shutdown and telemetry remain deferred.
+
 ## Helper trên VM
 
 | Lệnh trên VM | Kết quả |
