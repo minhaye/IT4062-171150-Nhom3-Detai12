@@ -11,6 +11,7 @@ COMMON := src/common/protocol.cpp src/common/frame_parser.cpp src/common/transpo
 AGENT_NETWORK := src/vehicle/agent_network.cpp
 AGENT_APPLICATION := $(AGENT_NETWORK) src/vehicle/agent_application.cpp src/vehicle/vehicle_safety.cpp
 AGENT_RUNTIME := $(AGENT_APPLICATION) src/vehicle/agent_runtime.cpp
+SIMULATED_BACKEND := src/backends/simulated_backend.cpp
 AGENT_HEADERS := $(wildcard src/vehicle/*.hpp) src/backends/vehicle_hardware_interface.hpp
 TESTS := test_protocol_metadata test_protocol_encode test_protocol_vectors test_frame_parser test_transport
 TEST_BINS := $(addprefix build/tests/,$(TESTS))
@@ -19,12 +20,15 @@ TEST_BINS := $(addprefix build/tests/,$(TESTS))
 .PHONY: vehicle-network-harness test-vehicle-network test-vehicle-network-real
 .PHONY: vehicle-application-harness test-vehicle-application test-vehicle-application-real
 .PHONY: vehicle vehicle-runtime-harness test-vehicle-runtime test-vehicle-runtime-real
+.PHONY: test-simulated-backend test-vehicle-simulated-real
 
 help:
 	@printf '%s\n' 'IT4062 Topic 12 - M1/M2 core and M3 routing prototype' \
 	  'make all            Build available executables and tests' \
 	  'make server         Build authenticated routing Server (DIC-1 CLI/config)' \
-	  'make vehicle        Build Agent executable (fails closed: NO production backend)' \
+	  'make vehicle        Build production Agent with logical Simulated Backend' \
+	  'make test-simulated-backend Run production backend and deterministic Agent integration tests' \
+	  'make test-vehicle-simulated-real Run actual production Agent + Server, mock Controller' \
 	  'make test-vehicle-runtime Run deterministic runtime/telemetry and production CLI checks' \
 	  'make test-vehicle-runtime-real Run real Server/runtime + TEST-ONLY Fake Backend smoke' \
 	  'make server-framing Build M1 test-only listener (NO auth/routing)' \
@@ -62,13 +66,24 @@ all: server server-framing server-auth server-routing $(TEST_BINS) build/tests/t
 all: vehicle-network-harness build/tests/test_vehicle_network
 all: vehicle-application-harness build/tests/test_vehicle_application
 all: vehicle vehicle-runtime-harness build/tests/test_vehicle_runtime
+all: build/tests/test_simulated_backend
 
 vehicle: build/bin/vctl-vehicle-agent
 vehicle-runtime-harness: build/tests/vehicle-runtime-harness
 
-build/bin/vctl-vehicle-agent: src/vehicle/main.cpp $(AGENT_RUNTIME) $(AGENT_HEADERS) $(COMMON) $(wildcard include/vctl/*.hpp)
+build/bin/vctl-vehicle-agent: src/vehicle/main.cpp $(SIMULATED_BACKEND) src/backends/simulated_backend.hpp $(AGENT_RUNTIME) $(AGENT_HEADERS) $(COMMON) $(wildcard include/vctl/*.hpp)
 	@mkdir -p build/bin
-	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) src/vehicle/main.cpp $(AGENT_RUNTIME) $(COMMON) -o $@ -lcrypto
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) src/vehicle/main.cpp $(SIMULATED_BACKEND) $(AGENT_RUNTIME) $(COMMON) -o $@ -lcrypto
+
+build/tests/test_simulated_backend: tests/test_simulated_backend.cpp tests/test_vehicle_network.cpp $(SIMULATED_BACKEND) src/backends/simulated_backend.hpp $(AGENT_RUNTIME) $(AGENT_HEADERS) $(COMMON) $(wildcard include/vctl/*.hpp)
+	@mkdir -p build/tests
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_simulated_backend.cpp $(SIMULATED_BACKEND) $(AGENT_RUNTIME) $(COMMON) -o $@ -Wl,--wrap=connect,--wrap=getsockopt,--wrap=poll,--wrap=send,--wrap=recv,--wrap=_ZNSt6chrono3_V212steady_clock3nowEv -lcrypto
+
+test-simulated-backend: build/tests/test_simulated_backend
+	@./build/tests/test_simulated_backend
+
+test-vehicle-simulated-real: server vehicle
+	@python3 tests/test_vehicle_simulated_real.py build/bin/vctl-server build/bin/vctl-vehicle-agent
 
 build/tests/test_vehicle_runtime: tests/test_vehicle_runtime.cpp tests/test_vehicle_network.cpp tests/fake_vehicle_backend.hpp $(AGENT_RUNTIME) $(AGENT_HEADERS) $(COMMON) $(wildcard include/vctl/*.hpp)
 	@mkdir -p build/tests
@@ -233,6 +248,7 @@ test: test-protocol test-server test-auth test-m3 test-routing test-routing-mock
 test: test-vehicle-network test-vehicle-network-real
 test: test-vehicle-application test-vehicle-application-real
 test: test-vehicle-runtime test-vehicle-runtime-real
+test: test-simulated-backend test-vehicle-simulated-real
 
 clean:
 	@rm -rf build/
