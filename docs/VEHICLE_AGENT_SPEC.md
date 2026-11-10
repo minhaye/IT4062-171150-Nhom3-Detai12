@@ -217,6 +217,126 @@ it does not claim general delayed-hardware support. VCTL still lacks sender-age/
 rearm token proof for a delayed UNSTOP arriving after recovery; a successful arm
 never actuates without a later fresh control and matching acceptance.
 
+### I-03C scoped runtime and telemetry implementation
+
+**Dev1 independently authorizes I-03C** against merged I-03A/I-03B base
+`032e7812eb2a9a28d921ed9f7cb01107ae7c2d87`. Dev2 approval is not a prerequisite;
+no Dev2/joint approval is asserted. This section records implemented scope, not
+whole-proposal approval or production backend/E2E readiness. Historical I-03A/B
+deferred-work descriptions above describe those tasks at their recorded bases.
+Wire, public headers, backend interface, VehicleSafety and Server are unchanged.
+
+#### Composition, ownership and lifecycle
+
+`src/vehicle/agent_runtime.*` is the production composition root: config → owned
+`AgentApplication` (one unchanged process-lifetime VehicleSafety + unique backend)
+→ `AgentNetwork` (borrowed application/observer). Network is destroyed before the
+application/backend; the external observer must outlive the runtime. Only the
+network owns TCP fd/parser/TxCursor; callbacks remain synchronous/noexcept,
+nonblocking and non-reentrant. No second dispatcher, thread, socket protocol,
+backend interface or safety state machine is introduced.
+
+`start()` prepares credentials/resolves once outside live control, then connects.
+`step(max_wait_ms=100)` drives bounded existing network/backend work with nearest
+monotonic deadlines, including 100 ms telemetry and independent 250 ms freshness.
+I-03B per-frame ordering, four I/O calls/direction (1024 RX bytes/call), and
+16 regular backend events + reserved fault per turn are preserved. No live DNS,
+blocking backend operation or sleep-based control loop is introduced.
+
+Transport/connect/auth-timeout/EOF/poll/TX-stall failures retry at a fixed bounded
+interval, default 1000 ms; 0 disables retries. Configuration/auth rejection exits
+2 without credential retries. Protocol/resource/unknown-truth failures are terminal
+(exit 1). Backend SAFE progress continues during disconnected backoff; no stale
+RX/TX, telemetry, commands or armed state is restored. A new connection is a fresh
+auth incarnation, not a resumed session. One safety core/backend instance persists.
+
+SIGINT/SIGTERM request shutdown on the owner thread. Runtime closes TCP, locks,
+requests a Shutdown SAFE fence, services bounded backend progress until confirmed
+neutral or 1000 ms, then invokes backend shutdown once. Clean requested shutdown
+returns 0 only with confirmed neutral; timeout returns 1. Destructor fallback makes
+one bounded attempt and cleanup, not a physical-stop guarantee. Backend methods
+must themselves remain bounded; no process/kernel/device failure guarantee exists.
+
+#### Executable and backend boundary
+
+`make vehicle` builds `build/bin/vctl-vehicle-agent`. Required: canonical `--id`,
+explicit `--backend simulated`, and private environment `VCTL_PSK_HEX` (64 hex
+digits). Defaults: `--host 127.0.0.1`, `--port 9000`, `--connect-timeout-ms 5000`,
+`--auth-timeout-ms 7000`, `--reconnect-ms 1000`. Timeouts are positive signed-int
+milliseconds; reconnect may be 0; port is 1..65535. Duplicate recognized flags use
+the last value. Unknown flags/selectors, missing values, invalid ID/ranges/secrets
+exit 2 without DNS/connect. No secrets as arguments/diagnostics or new config file.
+
+**No production backend exists.** `simulated` is a recognized reserved selector,
+NOT operational. After valid configuration the production factory refuses startup
+with a non-secret diagnostic and exit 1, before DNS/socket/backend creation.
+`esp32`/`fake` are not supported selectors. This is fail-closed behavior, not
+evidence of a complete operational production Vehicle Agent executable.
+
+`tests/vehicle_runtime_harness.cpp` separately injects the existing I-03B
+`tests/fake_vehicle_backend.hpp` into **the actual AgentRuntime**, builds only as
+`build/tests/vehicle-runtime-harness`, and labels itself TEST ONLY. It reuses the
+config parser, with fixed 20 s observation/10 ms step caps in test source, not
+production flags. The production target never links tests.
+
+For Dev2: implement genuine simulation against the exact unchanged
+`src/backends/vehicle_hardware_interface.hpp`, then integrate its factory at
+`production_backend()` in `src/vehicle/main.cpp` and the root Makefile. Never
+substitute the fake or modify Server/VCTL. Honor initialization, latest-fence
+SafeApplied-before-Ready/Recovered, bounded service/events/deadlines, actual
+Accepted token/axes, immediate logical SAFE with event confirmation, fault latch
+and coherent known snapshots. Backend resources remain exclusively backend-owned.
+Review that dependent integration before merge; I-03C is not Dev2's approval.
+
+#### Telemetry truth, cadence and TX ownership
+
+I-03C implements initial fast-backend R3(a), including §6's bounded exceptional
+unknown-snapshot fault/SAFE/retirement path. Delayed physical R3(b)/(c) remains
+unresolved/unclaimed. No shared declaration or wire semantics changes.
+
+- First sampling deadline is ONLINE + 100 ms; repeated ONLINE does not reset it.
+  Sample at due 100 ms boundaries after a bounded backend turn. Skip missed ticks
+  arithmetically, do not burst. Pause normal telemetry while application-OFFLINE.
+- Shared Telemetry/codec: `u32 telemetry_seq`, `u32 last_applied_control_seq`,
+  `i16 applied_throttle`, `i16 applied_steering`, exact 12-byte big-endian payload.
+  Axes come from a coherent backend snapshot; correlation only from existing
+  VehicleSafety acceptance semantics. Queued/requested/receipted control and
+  UNSTOP OK never advance it. No physical/sensor/world fields are added.
+- Active truth requires consumed current Accepted token/axes, matching latest
+  SAFE fence and core correlation/mode. Neutral truth requires consumed latest
+  SafeApplied, known zero axes, no active token and no pending SAFE. Faulted but
+  genuinely confirmed neutral can be published. Old pre-SAFE snapshots cannot
+  prove current neutral; optimistic core zero getters are never the source.
+- Every SAFE fence discards unsent telemetry. STOP/SAFE preserves accepted control
+  correlation but publishes zero axes only after genuine neutral confirmation.
+  Fault/recovery never fabricates truth or arms/replays controls. Unknown or
+  inconsistent truth faults/requests SAFE; allow only one further bounded SAFE
+  turn at sampling. If truth remains unavailable, discard unsent telemetry and
+  retire TCP. A previously started valid frame completes or TCP closes.
+- Counter belongs to Vehicle authentication, not Controller lifecycle. First
+  **wire** sequence is 1. Until its first byte is transmitted, replacements update
+  payload truth but retain reserved 1 (Server requires first received 1).
+  Thereafter sampled replacements may consume sequence values/gaps. Never 0 or
+  wrap; exhaustion fails closed at the next allocation and retires TCP. New
+  Vehicle auth resets to 1; Controller replacement does not. Old samples retire
+  on OFFLINE/TCP loss, with fresh sampling only after activation.
+- Application owns one latest pending unsent snapshot. Network may encode its
+  borrowed value at offset 0: the same logical snapshot, not another unsent FIFO.
+  `telemetry_started(seq)` transfers ownership on first positive TX. A started
+  cursor can coexist with one newer pending sample. Each selection rechecks the
+  latest slot, drops stale zero-byte selection, and pulls required FIFO first.
+  Partial telemetry never splices or yields mid-frame.
+- Required FIFO remains 16 excluding current/telemetry; receipt/result/status
+  causal ordering is unchanged. Replacing zero-byte telemetry or yielding to a
+  required event does NOT reset the 1000 ms no-positive-progress origin. Positive
+  TX resets it. Telemetry never refreshes control freshness/operator activity.
+
+Build/tests and evidence boundaries:
+[Development workflow — I-03C](DEV_WORKFLOW.md#i-03c-runtime-and-telemetry).
+Real-Server smoke uses production Server/runtime/network/application/safety,
+test-only C++ Fake Backend and Python mock Controller in both connection orders;
+not full real Controller + production Simulated Backend E2E or hardware proof.
+
 ## 1. Authority, scope and responsibility boundary
 
 Read [VCTL v0.4](PROTOCOL_SPEC_v0.4.md), [shared API contract](SHARED_API_CONTRACT.md)

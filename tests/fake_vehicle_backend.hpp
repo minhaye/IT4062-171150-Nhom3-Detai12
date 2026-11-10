@@ -11,6 +11,9 @@ class FakeVehicleBackend final : public backend::VehicleHardwareInterface {
 public:
     bool confirm_safe = true, accept_controls = true, become_ready = true;
     bool safe_event_without_snapshot = false;
+    bool safe_restores_known = true;
+    struct Lifetime { unsigned initialized = 0, shutdown = 0, destroyed = 0; bool shutdown_neutral = false; };
+    Lifetime* lifetime = nullptr; // optional externally owned test evidence
     bool recover_requested = false, initialized = false, stopped = false;
     unsigned services = 0, submissions = 0, safe_requests = 0;
     unsigned takes = 0;
@@ -20,7 +23,10 @@ public:
     void (*on_submit)(void*) noexcept = nullptr;
     void* submit_context = nullptr;
 
-    void initialize(backend::TimePoint) noexcept override { initialized = true; }
+    ~FakeVehicleBackend() override { if (lifetime) ++lifetime->destroyed; }
+    void initialize(backend::TimePoint) noexcept override {
+        initialized = true; if (lifetime) ++lifetime->initialized;
+    }
     backend::SubmitResult submit_control(const backend::Command& command,
                                          backend::TimePoint) noexcept override {
         if (on_submit) on_submit(submit_context);
@@ -38,7 +44,7 @@ public:
         pending_.reset(); latest_ = request.request_id;
         snapshot_.active_control.reset();
         snapshot_.throttle = snapshot_.steering = 0;
-        snapshot_.applied_known = true; snapshot_.safe_pending = true;
+        snapshot_.applied_known = safe_restores_known; snapshot_.safe_pending = true;
         if (request.cause == backend::SafeCause::BackendFault) {
             snapshot_.faulted = true; snapshot_.ready = false;
         }
@@ -48,7 +54,7 @@ public:
         if (stopped) return;
         if (safe_event_without_snapshot && snapshot_.safe_pending)
             emit(backend::SafeApplied{latest_});
-        if (confirm_safe && snapshot_.safe_pending) {
+        if (confirm_safe && safe_restores_known && snapshot_.safe_pending) {
             snapshot_.safe_pending = false;
             snapshot_.last_safe_request_id = latest_;
             emit(backend::SafeApplied{latest_});
@@ -96,6 +102,12 @@ public:
     // Injection fixtures poll explicitly; live harness caps each turn at 10 ms.
     std::optional<backend::TimePoint> next_deadline() const noexcept override { return std::nullopt; }
     void shutdown(backend::TimePoint) noexcept override {
+        if (stopped) return;
+        if (lifetime) {
+            ++lifetime->shutdown;
+            lifetime->shutdown_neutral = snapshot_.applied_known && !snapshot_.safe_pending &&
+                !snapshot_.active_control && snapshot_.throttle == 0 && snapshot_.steering == 0;
+        }
         stopped = true; pending_.reset(); head_ = count_ = 0;
         snapshot_.ready = false;
     }

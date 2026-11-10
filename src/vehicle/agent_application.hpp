@@ -10,7 +10,18 @@ namespace vctl::vehicle {
 
 // One process-lifetime core and exclusively owned backend incarnation. Construct
 // before AgentNetwork, destroy after it. No backend replacement/callback API.
-// No production backend/factory or production executable is supplied by I-03B.
+// Backend implementations are injected; no test fake is linked into production.
+class TelemetrySequence {
+public:
+    explicit TelemetrySequence(std::uint32_t last = 0) noexcept : last_(last) {}
+    std::optional<std::uint32_t> next() noexcept {
+        if (last_ == UINT32_MAX) return std::nullopt;
+        return ++last_;
+    }
+private:
+    std::uint32_t last_;
+};
+
 class AgentApplication final : public NetworkApplication {
 public:
     explicit AgentApplication(std::unique_ptr<backend::VehicleHardwareInterface> backend);
@@ -24,7 +35,12 @@ public:
     void service() noexcept override;
     std::optional<TimePoint> next_deadline() const noexcept override;
     std::optional<protocol::Message> take_required() noexcept override;
+    std::optional<protocol::Telemetry> telemetry() const noexcept override { return telemetry_; }
+    void telemetry_started(std::uint32_t sequence) noexcept override;
     bool healthy() const noexcept override { return !failed_; }
+    void begin_shutdown() noexcept;
+    bool shutdown_safe() const noexcept;
+    void finish_shutdown() noexcept;
 
     const VehicleSafety& safety() const noexcept { return safety_; }
     std::optional<backend::FaultCode> last_fault() const noexcept { return last_fault_; }
@@ -37,6 +53,8 @@ private:
     void turn() noexcept;
     void event(const backend::Event& event, TimePoint now) noexcept;
     bool confirmed_neutral() const noexcept;
+    bool coherent_snapshot() const noexcept;
+    void sample_telemetry() noexcept;
     bool enqueue(protocol::Message message) noexcept;
     void status(bool activation = false) noexcept;
 
@@ -45,6 +63,10 @@ private:
     std::optional<VehicleSafety::BackendCommand> candidate_;
     std::optional<VehicleSafety::BackendCommand> active_;
     std::optional<TimePoint> freshness_deadline_;
+    std::optional<TimePoint> telemetry_deadline_;
+    std::optional<protocol::Telemetry> telemetry_;
+    TelemetrySequence telemetry_sequence_;
+    bool telemetry_started_session_ = false;
     std::optional<protocol::VehicleStatus> last_status_;
     std::optional<backend::FaultCode> last_fault_;
     std::array<protocol::Message, 16> events_{};
@@ -52,5 +74,6 @@ private:
     std::uint64_t connection_ = 0;
     std::uint64_t fence_ = 0, confirmed_fence_ = 0, retired_epoch_ = 0;
     bool authenticated_ = false, ready_ = false, faulted_ = false, failed_ = false;
+    bool shutting_down_ = false, shutdown_ = false;
 };
 } // namespace vctl::vehicle

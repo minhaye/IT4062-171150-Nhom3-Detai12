@@ -40,6 +40,19 @@ bool keepalive(int fd) noexcept {
 }
 } // namespace
 
+bool valid_network_config(const NetworkConfig& config) noexcept {
+    const char* secret = std::getenv("VCTL_PSK_HEX");
+    if (!secret || std::strlen(secret) != 64 || config.host.empty() ||
+        config.host.find('\0') != std::string::npos || config.port == 0 ||
+        config.client_id.empty() || config.client_id.size() > protocol::CLIENT_ID_SIZE ||
+        config.connect_timeout.count() <= 0 || config.auth_timeout.count() <= 0 ||
+        config.connect_timeout.count() > std::numeric_limits<int>::max() ||
+        config.auth_timeout.count() > std::numeric_limits<int>::max()) return false;
+    for (unsigned i = 0; i < 64; ++i) if (hex_digit(secret[i]) < 0) return false;
+    for (const auto c : config.client_id) if (!id_character(static_cast<unsigned char>(c))) return false;
+    return true;
+}
+
 AgentNetwork::AgentNetwork(NetworkConfig config, NetworkObserver& observer,
                            NetworkApplication* application)
     : config_(std::move(config)), observer_(observer), application_(application) {}
@@ -59,12 +72,7 @@ bool AgentNetwork::prepare() {
     OPENSSL_cleanse(psk_.data(), psk_.size());
     id_.fill(0);
     const char* secret = std::getenv("VCTL_PSK_HEX");
-    if (!secret || std::strlen(secret) != 64 || config_.host.empty() ||
-        config_.host.find('\0') != std::string::npos || config_.port == 0 ||
-        config_.client_id.empty() || config_.client_id.size() > id_.size() ||
-        config_.connect_timeout.count() <= 0 || config_.auth_timeout.count() <= 0 ||
-        config_.connect_timeout.count() > std::numeric_limits<int>::max() ||
-        config_.auth_timeout.count() > std::numeric_limits<int>::max()) {
+    if (!valid_network_config(config_)) {
         retire(NetworkFailure::Configuration); return false;
     }
     for (std::size_t i = 0; i < 32; ++i) {
@@ -113,7 +121,7 @@ bool AgentNetwork::connect() {
         retire(NetworkFailure::IncarnationExhausted); return false;
     }
     ++incarnation_;
-    parser_.reset(); tx_.clear(); tx_progress_.reset(); tx_auth_ = false;
+    parser_.reset(); tx_.clear(); tx_progress_.reset(); tx_auth_ = false; tx_telemetry_.reset();
     peer_lifecycle_ = 0;
     failure_ = NetworkFailure::None;
     socket_.reset(::socket(family_, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_TCP));
@@ -155,7 +163,7 @@ void AgentNetwork::retire(NetworkFailure failure, std::uint8_t code) noexcept {
     phase_ = NetworkPhase::Disconnected;
     failure_ = failure;
     deadline_.reset(); tx_progress_.reset();
-    tx_.clear(); tx_auth_ = false;
+    tx_.clear(); tx_auth_ = false; tx_telemetry_.reset();
     // FrameParser::feed owns its active stack; reset only after it returns.
     if (!feeding_) parser_.reset();
     emit(NetworkEventKind::Disconnected, code);
@@ -180,9 +188,18 @@ void AgentNetwork::check_deadlines() {
 }
 
 void AgentNetwork::select_required() noexcept {
-    if (!application_ || !authenticated() || !tx_.empty()) return;
-    const auto message = application_->take_required();
-    if (!message) return;
+    if (!application_ || !authenticated()) return;
+    // A selected zero-byte snapshot remains application-owned/replaceable.
+    // Preserve its no-progress origin even when replacing it or yielding to FIFO.
+    if (tx_telemetry_ && !tx_.started()) {
+        tx_.clear(); tx_telemetry_.reset();
+    }
+    if (!tx_.empty()) return;
+    auto message = application_->take_required();
+    if (!message && phase_ == NetworkPhase::PeerOnline) {
+        if (const auto sample = application_->telemetry()) message = *sample;
+    }
+    if (!message) { tx_progress_.reset(); return; }
     try {
         auto encoded = protocol::encode_frame(*message);
         auto* bytes = std::get_if<std::vector<std::uint8_t>>(&encoded);
@@ -190,7 +207,9 @@ void AgentNetwork::select_required() noexcept {
             retire(NetworkFailure::Resource); return;
         }
         tx_auth_ = false;
-        tx_progress_ = Clock::now();
+        if (const auto* sample = std::get_if<protocol::Telemetry>(&*message))
+            tx_telemetry_ = sample->telemetry_seq;
+        if (!tx_progress_) tx_progress_ = Clock::now();
     } catch (...) {
         retire(NetworkFailure::Resource);
     }
@@ -309,9 +328,12 @@ void AgentNetwork::flush() {
         const auto io = net::send_some(socket_.get(), tx_.current_data(), tx_.remaining());
         switch (io.status) {
         case net::IoStatus::Progress:
+            if (tx_telemetry_ && !tx_.started())
+                application_->telemetry_started(*tx_telemetry_);
             if (!tx_.advance(io.bytes)) { retire(NetworkFailure::Socket); return; }
             tx_progress_ = Clock::now();
             if (tx_.empty()) {
+                tx_telemetry_.reset();
                 tx_progress_.reset();
                 if (tx_auth_) { tx_auth_ = false; emit(NetworkEventKind::ResponseSent); }
                 select_required();

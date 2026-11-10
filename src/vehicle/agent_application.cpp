@@ -23,18 +23,33 @@ AgentApplication::AgentApplication(std::unique_ptr<backend::VehicleHardwareInter
 }
 
 AgentApplication::~AgentApplication() {
-    const auto now = Clock::now();
+    if (!shutdown_) {
+        begin_shutdown();
+        turn(); // bounded fallback; runtime normally drives the shutdown deadline
+        finish_shutdown();
+    }
+}
+
+void AgentApplication::begin_shutdown() noexcept {
+    if (shutting_down_ || shutdown_) return;
+    shutting_down_ = true;
+    authenticated_ = false; head_ = count_ = 0;
+    telemetry_deadline_.reset();
     safety_.transport_lost();
-    request_safe(backend::SafeCause::Shutdown, now);
-    // One bounded attempt, not a hardware-stop guarantee or wait for device ACK.
-    backend_->service(now);
+    request_safe(backend::SafeCause::Shutdown, Clock::now());
+}
+
+void AgentApplication::finish_shutdown() noexcept {
+    if (shutdown_) return;
     backend_->shutdown(Clock::now());
+    shutdown_ = true;
 }
 
 void AgentApplication::request_safe(backend::SafeCause cause, TimePoint now) noexcept {
     if (candidate_) retired_epoch_ = std::max(retired_epoch_, candidate_->epoch);
     if (active_) retired_epoch_ = std::max(retired_epoch_, active_->epoch);
     candidate_.reset(); active_.reset(); freshness_deadline_.reset();
+    telemetry_.reset();
     confirmed_fence_ = 0;
     if (fence_ == std::numeric_limits<std::uint64_t>::max()) {
         // Never wrap a fence; inhibit further network/application work.
@@ -96,14 +111,62 @@ void AgentApplication::check_time() noexcept { tick(Clock::now()); }
 std::optional<AgentApplication::TimePoint> AgentApplication::next_deadline() const noexcept {
     auto next = backend_->next_deadline();
     if (freshness_deadline_ && (!next || *freshness_deadline_ < *next)) next = freshness_deadline_;
+    if (telemetry_deadline_ && (!next || *telemetry_deadline_ < *next)) next = telemetry_deadline_;
     return next;
 }
 
 bool AgentApplication::confirmed_neutral() const noexcept {
     const auto s = backend_->snapshot();
+    return shutdown_safe() && s.ready && !s.faulted;
+}
+
+bool AgentApplication::shutdown_safe() const noexcept {
+    const auto s = backend_->snapshot();
     return fence_ != 0 && confirmed_fence_ == fence_ &&
            s.last_safe_request_id == fence_ && !s.safe_pending && s.applied_known &&
-           !s.active_control && s.throttle == 0 && s.steering == 0 && s.ready && !s.faulted;
+           !s.active_control && s.throttle == 0 && s.steering == 0;
+}
+
+bool AgentApplication::coherent_snapshot() const noexcept {
+    const auto s = backend_->snapshot();
+    if (!s.applied_known || s.safe_pending || confirmed_fence_ != fence_ ||
+        s.last_safe_request_id != fence_) return false;
+    if (!active_) return shutdown_safe();
+    return s.ready && !s.faulted && s.active_control && same(*s.active_control, *active_) &&
+        s.throttle == active_->throttle && s.steering == active_->steering &&
+        safety_.last_applied_control_seq() == active_->sequence && safety_.status().control_mode == 1;
+}
+
+void AgentApplication::telemetry_started(std::uint32_t sequence) noexcept {
+    if (telemetry_ && telemetry_->telemetry_seq == sequence) {
+        telemetry_started_session_ = true;
+        telemetry_.reset();
+    }
+}
+
+void AgentApplication::sample_telemetry() noexcept {
+    if (!authenticated_ || !safety_.peer_active() || failed_ || !telemetry_deadline_ ||
+        Clock::now() < *telemetry_deadline_) return;
+    // service() already performed the one pre-sample bounded event turn.
+    if (!coherent_snapshot()) {
+        if (!faulted_) fault(backend::FaultCode::InconsistentAcceptance, Clock::now());
+        turn(); // only one additional bounded SAFE confirmation attempt
+        if (!coherent_snapshot()) {
+            telemetry_.reset(); failed_ = true;
+            return; // network retires/fences, never encodes unknown defaults
+        }
+    }
+    // Server requires the first RECEIVED sample to be1. Until its first byte,
+    // replace payload truth but reserve1, even across Controller OFFLINE/SAFE.
+    const auto sequence = telemetry_started_session_ ? telemetry_sequence_.next() :
+        std::optional<std::uint32_t>{1};
+    if (!sequence) { telemetry_.reset(); failed_ = true; return; }
+    const auto s = backend_->snapshot();
+    telemetry_ = protocol::Telemetry{*sequence, safety_.last_applied_control_seq(), s.throttle, s.steering};
+    // Skip missed ticks arithmetically, never burst or loop over elapsed periods.
+    constexpr auto period = std::chrono::milliseconds(100);
+    const auto now = Clock::now();
+    *telemetry_deadline_ += period * ((now - *telemetry_deadline_) / period + 1);
 }
 
 void AgentApplication::event(const backend::Event& value, TimePoint now) noexcept {
@@ -170,7 +233,11 @@ void AgentApplication::turn() noexcept {
     status();
 }
 
-void AgentApplication::service() noexcept { turn(); }
+void AgentApplication::service() noexcept {
+    if (shutdown_) return;
+    turn();
+    if (!shutting_down_) sample_telemetry();
+}
 
 void AgentApplication::network_event(const NetworkEvent& value) noexcept {
     const auto now = Clock::now();
@@ -180,8 +247,12 @@ void AgentApplication::network_event(const NetworkEvent& value) noexcept {
         last_status_.reset();
     } else if (value.kind == NetworkEventKind::Authenticated && value.connection == connection_) {
         authenticated_ = true; // never arm or emit an initial status
+        telemetry_sequence_ = TelemetrySequence{1};
+        telemetry_started_session_ = false;
+        telemetry_.reset(); telemetry_deadline_.reset();
     } else if (value.kind == NetworkEventKind::Disconnected) {
         authenticated_ = false; head_ = count_ = 0; last_status_.reset();
+        telemetry_.reset(); telemetry_deadline_.reset();
         safety_.transport_lost();
         request_safe(backend::SafeCause::TransportLost, now);
     } else if (value.kind == NetworkEventKind::PeerStatus && value.connection == connection_) {
@@ -189,9 +260,11 @@ void AgentApplication::network_event(const NetworkEvent& value) noexcept {
             safety_.peer_offline();
             request_safe(backend::SafeCause::PeerOffline, now);
             last_status_.reset();
+            telemetry_deadline_.reset();
         } else if (!safety_.peer_active()) {
             safety_.peer_online();
             request_safe(backend::SafeCause::SessionChange, now);
+            telemetry_deadline_ = now + std::chrono::milliseconds(100);
             status(true);
         }
     }

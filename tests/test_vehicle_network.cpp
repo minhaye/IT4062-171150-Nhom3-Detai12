@@ -505,6 +505,12 @@ extern "C" int __wrap_getsockopt(int fd, int level, int option, void* value, soc
     return __real_getsockopt(fd, level, option, value, length);
 }
 extern "C" int __wrap_poll(pollfd* fds, nfds_t count, int timeout) {
+    if (count == 0 && fds == nullptr) {
+        ++polls; last_timeout = timeout;
+        if (poll_action) poll_action();
+        if (poll_error) { errno = poll_error; return -1; }
+        return 0; // runtime disconnected/shutdown waits, no real-time sleep
+    }
     ++polls; check(count == 1 && fds[0].fd == agent_fd, "Agent poll ownership");
     last_interest = fds[0].events; last_timeout = timeout;
     if (poll_action) poll_action();

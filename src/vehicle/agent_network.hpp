@@ -67,6 +67,10 @@ public:
     virtual void service() noexcept = 0;
     virtual std::optional<TimePoint> next_deadline() const noexcept = 0;
     virtual std::optional<protocol::Message> take_required() noexcept = 0;
+    // The application owns the sole latest unsent snapshot until first-byte TX.
+    // Defaults preserve network-only/required-only adapters.
+    virtual std::optional<protocol::Telemetry> telemetry() const noexcept { return std::nullopt; }
+    virtual void telemetry_started(std::uint32_t) noexcept {}
     virtual bool healthy() const noexcept = 0;
 };
 
@@ -123,6 +127,7 @@ private:
     bool prepared_ = false;
     bool feeding_ = false;
     bool tx_auth_ = false;
+    std::optional<std::uint32_t> tx_telemetry_;
     NetworkPhase phase_ = NetworkPhase::Disconnected;
     NetworkFailure failure_ = NetworkFailure::None;
     std::uint64_t incarnation_ = 0;
@@ -132,5 +137,7 @@ private:
 };
 
 const char* network_failure_name(NetworkFailure failure) noexcept;
+// Configuration/credential validation only: no DNS, socket, secret diagnostics.
+bool valid_network_config(const NetworkConfig& config) noexcept;
 
 } // namespace vctl::vehicle

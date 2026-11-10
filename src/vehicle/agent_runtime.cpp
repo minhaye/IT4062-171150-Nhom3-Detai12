@@ -1,0 +1,121 @@
+#include "vehicle/agent_runtime.hpp"
+
+#include <poll.h>
+#include <algorithm>
+#include <charconv>
+#include <limits>
+#include <string_view>
+#include <utility>
+
+namespace vctl::vehicle {
+namespace {
+using Clock = VehicleSafety::Clock;
+using namespace std::chrono_literals;
+bool number(std::string_view text, int& value) noexcept {
+    const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
+    return result.ec == std::errc{} && result.ptr == text.data() + text.size() && value >= 0;
+}
+}
+
+bool parse_runtime_config(int argc, char** argv, RuntimeConfig& config) noexcept {
+    try {
+        config = RuntimeConfig{};
+        for (int i = 1; i < argc; i += 2) {
+            if (i + 1 == argc) return false;
+            const std::string_view flag = argv[i], value = argv[i + 1];
+            if (flag == "--host") config.network.host = value;
+            else if (flag == "--id") config.network.client_id = value;
+            else if (flag == "--backend") config.backend = value;
+            else {
+                int n = 0;
+                if (!number(value, n)) return false;
+                if (flag == "--port" && n > 0 && n <= 65535)
+                    config.network.port = static_cast<std::uint16_t>(n);
+                else if (flag == "--connect-timeout-ms" && n > 0) config.network.connect_timeout = std::chrono::milliseconds(n);
+                else if (flag == "--auth-timeout-ms" && n > 0) config.network.auth_timeout = std::chrono::milliseconds(n);
+                else if (flag == "--reconnect-ms") config.reconnect = std::chrono::milliseconds(n);
+                else return false;
+            }
+        }
+        // Recognized selector is NOT a claim that its implementation exists.
+        return config.backend == "simulated" && valid_network_config(config.network);
+    } catch (...) { return false; }
+}
+
+AgentRuntime::AgentRuntime(RuntimeConfig config, NetworkObserver& observer,
+                           std::unique_ptr<backend::VehicleHardwareInterface> backend)
+    : config_(std::move(config)), application_(std::move(backend)),
+      network_(config_.network, observer, &application_) {}
+
+AgentRuntime::~AgentRuntime() {
+    if (!finished_) {
+        request_shutdown();
+        application_.service(); // bounded fallback, not a physical-stop promise
+        application_.finish_shutdown();
+    }
+}
+
+bool AgentRuntime::start() {
+    if (started_ || finished_ || shutdown_deadline_) return false;
+    started_ = true;
+    if (config_.reconnect.count() < 0 || config_.reconnect.count() > std::numeric_limits<int>::max() ||
+        !network_.prepare()) {
+        exit_code_ = 2; request_shutdown(); return false;
+    }
+    if (!network_.connect()) disconnected();
+    return !shutdown_deadline_;
+}
+
+void AgentRuntime::request_shutdown() noexcept {
+    if (shutdown_deadline_ || finished_) return;
+    retry_.reset();
+    network_.disconnect();
+    application_.begin_shutdown();
+    shutdown_deadline_ = Clock::now() + 1000ms;
+}
+
+void AgentRuntime::disconnected() {
+    if (shutdown_deadline_ || retry_) return;
+    const auto failure = network_.failure();
+    const bool retryable = failure == NetworkFailure::Connect || failure == NetworkFailure::ConnectTimeout ||
+        failure == NetworkFailure::AuthTimeout || failure == NetworkFailure::Eof ||
+        failure == NetworkFailure::Socket || failure == NetworkFailure::Poll || failure == NetworkFailure::TxStall;
+    if (retryable && config_.reconnect.count() > 0 && application_.healthy()) {
+        retry_ = Clock::now() + config_.reconnect;
+    } else {
+        exit_code_ = failure == NetworkFailure::Configuration || failure == NetworkFailure::AuthRejected ? 2 : 1;
+        request_shutdown();
+    }
+}
+
+void AgentRuntime::wait_until(int cap, Clock::time_point deadline) {
+    if (const auto app = application_.next_deadline(); app && *app < deadline) deadline = *app;
+    const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now()).count();
+    const int wait = static_cast<int>(std::max<std::int64_t>(0, std::min<std::int64_t>(cap, left)));
+    // No socket while disconnected; timed poll allows signals, no sleep/spin loop.
+    ::poll(nullptr, 0, wait);
+}
+
+void AgentRuntime::step(int max_wait_ms) {
+    if (finished_) return;
+    if (!started_ || max_wait_ms < 0) { exit_code_ = 2; request_shutdown(); }
+    if (shutdown_deadline_) {
+        application_.service();
+        if (application_.shutdown_safe() || Clock::now() >= *shutdown_deadline_) {
+            if (!application_.shutdown_safe() && exit_code_ == 0) exit_code_ = 1;
+            application_.finish_shutdown(); finished_ = true;
+        } else wait_until(std::max(0, max_wait_ms), *shutdown_deadline_);
+        return;
+    }
+    if (retry_) {
+        application_.service();
+        if (!application_.healthy()) { exit_code_ = 1; request_shutdown(); return; }
+        if (Clock::now() < *retry_) { wait_until(max_wait_ms, *retry_); return; }
+        retry_.reset();
+        if (!network_.connect()) disconnected();
+        return;
+    }
+    network_.poll_once(max_wait_ms);
+    if (network_.phase() == NetworkPhase::Disconnected) disconnected();
+}
+} // namespace vctl::vehicle

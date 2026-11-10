@@ -2,6 +2,11 @@
 
 Entrypoint trong repository: `bash scripts/dev/vctl.sh`.
 
+Current I-03C inventory: `make all` also builds the fail-closed production Agent
+entrypoint and test-only runtime harness; `make vehicle` is now implemented.
+No production backend or Controller CLI is provided. Historical I-03A/I-03B
+subset descriptions below do not override the current I-03C section.
+
 Đọc [README](../README.md) để xem architecture, inventory và bản đồ tài liệu; đọc [Team engineering rules](TEAM_ENGINEERING_RULES.md) trước khi sửa file. Các lệnh dưới chạy từ repository root trên Linux; cần `g++` C++17, GNU Make, Python 3 và OpenSSL development headers/`libcrypto`.
 
 ## Build và test trực tiếp
@@ -38,8 +43,12 @@ make demo-mocks
 I-03A adds both Agent network test targets to `make test` (and therefore the
 development wrapper); the existing CI's explicitly listed test targets are not
 changed. `make all` also builds the separate harness and deterministic test.
-The production `make vehicle` / `build/bin/vctl-vehicle-agent` remain reserved.
+At the I-03A base the production target remained reserved; I-03C now builds a
+fail-closed entrypoint, still without a production backend (see below).
 See the [Dev1 scoped authorization and network boundary](VEHICLE_AGENT_SPEC.md#i-03a-scoped-implementation-authorization).
+
+The I-03A/I-03B sections retain historical subset boundaries; see I-03C below
+for the current runtime/telemetry inventory and procedures.
 
 ### I-03A network/auth procedures for Dev2
 
@@ -131,8 +140,8 @@ and [backend contract](HARDWARE_BACKEND_CONTRACT.md#i-03b-scoped-interface-imple
 
 `make all` additionally builds `build/tests/test_vehicle_application` and the
 separate **test-only** `build/tests/vehicle-application-harness`. `make test` adds
-both application targets below. No `make vehicle`/`vctl-vehicle-agent`, production
-Simulated/ESP32 Backend, periodic TELEMETRY or new production CLI is introduced.
+both application targets below. I-03B introduced no production executable/backend
+or telemetry; I-03C now adds runtime/telemetry and the fail-closed entrypoint below.
 Dependencies remain Linux C++17, OpenSSL/libcrypto and Python 3; deterministic
 tests reuse I-03A's linker-only syscall/clock fixture, actual production parser,
 codec/network/application/safety code and a controlled test-only C++ backend.
@@ -169,7 +178,67 @@ automatic reconnect. Do not use it to operate a vehicle. Later real backend work
 must honor latest-fence SafeApplied-before-Ready/Recovered, truthful current
 Accepted/snapshots, bounded service/events and fault latching. Missing confirmation
 faults rather than inventing NOT_READY/replaying UNSTOP; general delayed-hardware
-ACK handling, production runtime/retry/shutdown and telemetry remain deferred.
+ACK handling remains deferred; I-03C now implements runtime/retry/shutdown and
+confirmed logical telemetry without supplying a production backend.
+
+### I-03C runtime and telemetry
+
+Dev1 authorizes implementation independently; no Dev2/joint approval is asserted.
+Architecture, snapshot validity, session sequence, 100 ms cadence, coalescing,
+bounded retry/shutdown and future backend injection:
+[Agent I-03C](VEHICLE_AGENT_SPEC.md#i-03c-scoped-runtime-and-telemetry-implementation).
+Wire/public/backend API, VehicleSafety and Server remain unchanged.
+
+| Target | Output / meaning |
+| --- | --- |
+| `make vehicle` | `build/bin/vctl-vehicle-agent`; config validation then refusal, **no production backend available** |
+| `make vehicle-runtime-harness` | `build/tests/vehicle-runtime-harness`; TEST ONLY existing Fake Backend injected into production runtime |
+| `make test-vehicle-runtime` | Deterministic actual runtime/telemetry plus separate production CLI refusal/validation |
+| `make test-vehicle-runtime-real` | Real canonical Server/runtime + test-only Fake Backend + Python mock Controller, both connection orders |
+
+`all`/`test` include these new outputs/tests. Existing CI's explicit target list
+still excludes Agent tests; use `make test`/the development wrapper for full local
+regression. Dependencies are unchanged (Linux C++17, OpenSSL/libcrypto, Python 3;
+GNU ld wrappers for deterministic tests). No package installation is needed.
+Valgrind is optional if already available.
+
+Production CLI requires `--id VEHICLE_ID --backend simulated` and private
+environment `VCTL_PSK_HEX` (64 hex digits). `simulated` is a recognized reserved
+selector, **not operational**: valid config exits 1 with an unavailable-backend
+diagnostic before DNS/connect; invalid config exits 2. Defaults: host 127.0.0.1,
+port 9000, connect 5000 ms, auth 7000 ms, reconnect 1000 ms. Optional
+`--connect-timeout-ms`/`--auth-timeout-ms` are positive; `--reconnect-ms 0` disables
+retry. Unknown selectors including `esp32`/`fake` fail validation. No operational
+production launch exists until a genuine backend factory is integrated in
+`src/vehicle/main.cpp`; never wire the test fake into it.
+
+```bash
+make -B -j2 CXXFLAGS='-std=c++17 -Wall -Wextra -Wpedantic -Werror -O0 -g' check-toolchain api-check all
+make CXXFLAGS='-std=c++17 -Wall -Wextra -Wpedantic -Werror -O0 -g' test-vehicle-runtime test-vehicle-runtime-real
+make CXXFLAGS='-std=c++17 -Wall -Wextra -Wpedantic -Werror -O0 -g' test
+bash scripts/dev/vctl.sh test
+bash scripts/dev/vctl.sh demo-mocks
+git diff --check
+for i in $(seq 1 20); do ./build/tests/test_vehicle_runtime || exit 1; done
+# Optional, already-installed tool only:
+valgrind --leak-check=full --show-leak-kinds=definite,indirect --errors-for-leak-kinds=definite,indirect --track-fds=yes --error-exitcode=99 ./build/tests/test_vehicle_runtime
+```
+
+Deterministic tests use fake monotonic time, actual production scheduler, forced
+partial telemetry offsets 1..19, EAGAIN/EINTR/errors, unknown state/SAFE/fault/
+recovery, reconnect and ownership counters, not a scheduler model. I-03B's exact
+required-event assertions tolerate new periodic telemetry; I-03C asserts the
+entire serialized event+telemetry stream and priority.
+
+The live smoke creates temporary random owner-only credentials outside Git and
+starts actual `build/bin/vctl-server` plus `build/tests/vehicle-runtime-harness`.
+It checks auth/ONLINE, correlated UNSTOP, genuine receipt-gate release/backend
+acceptance, routed telemetry, STOP/SAFE, Controller replacement and signal cleanup.
+Live cadence is observational; exact 99/100 ms and 249/250 ms checks are deterministic.
+Vehicle reconnect is deterministic-only in this smoke. A harness is not a complete
+production vehicle executable, real Controller CLI, production simulation, physical
+actuation or full real E2E. Delayed physical ACK/SAFE/unknown truth and v0.4's
+delayed-UNSTOP residual risk remain unverified for hardware.
 
 ## Helper trên VM
 

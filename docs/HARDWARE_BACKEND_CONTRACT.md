@@ -42,6 +42,27 @@ review gates below remain visible for later collaboration; this is not whole-
 contract joint approval. Delayed physical ACK/SAFE/unknown-state behavior remains
 unsupported/unverified and must not be inferred from the fast test fixture.
 
+### I-03C implementation boundary (interface unchanged)
+
+Dev1 independently authorizes I-03C runtime and initial fast-backend telemetry
+against base `032e7812eb2a9a28d921ed9f7cb01107ae7c2d87`; no Dev2/joint approval
+is asserted. Exact §2 declarations/header and semantics remain unchanged. Initial
+R3(a) coherent confirmed snapshots and §6's bounded exceptional unknown-truth
+fault/SAFE/retirement path are implemented in AgentApplication. This does not
+resolve delayed physical R3(b)/(c), R1/R2 physical limitations or approve an
+unknown-state wire representation. Details and Dev2 factory integration boundary:
+[Agent I-03C](VEHICLE_AGENT_SPEC.md#i-03c-scoped-runtime-and-telemetry-implementation).
+
+Only the existing test fake is extended in tests; **no production Simulated or
+ESP32 Backend is supplied**. Latest consumed SafeApplied and coherent neutral
+snapshot are mandatory for neutral telemetry. Zero defaults, `request_safe()`
+return, old pre-fault/SAFE snapshots and core getters are not confirmation. A
+known neutral snapshot may be published during a fault only while the current
+fence is confirmed and state remains coherent; reconnect/new activation requests
+a fresh fence instead of replaying old truth. Dev2 must preserve ownership,
+bounds and event/snapshot/fault consistency in production simulation. Historical
+proposal checkboxes below are not newly claimed joint approval or hardware proof.
+
 ## 1. Scope and authority
 
 One Agent-facing C++17 interface serves the first **in-process logical Simulated
