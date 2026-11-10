@@ -32,7 +32,20 @@ struct Integrated : Fixture {
     }
     void expect(const std::vector<protocol::Message>& messages) {
         for (unsigned i = 0; i < 8; ++i) flush();
-        const auto actual = drain(), expected = join(messages);
+        const auto stream = drain(), expected = join(messages);
+        Bytes actual;
+        protocol::FrameParser parser;
+        check(parser.feed(stream.data(), stream.size(), [&](protocol::RawFrame&& frame) {
+            auto message = std::get<protocol::Message>(protocol::decode_payload(frame.message_type, frame.payload));
+            // I-03C adds ordinary periodic traffic; retain these I-03B exact
+            // required-FIFO assertions. I-03C tests assert the FULL telemetry stream.
+            if (const auto* t = std::get_if<protocol::Telemetry>(&message)) {
+                check(t->telemetry_seq > 0 && t->applied_throttle >= -100 && t->applied_throttle <= 100 &&
+                      t->applied_steering >= -100 && t->applied_steering <= 100, "valid added periodic telemetry");
+            } else {
+                auto bytes = encode(message); actual.insert(actual.end(), bytes.begin(), bytes.end());
+            }
+        }).status == protocol::ParseStatus::Ok && parser.buffered_bytes() == 0, "complete I-03B outgoing frames");
         if (actual != expected) {
             std::string detail = "exact required application TX/ordering; expected:";
             for (const auto byte : expected) detail += " " + std::to_string(byte);
