@@ -15,18 +15,23 @@ SIMULATED_BACKEND := src/backends/simulated_backend.cpp
 AGENT_HEADERS := $(wildcard src/vehicle/*.hpp) src/backends/vehicle_hardware_interface.hpp
 TESTS := test_protocol_metadata test_protocol_encode test_protocol_vectors test_frame_parser test_transport
 TEST_BINS := $(addprefix build/tests/,$(TESTS))
+CONTROLLER_HEADERS := $(wildcard src/controller/*.hpp)
+CONTROLLER_TEST_BINS := build/tests/test_controller
 
 .PHONY: help all server server-framing server-auth server-routing test test-protocol test-server test-server-config test-auth test-m3 test-control-gate test-routing test-server-io-faults test-vehicle-safety test-routing-mocks test-routing-backpressure demo-mocks api-check check-toolchain clean
 .PHONY: vehicle-network-harness test-vehicle-network test-vehicle-network-real
 .PHONY: vehicle-application-harness test-vehicle-application test-vehicle-application-real
 .PHONY: vehicle vehicle-runtime-harness test-vehicle-runtime test-vehicle-runtime-real
 .PHONY: test-simulated-backend test-vehicle-simulated-real
+.PHONY: controller test-controller
 
 help:
 	@printf '%s\n' 'IT4062 Topic 12 - M1/M2 core and M3 routing prototype' \
 	  'make all            Build available executables and tests' \
 	  'make server         Build authenticated routing Server (DIC-1 CLI/config)' \
 	  'make vehicle        Build production Agent with logical Simulated Backend' \
+	  'make controller     Build production Controller CLI (I-05E)' \
+	  'make test-controller Run Controller unit regressions' \
 	  'make test-simulated-backend Run production backend and deterministic Agent integration tests' \
 	  'make test-vehicle-simulated-real Run actual production Agent + Server, mock Controller' \
 	  'make test-vehicle-runtime Run deterministic runtime/telemetry and production CLI checks' \
@@ -67,6 +72,25 @@ all: vehicle-network-harness build/tests/test_vehicle_network
 all: vehicle-application-harness build/tests/test_vehicle_application
 all: vehicle vehicle-runtime-harness build/tests/test_vehicle_runtime
 all: build/tests/test_simulated_backend
+all: controller $(CONTROLLER_TEST_BINS)
+
+controller: build/bin/vctl-controller
+
+build/bin/vctl-controller: src/controller/main.cpp $(CONTROLLER_HEADERS) $(COMMON) $(wildcard include/vctl/*.hpp)
+	@mkdir -p build/bin
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) src/controller/main.cpp $(COMMON) -o $@ $(LDLIBS)
+
+build/tests/test_controller: tests/test_controller.cpp tests/controller_sequence_fixture.hpp $(CONTROLLER_HEADERS) $(COMMON) $(wildcard include/vctl/*.hpp)
+	@mkdir -p build/tests
+	$(CXX) $(CPPFLAGS) -I. $(CXXFLAGS) $(LDFLAGS) tests/test_controller.cpp $(COMMON) -o $@ $(LDLIBS)
+
+# Boundary-instrumented CLI is test-only, never the production Controller.
+build/tests/controller_i05e_cli_fixture: tests/controller_i05e_cli_fixture.cpp tests/controller_sequence_fixture.hpp src/controller/main.cpp $(CONTROLLER_HEADERS) $(COMMON) $(wildcard include/vctl/*.hpp)
+	@mkdir -p build/tests
+	$(CXX) $(CPPFLAGS) -I. $(CXXFLAGS) $(LDFLAGS) tests/controller_i05e_cli_fixture.cpp $(COMMON) -o $@ $(LDLIBS)
+
+test-controller: $(CONTROLLER_TEST_BINS)
+	@./build/tests/test_controller
 
 vehicle: build/bin/vctl-vehicle-agent
 vehicle-runtime-harness: build/tests/vehicle-runtime-harness
@@ -249,6 +273,7 @@ test: test-vehicle-network test-vehicle-network-real
 test: test-vehicle-application test-vehicle-application-real
 test: test-vehicle-runtime test-vehicle-runtime-real
 test: test-simulated-backend test-vehicle-simulated-real
+test: test-controller
 
 clean:
 	@rm -rf build/
