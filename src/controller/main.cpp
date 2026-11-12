@@ -258,7 +258,7 @@ int main(int argc, char* argv[]) {
     std::string stdin_buffer;
     std::vector<std::uint8_t> rx_buffer(1024);
 
-    auto last_publish_time = std::chrono::steady_clock::now();
+    vctl::controller::ControllerPublicationSchedule publication;
     bool running = true;
     auto queue_frame = [&](const vctl::protocol::Message& message) {
         if (!tx.enqueue(message)) {
@@ -314,15 +314,11 @@ int main(int argc, char* argv[]) {
         if (!service_timeouts(now)) break;
 
         // 2. Gửi định kỳ 50ms khi đang PUBLISHING
-        if (state_machine.should_publish_control()) {
-            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_publish_time).count();
-            if (elapsed >= 50 && tx.empty()) {
-                auto ctrl = state_machine.create_control_state();
-                if (!service_sequence_exhaustion()) break;
-                if (ctrl && tx.enqueue(*ctrl)) {
-                    last_publish_time = now;
-                }
-            }
+        publication.synchronize(state_machine.should_publish_control(), now);
+        if (publication.take_due(now) && tx.empty()) {
+            auto ctrl = state_machine.create_control_state();
+            if (!service_sequence_exhaustion()) break;
+            if (ctrl) queue_frame(*ctrl);
         }
         if (tx.failed()) break;
 
@@ -339,7 +335,9 @@ int main(int argc, char* argv[]) {
         }
         pfds[1].revents = 0;
 
-        int poll_res = ::poll(pfds, 2, 25);
+        const int wait_ms = publication.poll_timeout_ms(std::chrono::steady_clock::now(),
+                                                       state_machine.next_timeout_deadline());
+        int poll_res = ::poll(pfds, 2, wait_ms);
         if (poll_res < 0) {
             if (errno == EINTR) continue;
             std::cerr << "Lỗi poll(): " << std::strerror(errno) << "\n";
