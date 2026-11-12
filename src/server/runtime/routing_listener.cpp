@@ -65,7 +65,8 @@ struct Peer {
     auth::Nonce nonce{};
     Phase phase = Phase::SendingChallenge;
     Clock::time_point deadline{};
-    Clock::time_point tx_progress = Clock::now();
+    // Absent only between TX episodes; selecting/replacing a frame is not progress.
+    std::optional<Clock::time_point> tx_progress;
     std::string owner_id;
     std::string pair_id;
     server::ConnectionGeneration generation = 0;
@@ -130,6 +131,7 @@ struct Server {
             return false;
         }
         peer.required.push_back(message);
+        update_tx_episode(peer, Clock::now());
         return true;
     }
 
@@ -201,6 +203,13 @@ struct Server {
                peer.latest_telemetry.has_value() || has_control_work(peer);
     }
 
+    // Start on newly pending work, end on drain/retirement, otherwise retain the
+    // continuous no-positive-progress interval across zero-byte replacements.
+    void update_tx_episode(Peer& peer, Clock::time_point now) {
+        if (!has_tx_work(peer)) peer.tx_progress.reset();
+        else if (!peer.tx_progress) peer.tx_progress = now;
+    }
+
     // Control/telemetry chưa gửi byte nào được thay thế hoặc ưu tiên event bắt buộc.
     void sync_zero_byte_tx(Peer& peer) {
         if (peer.tx.empty() || peer.tx.started()) return;
@@ -258,7 +267,6 @@ struct Server {
             peer.closed = true;
             return false;
         }
-        peer.tx_progress = Clock::now();
         return true;
     }
 
@@ -267,6 +275,7 @@ struct Server {
     void flush(Peer& peer) {
         for (int budget = 0; budget < 4 && !peer.closed; ++budget) {
             sync_zero_byte_tx(peer);
+            update_tx_episode(peer, Clock::now());
             if (!choose_next(peer)) {
                 if (peer.phase == Phase::SendingChallenge) {
                     peer.phase = Phase::AwaitResponse;
@@ -314,6 +323,7 @@ struct Server {
                 peer.tx_kind = TxKind::None;
                 peer.tx_telemetry.reset();
             }
+            update_tx_episode(peer, Clock::now());
         }
         if (!peer.closed && peer.tx.empty() && !has_tx_work(peer)) {
             if (peer.phase == Phase::SendingChallenge) {
@@ -357,6 +367,7 @@ struct Server {
             if (!check_seq(control->control_seq)) { error(peer, 5, type); return; }
             state.controller_watermark = control->control_seq;
             state.gate.offer(*control, peer.generation);
+            update_tx_episode(*vehicle, Clock::now());
         } else if (const auto* stop = std::get_if<protocol::Stop>(&message)) {
             if (stop->command_seq == 0 || (stop->reason != 1 && stop->reason != 3)) {
                 error(peer, 2, type); return;
@@ -396,6 +407,7 @@ struct Server {
         const auto type = static_cast<std::uint8_t>(protocol::message_type(message));
         if (const auto* receipt = std::get_if<protocol::ControlReceived>(&message)) {
             const auto verdict = state.gate.acknowledge(receipt->control_seq, Clock::now());
+            update_tx_episode(peer, Clock::now());
             if (verdict != server::ControlGate::Receipt::Matched) {
                 fatal_vehicle(peer, type);
             } else if (!state.active) {
@@ -429,7 +441,10 @@ struct Server {
             state.telemetry_watermark = telemetry->telemetry_seq;
             if (state.active) {
                 Peer* controller = counterpart(peer);
-                if (controller) controller->latest_telemetry = *telemetry;
+                if (controller) {
+                    controller->latest_telemetry = *telemetry;
+                    update_tx_episode(*controller, Clock::now());
+                }
             }
             return;
         }
@@ -581,7 +596,8 @@ struct Server {
     void deadlines(Clock::time_point now) {
         for (auto& peer : peers) {
             if (peer.closed) continue;
-            if (!peer.tx.empty() && now - peer.tx_progress >= TX_STALL_TIMEOUT) {
+            update_tx_episode(peer, now);
+            if (peer.tx_progress && now - *peer.tx_progress >= TX_STALL_TIMEOUT) {
                 peer.closed = true;
                 continue;
             }

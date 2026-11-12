@@ -275,6 +275,134 @@ void tx_stall_progress_clock() {
     }
 }
 
+// I-08B: real private scheduler + real socket bytes, scripted EAGAIN/fake time.
+// These are not observations of a saturated kernel TCP send buffer.
+void zero_byte_snapshot_stall(bool telemetry, bool replace) {
+    Fixture f;
+    const auto destination = telemetry ? 1U : 2U;
+    const auto start = fake_now;
+    auto offer = [&](std::uint32_t seq) {
+        if (telemetry) f.rx(protocol::Telemetry{seq, 0, 10, -10}, 2);
+        else f.rx(protocol::ControlState{seq, 10, -10});
+    };
+    offer(1); f.pause(0, destination);
+    for (unsigned tick = 1; tick <= 9; ++tick) {
+        fake_now = start + std::chrono::milliseconds(100 * tick);
+        f.router.deadlines(fake_now);
+        check(!f.peer(destination).closed, "snapshot stall before deadline");
+        if (replace) offer(tick + 1);
+        f.router.flush(f.peer(destination));
+        check(!f.peer(destination).tx.started(), "replacement cannot send a first byte on EAGAIN");
+        if (!telemetry) check(!f.state().gate.has_outstanding_barrier(), "selection is not receipt reservation");
+        f.expect({}, destination); f.healthy();
+    }
+    fake_now = start + 999ms;
+    f.router.deadlines(fake_now);
+    check(!f.peer(destination).closed, "zero-byte snapshot alive at 999ms");
+    f.router.flush(f.peer(destination));
+    f.expect({}, destination); f.healthy();
+    fake_now = start + 1000ms;
+    f.router.deadlines(fake_now);
+    check(f.peer(destination).closed, "zero-byte snapshot must retire at 1000ms despite replacement");
+    if (telemetry) {
+        f.router.cleanup(); f.expect({}, 1, true);
+        check(!f.router.find(1) && !f.router.registry.counterpart("v1"), "stalled Controller ownership released");
+        f.flush(); f.expect({protocol::PeerStatus{0, 3}}); f.healthy();
+    } else f.failed_vehicle();
+    std::cout << "I08B zero-byte role=" << (telemetry ? "Controller/telemetry" : "Vehicle/control")
+              << " replacement=" << replace << " alive_ms=999 retired_ms=1000 target_bytes=0 healthy=verified\n";
+}
+
+void superseding_required_event_stall() {
+    for (const bool telemetry : {false, true}) {
+        Fixture f;
+        const auto destination = telemetry ? 1U : 2U;
+        const auto start = fake_now;
+        if (telemetry) f.rx(protocol::Telemetry{1, 0, 10, -10}, 2);
+        else f.rx(protocol::ControlState{1, 10, -10});
+        f.pause(0, destination);
+        fake_now = start + 999ms;
+        f.router.deadlines(fake_now);
+        if (telemetry) f.rx(protocol::VehicleStatus{0, 4}, 2);
+        else f.rx(protocol::Stop{2, 1});
+        f.router.flush(f.peer(destination));
+        check(!f.peer(destination).closed && f.peer(destination).tx_kind == TxKind::Required &&
+              !f.peer(destination).tx.started(), "required event supersedes only zero-byte snapshot");
+        f.expect({}, destination); f.healthy();
+        fake_now = start + 1000ms;
+        f.router.deadlines(fake_now);
+        check(f.peer(destination).closed, "required selection cannot reset continuous stall");
+        f.router.cleanup(); f.expect({}, destination, true);
+        f.flush(telemetry ? 2 : 1); f.expect({protocol::PeerStatus{0, 3}}, telemetry ? 2 : 1);
+        f.healthy();
+    }
+}
+
+void zero_byte_positive_reset() {
+    for (const bool telemetry : {false, true}) {
+        Fixture f;
+        const auto destination = telemetry ? 1U : 2U;
+        const auto start = fake_now;
+        const protocol::Message first = telemetry ? protocol::Message{protocol::Telemetry{1, 0, 10, -10}}
+                                                  : protocol::Message{protocol::ControlState{1, 10, -10}};
+        f.rx(first, telemetry ? 2 : 1); f.pause(0, destination);
+        fake_now = start + 999ms;
+        f.router.deadlines(fake_now);
+        check(!f.peer(destination).closed, "zero-byte reset precondition at 999ms");
+        f.pause(1, destination); // One genuinely successful byte; remainder stays blocked.
+        for (const int elapsed : {1000, 1500, 1998}) {
+            fake_now = start + std::chrono::milliseconds(elapsed);
+            if (telemetry) f.rx(protocol::Telemetry{static_cast<std::uint32_t>(elapsed), 0, 20, -20}, 2);
+            else f.rx(protocol::ControlState{static_cast<std::uint32_t>(elapsed), 20, -20});
+            f.router.flush(f.peer(destination));
+            f.router.deadlines(fake_now);
+            check(!f.peer(destination).closed, "positive byte at999 restarts deadline through1998");
+            f.healthy();
+        }
+        fake_now = start + 1999ms; f.router.deadlines(fake_now);
+        check(f.peer(destination).closed, "positive-byte reset expires exactly at1999");
+        const auto bytes = encode(first);
+        expect_bytes(drain(f.endpoints.at(destination).get()), Bytes{bytes[0]});
+        f.router.cleanup(); f.expect({}, destination, true);
+        f.flush(telemetry ? 2 : 1); f.expect({protocol::PeerStatus{0, 3}}, telemetry ? 2 : 1);
+        f.healthy();
+    }
+}
+
+void independent_tx_episodes() {
+    for (const bool telemetry : {false, true}) {
+        for (const unsigned events : {0U, 3U}) {
+            Fixture f;
+            const auto destination = telemetry ? 1U : 2U;
+            for (unsigned i = 0; i < events; ++i)
+                check(f.router.required(f.peer(destination), protocol::PeerStatus{1, 1}), "episode event queue");
+            const protocol::Message first = telemetry ? protocol::Message{protocol::Telemetry{1, 0, 10, -10}}
+                                                      : protocol::Message{protocol::ControlState{1, 10, -10}};
+            f.rx(first, telemetry ? 2 : 1);
+            // One frame or exactly four frames: exercise the flush budget boundary too.
+            f.router.flush(f.peer(destination));
+            check(!f.router.has_tx_work(f.peer(destination)), "prior TX episode completely drained");
+            std::vector<protocol::Message> expected(events, protocol::PeerStatus{1, 1});
+            expected.push_back(first); f.expect(expected, destination);
+            if (!telemetry) f.rx(protocol::ControlReceived{1}, 2);
+            fake_now += 5s; // No intervening flush/deadline call to clear a stale timer.
+            const auto start = fake_now;
+            if (telemetry) f.rx(protocol::Telemetry{2, 0, 20, -20}, 2);
+            else f.rx(protocol::ControlState{2, 20, -20});
+            f.router.deadlines(fake_now); check(!f.peer(destination).closed, "new episode is not old frame age");
+            // Work already pending must count even before its first selection/send attempt.
+            fake_now = start + 999ms; f.pause(0, destination);
+            f.router.deadlines(fake_now); check(!f.peer(destination).closed, "new pending episode alive at999");
+            f.expect({}, destination); f.healthy();
+            fake_now = start + 1000ms; f.router.deadlines(fake_now);
+            check(f.peer(destination).closed, "pending episode deadline is not delayed by frame selection");
+            f.router.cleanup(); f.expect({}, destination, true);
+            f.flush(telemetry ? 2 : 1); f.expect({protocol::PeerStatus{0, 3}}, telemetry ? 2 : 1);
+            f.healthy();
+        }
+    }
+}
+
 void receipt_clock_and_failures() {
     for (const int delta : {499, 500, 501}) {
         Fixture f;
@@ -755,6 +883,13 @@ int main() {
         {"bounded EINTR, EAGAIN/EWOULDBLOCK, short/fatal/zero I/O", io_interrupts_and_errors},
         {"EOF all telemetry offsets, malformed isolation, real EPIPE/default SIGPIPE", eof_malformed_and_sigpipe},
         {"1000ms stall, 999ms positive reset, no absolute age limit", tx_stall_progress_clock},
+        {"I08B Vehicle zero-byte CONTROL, no replacement", [] { zero_byte_snapshot_stall(false, false); }},
+        {"I08B Vehicle zero-byte CONTROL, replacement every100ms", [] { zero_byte_snapshot_stall(false, true); }},
+        {"I08B Controller zero-byte TELEMETRY, no replacement", [] { zero_byte_snapshot_stall(true, false); }},
+        {"I08B Controller zero-byte TELEMETRY, replacement every100ms", [] { zero_byte_snapshot_stall(true, true); }},
+        {"I08B required event/STOP selection retains stall deadline", superseding_required_event_stall},
+        {"I08B zero-byte to positive byte at999 resets to1999, both roles", zero_byte_positive_reset},
+        {"I08B drained TX, idle gap, new pending episode before selection", independent_tx_episodes},
         {"500ms from full TX, 499/500/501 receipt, early/stray/duplicate/mismatch/missing", receipt_clock_and_failures},
         {"1000 controls bounded, current+16 FIFO, 17th overflow isolation", flood_and_queue_bounds},
         {"retirement offsets0..15, replacement WAITING, full-send receipt499/500/501", retiring_partial_control},
