@@ -1432,6 +1432,97 @@ void test_i05e_offline_and_fresh_session() {
     assert(old.tx.failed() && old.tx.empty() && !old.tx.enqueue(*control));
     std::cout << "  -> I05E H/I: PASS (Vehicle OFFLINE/ONLINE never resets max; only fresh TCP/auth + new TX restarts at 1; explicit rearm/new input)\n";
 }
+void test_i07b_nominal_deadlines_and_wakeups() {
+    ControllerPublicationSchedule schedule;
+    const Clock::time_point t0{};
+    schedule.synchronize(false, t0);
+    assert(!schedule.take_due(t0) && schedule.poll_timeout_ms(t0, {}) == 25);
+    schedule.synchronize(true, t0);
+    for (int ms = 0; ms <= 1000; ++ms) {
+        const auto now = t0 + std::chrono::milliseconds(ms);
+        // Unrelated stdin/socket wakes and setpoint changes must not re-anchor.
+        schedule.synchronize(true, now);
+        const bool due = ms > 0 && ms % 50 == 0;
+        assert(schedule.take_due(now) == due);
+        assert(!schedule.take_due(now)); // One sample at most, never catch up.
+        assert(schedule.poll_timeout_ms(now, {}) == std::min(25, 50 - ms % 50));
+    }
+    assert(schedule.poll_timeout_ms(t0 + std::chrono::microseconds(1049999), {}) == 1);
+    assert(schedule.poll_timeout_ms(t0 + std::chrono::milliseconds(1050), {}) == 0);
+    std::cout << "  -> I07B T02/T03: PASS (20 exact nominal slots; 1001 unrelated wakes; ceil sub-ms wait)\n";
+}
+
+void test_i07b_late_and_inactive_schedule() {
+    ControllerPublicationSchedule schedule;
+    const Clock::time_point t0{};
+    schedule.synchronize(true, t0);
+    const auto late = t0 + std::chrono::hours(24);
+    assert(schedule.take_due(late)); // Constant work, not 1,728,000 catch-up frames.
+    for (int i = 0; i < 10000; ++i) assert(!schedule.take_due(late));
+    assert(schedule.poll_timeout_ms(late, {}) == 25);
+    schedule.synchronize(false, late);
+    for (int i = 0; i < 10000; ++i) {
+        assert(!schedule.take_due(late));
+        assert(schedule.poll_timeout_ms(late, {}) == 25);
+    }
+    schedule.synchronize(true, late);
+    assert(!schedule.take_due(late));
+    assert(!schedule.take_due(late + std::chrono::milliseconds(49)));
+    assert(schedule.take_due(late + std::chrono::milliseconds(50)));
+    std::cout << "  -> I07B T04/T09: PASS (24h late skips missed slots; inactive positive waits; fresh episode)\n";
+}
+
+void test_i07b_active_timeout_waits() {
+    const Clock::time_point t0{};
+    ControllerPublicationSchedule schedule;
+    ControllerStateMachine sm(500);
+    assert(!sm.next_timeout_deadline());
+    sm.on_tcp_connected(t0);
+    assert(sm.next_timeout_deadline() == t0 + std::chrono::milliseconds(7000));
+    assert(schedule.poll_timeout_ms(t0 + std::chrono::milliseconds(6993), sm.next_timeout_deadline()) == 7);
+    sm.on_authenticated(t0);
+    assert(!sm.next_timeout_deadline());
+    sm.set_peer_readiness(PeerReadiness::Online);
+    const auto unstop = sm.handle_user_unstop(t0);
+    assert(unstop);
+    assert(sm.next_timeout_deadline() == t0 + std::chrono::milliseconds(500));
+    sm.mark_unstop_fully_sent(t0 + std::chrono::milliseconds(100));
+    assert(sm.next_timeout_deadline() == t0 + std::chrono::milliseconds(500)); // Idle first.
+    assert(schedule.poll_timeout_ms(t0 + std::chrono::milliseconds(499), sm.next_timeout_deadline()) == 1);
+    assert(schedule.poll_timeout_ms(t0 + std::chrono::milliseconds(500), sm.next_timeout_deadline()) == 0);
+    assert(sm.check_timeouts(t0 + std::chrono::milliseconds(500)).idle_stop);
+    assert(!sm.next_timeout_deadline());
+    ControllerStateMachine normal;
+    normal.on_tcp_connected(t0); normal.on_authenticated(t0);
+    normal.set_peer_readiness(PeerReadiness::Online);
+    assert(normal.handle_user_unstop(t0));
+    normal.mark_unstop_fully_sent(t0 + std::chrono::milliseconds(100));
+    assert(normal.next_timeout_deadline() == t0 + std::chrono::milliseconds(1100));
+    std::cout << "  -> I07B T07: PASS (nearest auth/idle/full-TX UNSTOP deadlines; expiry unchanged)\n";
+}
+
+void test_i07b_schedule_with_blocked_tx() {
+    TxFixture f(1000000);
+    f.publishing();
+    ControllerPublicationSchedule schedule;
+    schedule.synchronize(f.sm.should_publish_control(), f.t0);
+    for (int ms = 50; ms <= 500000; ms += 50) {
+        const auto now = f.t0 + std::chrono::milliseconds(ms);
+        assert(schedule.take_due(now));
+        if (f.tx.empty()) assert(f.tx.enqueue(control_snapshot(f.sm)));
+        f.step(0, IoStatus::WouldBlock, ms);
+        assert(f.tx.queued_events() == 0 && f.sm.current_seq() == 2);
+        assert(schedule.poll_timeout_ms(now, f.sm.next_timeout_deadline()) > 0);
+    }
+    assert(f.sm.handle_user_set(-10, 20, f.t0 + std::chrono::milliseconds(500000)) ==
+           ControllerStateMachine::SetResult::AcceptedUpdatedSetpoint);
+    f.drain(); // Only original bounded frame can remain; no stale FIFO.
+    assert_stream(f.sent, wire(ControlState{2, 65, -25}), 1);
+    assert(schedule.take_due(f.t0 + std::chrono::milliseconds(500050)));
+    const auto fresh = control_snapshot(f.sm);
+    assert(fresh.control_seq == 3 && fresh.throttle == -10 && fresh.steering == 20);
+    std::cout << "  -> I07B T05: PASS (10000 blocked ticks; no allocation/backlog; next snapshot latest)\n";
+}
 } // namespace
 
 int main() {
@@ -1473,9 +1564,13 @@ int main() {
     test_i05e_stop_exhaustion_partial_retirement();
     test_i05e_periodic_and_idle_exhaustion();
     test_i05e_offline_and_fresh_session();
+    test_i07b_nominal_deadlines_and_wakeups();
+    test_i07b_late_and_inactive_schedule();
+    test_i07b_active_timeout_waits();
+    test_i07b_schedule_with_blocked_tx();
 
     std::cout << "========================================" << std::endl;
-    std::cout << " ALL CONTROLLER TESTS PASSED! (34/34; scoped unit tests, NOT full C10/E2E)" << std::endl;
+    std::cout << " ALL CONTROLLER TESTS PASSED! (38/38; scoped unit tests, NOT full C10/E2E)" << std::endl;
     std::cout << "========================================" << std::endl;
     return 0;
 }

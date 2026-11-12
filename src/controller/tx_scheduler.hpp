@@ -11,6 +11,40 @@
 
 namespace vctl::controller {
 
+// One monotonic nominal schedule per publishing episode, not a control FIFO.
+// Missed slots are skipped in O(1), including while required/partial TX blocks
+// sampling. A late pass may sample once; it never replays missed snapshots.
+class ControllerPublicationSchedule {
+public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr std::chrono::milliseconds period{50};
+
+    void synchronize(bool publishing, Clock::time_point now) {
+        if (!publishing) deadline_.reset();
+        else if (!deadline_) deadline_ = now + period;
+    }
+
+    bool take_due(Clock::time_point now) {
+        if (!deadline_ || now < *deadline_) return false;
+        *deadline_ += period * ((now - *deadline_) / period + 1);
+        return true;
+    }
+
+    int poll_timeout_ms(Clock::time_point now,
+                        std::optional<Clock::time_point> other_deadline) const {
+        auto deadline = other_deadline;
+        if (deadline_ && (!deadline || *deadline_ < *deadline)) deadline = deadline_;
+        if (!deadline) return 25; // Keep the existing signal-service cap.
+        if (*deadline <= now) return 0;
+        // Round UP: sub-ms remaining time must not cause a zero-timeout spin.
+        const auto wait = std::chrono::ceil<std::chrono::milliseconds>(*deadline - now).count();
+        return static_cast<int>(std::min<decltype(wait)>(25, wait));
+    }
+
+private:
+    std::optional<Clock::time_point> deadline_;
+};
+
 class ControllerTx {
 public:
     static constexpr std::size_t event_limit = 16; // Excludes current frame.

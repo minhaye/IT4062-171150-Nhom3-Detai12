@@ -265,6 +265,23 @@ public:
         return ev;
     }
 
+    // Read-only deadline view for the event-loop wait. Expiry/priority remains
+    // exclusively in check_timeouts and result dispatch, never in poll readiness.
+    std::optional<std::chrono::steady_clock::time_point> next_timeout_deadline() const {
+        std::optional<std::chrono::steady_clock::time_point> deadline;
+        const auto include = [&](auto value) {
+            if (!deadline || value < *deadline) deadline = value;
+        };
+        if (conn_state_ == ConnectionState::Authenticating) include(auth_deadline_);
+        if (pending_unstop_ && pending_unstop_->send_completed) include(pending_unstop_->deadline);
+        if (op_state_ == OperatorState::Publishing ||
+            op_state_ == OperatorState::ArmedWaitInput ||
+            op_state_ == OperatorState::WaitingUnstopResult) {
+            include(last_activity_time_ + std::chrono::milliseconds(operator_idle_ms_));
+        }
+        return deadline;
+    }
+
     bool should_publish_control() const noexcept {
         return op_state_ == OperatorState::Publishing &&
                conn_state_ == ConnectionState::Authenticated &&
