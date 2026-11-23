@@ -1,8 +1,24 @@
 // F04: unchanged private production runtime, codec, parser and transport.
 // GNU ld seams are confined to this executable; no public/production test API.
-#define main routing_listener_main
-#include "../src/server/runtime/routing_listener.cpp"
-#undef main
+#include "server/runtime/server_state.hpp"
+#include "server/runtime/server_runtime.hpp"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
+#include <utility>
+#include <variant>
+
+using namespace vctl::server_runtime;
 
 #include <dirent.h>
 #include <fcntl.h>

@@ -1,8 +1,24 @@
 // F03: actual private Server RX/validation/scheduler, not a parallel sequence model.
 // Authenticated identities are injected; public TCP authentication is tested separately.
-#define main routing_listener_main
-#include "../src/server/runtime/routing_listener.cpp"
-#undef main
+#include "server/runtime/server_state.hpp"
+#include "server/runtime/server_runtime.hpp"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
+#include <utility>
+#include <variant>
+
+using namespace vctl::server_runtime;
 
 #include <functional>
 #include <iomanip>
