@@ -8,6 +8,13 @@ LDFLAGS ?=
 LDLIBS ?=
 
 COMMON := src/common/protocol.cpp src/common/frame_parser.cpp src/common/transport.cpp
+ROUTING_RUNTIME := src/server/runtime/server_state.cpp \
+	src/server/runtime/server_runtime.cpp \
+	src/server/runtime/server_rx.cpp \
+	src/server/runtime/server_tx.cpp \
+	src/server/runtime/server_application.cpp \
+	src/server/runtime/server_lifecycle.cpp
+ROUTING_HEADERS := $(wildcard src/server/*/*.hpp) $(wildcard include/vctl/*.hpp)
 AGENT_NETWORK := src/vehicle/agent_network.cpp
 AGENT_APPLICATION := $(AGENT_NETWORK) src/vehicle/agent_application.cpp src/vehicle/vehicle_safety.cpp
 AGENT_RUNTIME := $(AGENT_APPLICATION) src/vehicle/agent_runtime.cpp
@@ -167,9 +174,9 @@ server-routing: build/bin/vctl-routing-server
 
 # Router riêng giữ nguyên M2 listener và các regression tests cũ.
 # Both names build the genuine routing runtime; the M1 observer has a test-only name.
-build/bin/vctl-server build/bin/vctl-routing-server: src/server/runtime/routing_listener.cpp src/server/control/control_gate.cpp src/server/control/control_gate.hpp src/server/auth/auth.cpp src/server/auth/credentials.cpp src/server/auth/credentials.hpp src/server/pairing/pair_registry.cpp src/server/control/application_guard.cpp $(COMMON)
+build/bin/vctl-server build/bin/vctl-routing-server: src/server/runtime/routing_listener.cpp $(ROUTING_RUNTIME) $(ROUTING_HEADERS) src/server/control/control_gate.cpp src/server/auth/auth.cpp src/server/auth/credentials.cpp src/server/pairing/pair_registry.cpp src/server/control/application_guard.cpp $(COMMON)
 	@mkdir -p build/bin
-	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) src/server/runtime/routing_listener.cpp src/server/control/control_gate.cpp src/server/auth/auth.cpp src/server/auth/credentials.cpp src/server/pairing/pair_registry.cpp src/server/control/application_guard.cpp $(COMMON) -o $@ -lcrypto
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) src/server/runtime/routing_listener.cpp $(ROUTING_RUNTIME) src/server/control/control_gate.cpp src/server/auth/auth.cpp src/server/auth/credentials.cpp src/server/pairing/pair_registry.cpp src/server/control/application_guard.cpp $(COMMON) -o $@ -lcrypto
 
 # Build demo auth/presence riêng; M1 dùng vctl-framing-server cho regression tests.
 build/bin/vctl-auth-server: src/server/runtime/auth_listener.cpp src/server/auth/auth.cpp src/server/auth/auth.hpp src/server/auth/credentials.cpp src/server/auth/credentials.hpp src/server/pairing/pair_registry.cpp src/server/pairing/pair_registry.hpp src/server/control/application_guard.cpp src/server/control/application_guard.hpp $(COMMON)
@@ -206,19 +213,19 @@ build/tests/test_control_gate: tests/test_control_gate.cpp src/server/control/co
 	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_control_gate.cpp src/server/control/control_gate.cpp -o $@
 
 # F02: actual private scheduler, deterministic test-only partial send/EAGAIN.
-build/tests/test_routing_telemetry: tests/test_routing_telemetry.cpp src/server/runtime/routing_listener.cpp src/server/control/control_gate.cpp src/server/control/control_gate.hpp src/server/auth/auth.cpp src/server/auth/auth.hpp src/server/auth/credentials.cpp src/server/auth/credentials.hpp src/server/pairing/pair_registry.cpp src/server/pairing/pair_registry.hpp src/server/control/application_guard.cpp src/server/control/application_guard.hpp $(COMMON) include/vctl/protocol.hpp include/vctl/frame_parser.hpp include/vctl/transport.hpp
+build/tests/test_routing_telemetry: tests/test_routing_telemetry.cpp $(ROUTING_RUNTIME) $(ROUTING_HEADERS) src/server/control/control_gate.cpp src/server/auth/auth.cpp src/server/auth/credentials.cpp src/server/pairing/pair_registry.cpp src/server/control/application_guard.cpp $(COMMON)
 	@mkdir -p build/tests
-	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_routing_telemetry.cpp src/server/control/control_gate.cpp src/server/auth/auth.cpp src/server/auth/credentials.cpp src/server/pairing/pair_registry.cpp src/server/control/application_guard.cpp $(COMMON) -o $@ -Wl,--wrap=send -lcrypto
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_routing_telemetry.cpp $(ROUTING_RUNTIME) src/server/control/control_gate.cpp src/server/auth/auth.cpp src/server/auth/credentials.cpp src/server/pairing/pair_registry.cpp src/server/control/application_guard.cpp $(COMMON) -o $@ -Wl,--wrap=send -lcrypto
 
 # F03: actual Controller sequence validation and STOP scheduling, scripted partial TX.
-build/tests/test_routing_stop_sequence: tests/test_routing_stop_sequence.cpp src/server/runtime/routing_listener.cpp src/server/control/control_gate.cpp src/server/control/control_gate.hpp src/server/auth/auth.cpp src/server/auth/auth.hpp src/server/auth/credentials.cpp src/server/auth/credentials.hpp src/server/pairing/pair_registry.cpp src/server/pairing/pair_registry.hpp src/server/control/application_guard.cpp src/server/control/application_guard.hpp $(COMMON) include/vctl/protocol.hpp include/vctl/frame_parser.hpp include/vctl/transport.hpp
+build/tests/test_routing_stop_sequence: tests/test_routing_stop_sequence.cpp $(ROUTING_RUNTIME) $(ROUTING_HEADERS) src/server/control/control_gate.cpp src/server/auth/auth.cpp src/server/auth/credentials.cpp src/server/pairing/pair_registry.cpp src/server/control/application_guard.cpp $(COMMON)
 	@mkdir -p build/tests
-	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_routing_stop_sequence.cpp src/server/control/control_gate.cpp src/server/auth/auth.cpp src/server/auth/credentials.cpp src/server/pairing/pair_registry.cpp src/server/control/application_guard.cpp $(COMMON) -o $@ -Wl,--wrap=send -lcrypto
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_routing_stop_sequence.cpp $(ROUTING_RUNTIME) src/server/control/control_gate.cpp src/server/auth/auth.cpp src/server/auth/credentials.cpp src/server/pairing/pair_registry.cpp src/server/control/application_guard.cpp $(COMMON) -o $@ -Wl,--wrap=send -lcrypto
 
 # F04: test-only syscall/clock seams; unchanged production scheduler and poll loop.
-build/tests/test_routing_io_faults: tests/test_routing_io_faults.cpp src/server/runtime/routing_listener.cpp $(wildcard src/server/*/*.hpp) src/server/control/control_gate.cpp src/server/auth/auth.cpp src/server/auth/credentials.cpp src/server/pairing/pair_registry.cpp src/server/control/application_guard.cpp $(COMMON) $(wildcard include/vctl/*.hpp)
+build/tests/test_routing_io_faults: tests/test_routing_io_faults.cpp $(ROUTING_RUNTIME) $(ROUTING_HEADERS) src/server/control/control_gate.cpp src/server/auth/auth.cpp src/server/auth/credentials.cpp src/server/pairing/pair_registry.cpp src/server/control/application_guard.cpp $(COMMON)
 	@mkdir -p build/tests
-	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_routing_io_faults.cpp src/server/control/control_gate.cpp src/server/auth/auth.cpp src/server/auth/credentials.cpp src/server/pairing/pair_registry.cpp src/server/control/application_guard.cpp $(COMMON) -o $@ -Wl,--wrap=send,--wrap=recv,--wrap=poll,--wrap=accept4,--wrap=_ZNSt6chrono3_V212steady_clock3nowEv -lcrypto
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_routing_io_faults.cpp $(ROUTING_RUNTIME) src/server/control/control_gate.cpp src/server/auth/auth.cpp src/server/auth/credentials.cpp src/server/pairing/pair_registry.cpp src/server/control/application_guard.cpp $(COMMON) -o $@ -Wl,--wrap=send,--wrap=recv,--wrap=poll,--wrap=accept4,--wrap=_ZNSt6chrono3_V212steady_clock3nowEv -lcrypto
 
 test-server-io-faults: build/tests/test_routing_io_faults
 	@./build/tests/test_routing_io_faults

@@ -68,7 +68,7 @@ Demo nên dùng `make demo-mocks`, không cần tạo credentials thủ công. X
 flowchart LR
     C["Python mock Controller (test-only)"] <-->|"TCP / VCTL v0.4"| R
     subgraph Server["vctl-routing-server: one nonblocking poll loop"]
-        R["runtime/routing_listener.cpp"] --> A["auth/: nonce, HMAC, credentials"]
+        R["runtime/server_runtime.cpp + Server methods"] --> A["auth/: nonce, HMAC, credentials"]
         R --> P["pairing/: generation-owned registry"]
         R --> G["control/: validation, receipt gate"]
         R --> T["Per-peer bounded TX and latest snapshots"]
@@ -147,7 +147,10 @@ src/server/
   auth/                auth.*, credentials.*
   pairing/             pair_registry.*
   control/             application_guard.*, control_gate.*
-  runtime/             main.cpp, auth_listener.cpp, routing_listener.cpp
+  runtime/             main.cpp, auth_listener.cpp (legacy test listeners)
+                       routing_listener.cpp (routing CLI entrypoint)
+                       server_state.*, server_runtime.*, server_rx.cpp,
+                       server_tx.cpp, server_application.cpp, server_lifecycle.cpp
 src/vehicle/           vehicle_safety.*; agent_network.*; agent_application.*; agent_runtime.*; main.cpp
 src/backends/          Exact internal interface; production logical simulated_backend.*
 tests/                 C++ unit/compile checks và Python TCP mock tests
