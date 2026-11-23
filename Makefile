@@ -14,7 +14,10 @@ TEST_BINS := $(addprefix build/tests/,$(TESTS))
 CONTROLLER_TESTS := test_controller
 CONTROLLER_TEST_BINS := $(addprefix build/tests/,$(CONTROLLER_TESTS))
 
-.PHONY: help all server server-auth server-routing controller test test-protocol test-server test-auth test-m3 test-control-gate test-routing test-vehicle-safety test-routing-mocks test-routing-backpressure test-controller demo-mocks api-check check-toolchain clean
+BACKEND_TESTS := test_simulated_backend
+BACKEND_TEST_BINS := $(addprefix build/tests/,$(BACKEND_TESTS))
+
+.PHONY: help all server server-auth server-routing controller sim-vehicle test test-protocol test-server test-auth test-m3 test-control-gate test-routing test-vehicle-safety test-routing-mocks test-routing-backpressure test-controller test-simulated-backend demo-mocks api-check check-toolchain clean
 
 help:
 	@printf '%s\n' 'IT4062 Topic 12 - M1/M2/M3 core and Controller CLI' \
@@ -23,8 +26,10 @@ help:
 	  'make server-auth    Build M2-C presence listener (NO routing)' \
 	  'make server-routing Build M3-A3 TCP router (NO hardware)' \
 	  'make controller     Build Controller CLI executable (Member 2)' \
+	  'make sim-vehicle    Build Simulated Vehicle + Web Visualizer (Member 2)' \
 	  'make test-protocol  Run codec/framing/socket primitive tests' \
 	  'make test-controller Run Controller unit tests (Member 2)' \
+	  'make test-simulated-backend Run Simulated Backend 2D physics tests (Member 2)' \
 	  'make test-server    Run M1 listener isolation integration test' \
 	  'make test-auth      Run M2-A/B/C authentication and registry tests' \
 	  'make test-routing  Run M3-A3 routing integration test' \
@@ -55,6 +60,8 @@ server-routing: build/bin/vctl-routing-server
 
 controller: build/bin/vctl-controller
 
+sim-vehicle: build/bin/vctl-sim-vehicle
+
 # Router riêng giữ nguyên M2 listener và các regression tests cũ.
 build/bin/vctl-routing-server: src/server/routing_listener.cpp src/server/control_gate.cpp src/server/control_gate.hpp src/server/auth.cpp src/server/credentials.cpp src/server/pair_registry.cpp src/server/application_guard.cpp $(COMMON)
 	@mkdir -p build/bin
@@ -72,6 +79,10 @@ build/bin/vctl-server: src/server/main.cpp $(COMMON) include/vctl/protocol.hpp i
 build/bin/vctl-controller: src/controller/main.cpp $(COMMON) include/vctl/protocol.hpp include/vctl/frame_parser.hpp include/vctl/transport.hpp src/controller/command.hpp src/controller/hmac_sha256.hpp src/controller/state_machine.hpp
 	@mkdir -p build/bin
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) src/controller/main.cpp $(COMMON) -o $@ $(LDLIBS)
+
+build/bin/vctl-sim-vehicle: src/backends/main_sim_vehicle.cpp src/backends/simulated_backend.cpp src/backends/simulated_backend.hpp src/backends/web_visualizer.cpp src/backends/web_visualizer.hpp src/backends/web_assets.hpp src/vehicle/vehicle_safety.cpp src/vehicle/vehicle_safety.hpp $(COMMON)
+	@mkdir -p build/bin
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) src/backends/main_sim_vehicle.cpp src/backends/simulated_backend.cpp src/backends/web_visualizer.cpp src/vehicle/vehicle_safety.cpp $(COMMON) -o $@ $(LDLIBS) -lpthread
 
 build/tests/%: tests/%.cpp $(COMMON) include/vctl/protocol.hpp include/vctl/frame_parser.hpp include/vctl/transport.hpp
 	@mkdir -p build/tests
@@ -120,6 +131,13 @@ test-protocol: $(TEST_BINS)
 
 test-controller: $(CONTROLLER_TEST_BINS)
 	@set -e; for test in $(CONTROLLER_TEST_BINS); do ./$$test; done
+
+build/tests/test_simulated_backend: tests/test_simulated_backend.cpp src/backends/simulated_backend.cpp src/backends/simulated_backend.hpp $(COMMON)
+	@mkdir -p build/tests
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_simulated_backend.cpp src/backends/simulated_backend.cpp $(COMMON) -o $@ $(LDLIBS)
+
+test-simulated-backend: build/tests/test_simulated_backend
+	@./build/tests/test_simulated_backend
 
 test-server: server
 	python3 tests/test_listener.py build/bin/vctl-server

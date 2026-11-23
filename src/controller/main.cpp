@@ -30,30 +30,33 @@
 
 namespace {
 
+// Cờ báo hiệu yêu cầu dừng ứng dụng khi nhận tín hiệu từ hệ điều hành (Ctrl+C)
 volatile std::sig_atomic_t g_stop_requested = 0;
 
 void on_signal(int) {
     g_stop_requested = 1;
 }
 
-// Cấu hình TCP Keepalive theo chuẩn hệ thống
+// Cấu hình tính năng TCP Keepalive nhằm duy trì và giám sát trạng thái đường truyền mạng
 void enable_keepalive(int fd) {
     const int enable = 1;
-    const int idle = 5;
-    const int interval = 2;
-    const int count = 3;
+    const int idle = 5;      // Bắt đầu gửi probe sau 5 giây đường truyền im lặng
+    const int interval = 2;  // Thử lại mỗi 2 giây nếu chưa nhận được ACK
+    const int count = 3;     // Ngắt kết nối nếu sau 3 lần thăm dò liên tiếp không có phản hồi
     (void)::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &enable, sizeof(enable));
     (void)::setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
     (void)::setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
     (void)::setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
 }
 
+// Cài đặt cờ O_NONBLOCK cho file descriptor để đọc/ghi I/O phi phong bế
 bool set_nonblocking(int fd) {
     int flags = ::fcntl(fd, F_GETFL, 0);
     if (flags < 0) return false;
     return ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) >= 0;
 }
 
+// In menu hướng dẫn các câu lệnh điều khiển
 void print_help_menu() {
     std::cout << "\n───────────────────────────────────────────────\n"
               << "          HƯỚNG DẪN LỆNH ĐIỀU KHIỂN             \n"
@@ -66,14 +69,16 @@ void print_help_menu() {
               << "───────────────────────────────────────────────\n\n";
 }
 
+// Cấu hình khởi chạy của ứng dụng Controller
 struct Config {
-    std::string host          = "127.0.0.1";
-    uint16_t    port          = 9000;
-    std::string client_id;
-    uint32_t    idle_ms       = 2000;
-    std::array<uint8_t, 32> psk{};
+    std::string host          = "127.0.0.1"; // Địa chỉ IP máy chủ
+    uint16_t    port          = 9000;        // Cổng dịch vụ
+    std::string client_id;                   // Tên định danh của người điều khiển
+    uint32_t    idle_ms       = 2000;        // Thời gian nhàn rỗi tối đa trước khi tự phanh (ms)
+    std::array<uint8_t, 32> psk{};           // Khóa bí mật dùng chung (32 bytes)
 };
 
+// In hướng dẫn sử dụng dòng lệnh
 static void print_usage(const char* prog) {
     std::cout
         << "Sử dụng: " << prog << " --id <CLIENT_ID> [tùy chọn]\n"
@@ -92,6 +97,7 @@ static void print_usage(const char* prog) {
         << "                             Ví dụ: export VCTL_PSK_HEX=aabbcc...\n";
 }
 
+// Kiểm tra tính hợp lệ của chuỗi định danh CLIENT_ID
 static bool is_valid_id(const std::string& id) {
     if (id.empty() || id.size() > 32) return false;
     for (char c : id) {
@@ -104,6 +110,7 @@ static bool is_valid_id(const std::string& id) {
     return true;
 }
 
+// Đọc khóa Pre-Shared Key (PSK) từ biến môi trường hệ thống VCTL_PSK_HEX
 static bool read_psk(std::array<uint8_t, 32>& psk) {
     const char* env = std::getenv("VCTL_PSK_HEX");
     if (!env) {
@@ -136,6 +143,7 @@ static bool read_psk(std::array<uint8_t, 32>& psk) {
     return true;
 }
 
+// Bóc tách các tham số cấu hình truyền vào từ dòng lệnh
 static bool parse_args(int argc, char* argv[], Config& cfg) {
     bool id_given = false;
     for (int i = 1; i < argc; ++i) {
@@ -204,9 +212,10 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    // Đăng ký bắt tín hiệu thoát hệ thống an toàn
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
-    std::signal(SIGPIPE, SIG_IGN);
+    std::signal(SIGPIPE, SIG_IGN); // Bỏ qua lỗi SIGPIPE khi socket bị ngắt bất ngờ
 
     std::cout << "=== KHỞI ĐỘNG VCTL CONTROLLER CLI ===\n"
               << "  Định danh : " << cfg.client_id << "\n"
@@ -214,6 +223,7 @@ int main(int argc, char* argv[]) {
               << "  Idle tự phanh: " << cfg.idle_ms << " ms\n"
               << "Đang kết nối tới Server...\n";
 
+    // Khởi tạo socket TCP
     int raw_sock = ::socket(AF_INET, SOCK_STREAM, 0);
     if (raw_sock < 0) {
         std::cerr << "Không tạo được socket: " << std::strerror(errno) << "\n";
@@ -221,6 +231,7 @@ int main(int argc, char* argv[]) {
     }
     vctl::net::UniqueFd sock(raw_sock);
 
+    // Thiết lập socket ở chế độ non-blocking
     if (!set_nonblocking(sock.get())) {
         std::cerr << "Không đặt được socket ở chế độ non-blocking\n";
         return 1;
@@ -235,17 +246,19 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    // Kết nối phi phong bế tới Server
     int conn_res = ::connect(sock.get(), reinterpret_cast<struct sockaddr*>(&serv_addr), sizeof(serv_addr));
     bool connecting = false;
     if (conn_res < 0) {
         if (errno == EINPROGRESS) {
-            connecting = true;
+            connecting = true; // Kết nối đang được thiết lập ngầm trong nền
         } else {
             std::cerr << "Kết nối thất bại: " << std::strerror(errno) << "\n";
             return 1;
         }
     }
 
+    // Thiết lập bàn phím stdin ở chế độ non-blocking
     if (!set_nonblocking(STDIN_FILENO)) {
         std::cerr << "Cảnh báo: Không thể set stdin non-blocking.\n";
     }
@@ -262,10 +275,11 @@ int main(int argc, char* argv[]) {
 
     print_help_menu();
 
+    // ─── Vòng lặp sự kiện chính (Event Loop) ─────────────────────────────────
     while (running && !g_stop_requested) {
         const auto now = std::chrono::steady_clock::now();
 
-        // 1. Kiểm tra các mốc Timeout
+        // 1. Kiểm tra các mốc Timeout an toàn
         auto timeouts = state_machine.check_timeouts(now);
         if (timeouts.auth_timed_out) {
             std::cerr << "\n[HẾT GIỜ] Quá thời gian xác thực (7s). Đóng kết nối.\n";
@@ -286,7 +300,7 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // 2. Gửi định kỳ 50ms khi đang PUBLISHING
+        // 2. Định kỳ gửi gói tin điều khiển 20Hz (mỗi 50ms) khi ở trạng thái PUBLISHING
         if (state_machine.should_publish_control()) {
             const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_publish_time).count();
             if (elapsed >= 50 && tx_cursor.empty()) {
@@ -299,19 +313,20 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // 3. Chuẩn bị sự kiện poll
+        // 3. Chuẩn bị danh sách sự kiện cần theo dõi cho poll()
         struct pollfd pfds[2];
         pfds[0].fd = STDIN_FILENO;
-        pfds[0].events = POLLIN;
+        pfds[0].events = POLLIN; // Lắng nghe dữ liệu người dùng gõ từ bàn phím
         pfds[0].revents = 0;
 
         pfds[1].fd = sock.get();
-        pfds[1].events = POLLIN;
+        pfds[1].events = POLLIN; // Luôn sẵn sàng nhận dữ liệu đến từ Server
         if (connecting || !tx_cursor.empty()) {
-            pfds[1].events |= POLLOUT;
+            pfds[1].events |= POLLOUT; // Theo dõi cờ ghi khi đang kết nối hoặc có dữ liệu cần phát đi
         }
         pfds[1].revents = 0;
 
+        // Chờ sự kiện với thời gian timeout 25ms (đủ nhạy để đảm bảo nhịp gửi 50ms)
         int poll_res = ::poll(pfds, 2, 25);
         if (poll_res < 0) {
             if (errno == EINTR) continue;
@@ -321,7 +336,7 @@ int main(int argc, char* argv[]) {
 
         const auto loop_now = std::chrono::steady_clock::now();
 
-        // 4. Đọc bàn phím người dùng (STDIN)
+        // 4. Đọc dữ liệu nhập từ bàn phím người dùng (STDIN)
         if (pfds[0].revents & POLLIN) {
             char buf[256];
             ssize_t n = ::read(STDIN_FILENO, buf, sizeof(buf));
@@ -399,7 +414,7 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // 5. Kết nối TCP hoàn tất
+        // 5. Kiểm tra kết nối TCP hoàn tất thành công hay thất bại
         if (connecting && (pfds[1].revents & (POLLOUT | POLLERR | POLLHUP))) {
             int err = 0;
             socklen_t len = sizeof(err);
@@ -412,7 +427,7 @@ int main(int argc, char* argv[]) {
             state_machine.on_tcp_connected(loop_now);
         }
 
-        // 6. Gửi dữ liệu qua Socket (TX)
+        // 6. Gửi dữ liệu ra mạng qua Socket (TX)
         if (!connecting && !tx_cursor.empty() && (pfds[1].revents & POLLOUT)) {
             auto io = vctl::net::send_some(sock.get(), tx_cursor.current_data(), tx_cursor.remaining());
             if (io.status == vctl::net::IoStatus::Progress) {
@@ -426,7 +441,7 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // 7. Nhận dữ liệu từ Socket (RX)
+        // 7. Nhận và xử lý dữ liệu từ Socket tới (RX)
         if (!connecting && (pfds[1].revents & POLLIN)) {
             auto io = vctl::net::recv_some(sock.get(), rx_buffer.data(), rx_buffer.size());
             if (io.status == vctl::net::IoStatus::Closed) {
@@ -449,6 +464,7 @@ int main(int argc, char* argv[]) {
                         std::visit([&](auto&& m) {
                             using T = std::decay_t<decltype(m)>;
 
+                            // Server gửi câu hỏi xác thực (AuthChallenge)
                             if constexpr (std::is_same_v<T, vctl::protocol::AuthChallenge>) {
                                 std::cout << "[XÁC THỰC] Nhận nonce từ Server, đang tính HMAC...\n";
                                 // Chuẩn bị client_id 32 bytes đệm 0 ở cuối
@@ -474,7 +490,9 @@ int main(int argc, char* argv[]) {
                                     tx_cursor.set_unsent_frame(std::get<std::vector<uint8_t>>(enc));
                                     std::cout << "[XÁC THỰC] Đã gửi AuthResponse.\n";
                                 }
-                            } else if constexpr (std::is_same_v<T, vctl::protocol::AuthResult>) {
+                            }
+                            // Server trả về kết quả đăng nhập (AuthResult)
+                            else if constexpr (std::is_same_v<T, vctl::protocol::AuthResult>) {
                                 if (m.result_code == 0) {
                                     state_machine.on_authenticated(loop_now);
                                     std::cout << "[XÁC THỰC THÀNH CÔNG] Đăng nhập với ID '"
@@ -484,7 +502,9 @@ int main(int argc, char* argv[]) {
                                               << static_cast<unsigned>(m.result_code) << "\n";
                                     running = false;
                                 }
-                            } else if constexpr (std::is_same_v<T, vctl::protocol::PeerStatus>) {
+                            }
+                            // Thông báo trạng thái xe (PeerStatus)
+                            else if constexpr (std::is_same_v<T, vctl::protocol::PeerStatus>) {
                                 if (m.peer_state == 1) {
                                     state_machine.set_peer_readiness(vctl::controller::PeerReadiness::Online);
                                     std::cout << "\n[TRẠNG THÁI] Xe đã ONLINE! Gõ 'unstop' để mở khóa an toàn.\n";
@@ -492,12 +512,16 @@ int main(int argc, char* argv[]) {
                                     state_machine.set_peer_readiness(vctl::controller::PeerReadiness::Offline);
                                     std::cout << "\n[TRẠNG THÁI] Xe đã OFFLINE! Tạm ngắt lệnh điều khiển.\n";
                                 }
-                            } else if constexpr (std::is_same_v<T, vctl::protocol::Telemetry>) {
+                            }
+                            // Gói tin viễn trắc trả về từ xe (Telemetry)
+                            else if constexpr (std::is_same_v<T, vctl::protocol::Telemetry>) {
                                 std::cout << "[VIỄN TRẮC] seq=" << m.telemetry_seq
                                           << " | ga thực tế=" << m.applied_throttle
                                           << "% | lái thực tế=" << m.applied_steering
                                           << "° | lệnh khớp=" << m.last_applied_control_seq << "\n";
-                            } else if constexpr (std::is_same_v<T, vctl::protocol::UnstopResult>) {
+                            }
+                            // Kết quả yêu cầu mở khóa (UnstopResult)
+                            else if constexpr (std::is_same_v<T, vctl::protocol::UnstopResult>) {
                                 auto outcome = state_machine.handle_unstop_result(m);
                                 if (outcome == vctl::controller::ControllerStateMachine::UnstopResultOutcome::Armed) {
                                     std::cout << "\n[MỞ KHÓA THÀNH CÔNG] Xe đã ARMED!\n"
@@ -507,10 +531,14 @@ int main(int argc, char* argv[]) {
                                               << static_cast<unsigned>(m.result_code)
                                               << "). Xe vẫn giữ khóa an toàn.\n";
                                 }
-                            } else if constexpr (std::is_same_v<T, vctl::protocol::VehicleStatus>) {
+                            }
+                            // Trạng thái vận hành của xe (VehicleStatus)
+                            else if constexpr (std::is_same_v<T, vctl::protocol::VehicleStatus>) {
                                 std::cout << "[TRẠNG THÁI XE] Chế độ: " << static_cast<unsigned>(m.control_mode)
                                           << " | Lý do: " << static_cast<unsigned>(m.reason) << "\n";
-                            } else if constexpr (std::is_same_v<T, vctl::protocol::ErrorMessage>) {
+                            }
+                            // Thông báo lỗi từ Server (ErrorMessage)
+                            else if constexpr (std::is_same_v<T, vctl::protocol::ErrorMessage>) {
                                 std::cout << "[LỖI SERVER] Mã lỗi: " << static_cast<unsigned>(m.error_code)
                                           << " | Bản tin liên quan: " << static_cast<unsigned>(m.related_message_type) << "\n";
                             }
@@ -524,6 +552,7 @@ int main(int argc, char* argv[]) {
             }
         }
 
+        // Bắt lỗi ngắt socket bất thường
         if (pfds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) {
             std::cerr << "\nSocket gặp lỗi hoặc Server ngắt kết nối.\n";
             break;
