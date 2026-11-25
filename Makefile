@@ -31,6 +31,7 @@ CONTROLLER_TEST_BINS := build/tests/test_controller
 .PHONY: vehicle vehicle-runtime-harness test-vehicle-runtime test-vehicle-runtime-real
 .PHONY: test-simulated-backend test-vehicle-simulated-real
 .PHONY: controller test-controller
+.PHONY: test-b02
 
 help:
 	@printf '%s\n' 'IT4062 Topic 12 - M1/M2 core and M3 routing prototype' \
@@ -52,6 +53,7 @@ help:
 	  'make test-auth      Run M2-A/B/C authentication and registry tests' \
 	  'make test-routing  Run M3-A3 routing integration test' \
 	  'make test-server-io-faults Run deterministic private Server I/O/deadline tests' \
+	  'make test-b02       Run B02 boundary, actual-loop and live TCP regressions' \
 	  'make test-vehicle-safety Run VehicleSafety core tests' \
 	  'make vehicle-network-harness Build I-03A network/auth TEST HARNESS (not full Agent)' \
 	  'make test-vehicle-network Run deterministic Agent network tests' \
@@ -80,6 +82,7 @@ all: vehicle-application-harness build/tests/test_vehicle_application
 all: vehicle vehicle-runtime-harness build/tests/test_vehicle_runtime
 all: build/tests/test_simulated_backend
 all: controller $(CONTROLLER_TEST_BINS)
+all: build/tests/test_b02_boundaries build/tests/test_b02_conformance
 
 controller: build/bin/vctl-controller
 
@@ -230,6 +233,17 @@ build/tests/test_routing_io_faults: tests/test_routing_io_faults.cpp $(ROUTING_R
 test-server-io-faults: build/tests/test_routing_io_faults
 	@./build/tests/test_routing_io_faults
 
+# B02: retain the original reproducer and extend actual-loop/validation coverage.
+B02_SOURCES := $(ROUTING_RUNTIME) src/server/control/control_gate.cpp src/server/auth/auth.cpp src/server/auth/credentials.cpp src/server/pairing/pair_registry.cpp src/server/control/application_guard.cpp $(COMMON)
+build/tests/test_b02_boundaries build/tests/test_b02_conformance: build/tests/%: tests/%.cpp tests/test_b02_boundaries.cpp tests/test_routing_io_faults.cpp $(B02_SOURCES) $(ROUTING_HEADERS)
+	@mkdir -p build/tests
+	$(CXX) $(CPPFLAGS) -Isrc -I. $(CXXFLAGS) $(LDFLAGS) $< $(B02_SOURCES) -o $@ -Wl,--wrap=send,--wrap=recv,--wrap=poll,--wrap=accept4,--wrap=_ZNSt6chrono3_V212steady_clock3nowEv -lcrypto
+
+test-b02: server build/tests/test_b02_boundaries build/tests/test_b02_conformance
+	@./build/tests/test_b02_boundaries
+	@./build/tests/test_b02_conformance
+	@python3 tests/test_b02_validation_tcp.py build/bin/vctl-server
+
 # VehicleSafety độc lập TCP và hardware: có thể unit test bằng fake monotonic clock.
 build/tests/test_vehicle_safety: tests/test_vehicle_safety.cpp src/vehicle/vehicle_safety.cpp src/vehicle/vehicle_safety.hpp include/vctl/protocol.hpp
 	@mkdir -p build/tests
@@ -281,6 +295,7 @@ test: test-vehicle-application test-vehicle-application-real
 test: test-vehicle-runtime test-vehicle-runtime-real
 test: test-simulated-backend test-vehicle-simulated-real
 test: test-controller
+test: test-b02
 
 clean:
 	@rm -rf build/

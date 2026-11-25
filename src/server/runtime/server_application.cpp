@@ -32,9 +32,29 @@ void Server::cancel_unstop(PairFlow& state, Peer& vehicle) {
 // STOP hợp lệ vẫn có tác dụng khi cũ; hủy control chưa gửi và giao dịch UNSTOP.
 void Server::handle_controller(Peer& peer, const protocol::Message& message) {
     PairFlow& state = flow(peer);
+    // Kiểm tra số thứ tự mới: bắt đầu từ 1 và luôn lớn hơn mốc đã chấp nhận.
+    // The validator belongs to the Controller session, including Vehicle-offline time.
+    auto check_seq = [&](std::uint32_t seq) {
+        return seq != 0 && (state.controller_watermark != 0 || seq == 1) &&
+               seq > state.controller_watermark;
+    };
+    Peer* vehicle = counterpart(peer);
     // Dù đang WAITING vẫn giữ nguyên validation/ERROR behavior của M3-A1.
-    if (!state.active) {
-        const auto decision = server::check_waiting_message(server::EndpointRole::Controller, message);
+    if (!state.active || !vehicle) {
+        state.active = false;
+        auto decision = server::check_waiting_message(server::EndpointRole::Controller, message);
+        // Keep role/value errors first. Refine only the availability verdict,
+        // without accepting, consuming or caching any offline command.
+        if (decision.error_code == 3) {
+            bool valid_sequence = true;
+            if (const auto* control = std::get_if<protocol::ControlState>(&message))
+                valid_sequence = check_seq(control->control_seq);
+            else if (const auto* unstop = std::get_if<protocol::Unstop>(&message))
+                valid_sequence = check_seq(unstop->command_seq);
+            else if (const auto* stop = std::get_if<protocol::Stop>(&message))
+                valid_sequence = state.controller_watermark != 0 || stop->command_seq == 1;
+            if (!valid_sequence) decision.error_code = 5;
+        }
         if (decision.action == server::WaitingAction::RejectAndClose)
             failure(peer, protocol::ErrorMessage{decision.error_code,
                 static_cast<std::uint8_t>(protocol::message_type(message))});
@@ -44,15 +64,6 @@ void Server::handle_controller(Peer& peer, const protocol::Message& message) {
         return;
     }
     const auto type = static_cast<std::uint8_t>(protocol::message_type(message));
-    Peer* vehicle = counterpart(peer);
-    if (!vehicle) { state.active = false; error(peer, 3, type); return; }
-
-    // Kiểm tra số thứ tự mới: bắt đầu từ 1 và luôn lớn hơn mốc đã chấp nhận.
-    auto check_seq = [&](std::uint32_t seq) {
-        if (seq == 0 || (state.controller_watermark == 0 && seq != 1) ||
-            seq <= state.controller_watermark) return false;
-        return true;
-    };
     // Kiểm tra ga hoặc góc lái nằm trong miền [-100, 100].
     auto normalized = [](std::int16_t x) { return x >= -100 && x <= 100; };
     if (const auto* control = std::get_if<protocol::ControlState>(&message)) {
@@ -124,14 +135,14 @@ void Server::handle_vehicle(Peer& peer, const protocol::Message& message) {
         return;
     }
     if (const auto* telemetry = std::get_if<protocol::Telemetry>(&message)) {
+        if (telemetry->applied_throttle < -100 || telemetry->applied_throttle > 100 ||
+            telemetry->applied_steering < -100 || telemetry->applied_steering > 100) {
+            error(peer, 4, type); return;
+        }
         if (telemetry->telemetry_seq == 0 ||
             (state.telemetry_watermark == 0 && telemetry->telemetry_seq != 1) ||
             telemetry->telemetry_seq <= state.telemetry_watermark) {
             error(peer, 5, type); return;
-        }
-        if (telemetry->applied_throttle < -100 || telemetry->applied_throttle > 100 ||
-            telemetry->applied_steering < -100 || telemetry->applied_steering > 100) {
-            error(peer, 4, type); return;
         }
         state.telemetry_watermark = telemetry->telemetry_seq;
         if (state.active) {

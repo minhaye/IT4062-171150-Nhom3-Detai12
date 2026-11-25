@@ -113,7 +113,8 @@ bool Server::choose_next(Peer& peer) {
 void Server::flush(Peer& peer) {
     for (int budget = 0; budget < 4 && !peer.closed; ++budget) {
         sync_zero_byte_tx(peer);
-        update_tx_episode(peer, Clock::now());
+        // Late writable dispatch cannot rescue an already-expired TX episode.
+        if (expire_tx(peer, Clock::now())) return;
         if (!choose_next(peer)) {
             if (peer.phase == Phase::SendingChallenge) {
                 peer.phase = Phase::AwaitResponse;
