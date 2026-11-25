@@ -98,6 +98,8 @@ struct Server {
     bool has_control_work(const Peer& peer);
     bool has_tx_work(const Peer& peer);
     void update_tx_episode(Peer& peer, Clock::time_point now);
+    bool expire_tx(Peer& peer, Clock::time_point now);
+    bool expire_auth(Peer& peer, Clock::time_point now);
     void sync_zero_byte_tx(Peer& peer);
     bool choose_next(Peer& peer);
     void flush(Peer& peer);

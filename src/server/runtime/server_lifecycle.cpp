@@ -78,18 +78,27 @@ void Server::cleanup() {
                 [](const Peer& p) { return p.closed; }), peers.end());
 }
 
+// Share the same expiry decisions between outer sweeps and dispatch boundaries.
+bool Server::expire_tx(Peer& peer, Clock::time_point now) {
+    update_tx_episode(peer, now);
+    if (peer.tx_progress && now - *peer.tx_progress >= TX_STALL_TIMEOUT)
+        peer.closed = true;
+    return peer.closed;
+}
+
+bool Server::expire_auth(Peer& peer, Clock::time_point now) {
+    if (peer.phase != Phase::AwaitResponse || now < peer.deadline) return false;
+    failure(peer, protocol::AuthResult{4});
+    return true;
+}
+
 // Kiểm tra hạn xác thực, TX không tiến triển, receipt và UNSTOP đã bị hủy.
 // Đóng đúng kết nối lỗi theo thời gian đơn điệu, kể cả khi RX liên tục sẵn sàng.
 void Server::deadlines(Clock::time_point now) {
     for (auto& peer : peers) {
         if (peer.closed) continue;
-        update_tx_episode(peer, now);
-        if (peer.tx_progress && now - *peer.tx_progress >= TX_STALL_TIMEOUT) {
-            peer.closed = true;
-            continue;
-        }
-        if (peer.phase == Phase::AwaitResponse && now >= peer.deadline)
-            failure(peer, protocol::AuthResult{4});
+        if (expire_tx(peer, now)) continue;
+        (void)expire_auth(peer, now);
     }
     // UNSTOP đã bị STOP hủy nhưng không có phản hồi: đóng Vehicle sau deadline.
     // Không để canceled correlation chiếm chỗ vô hạn hoặc cho arm bằng kết quả muộn.

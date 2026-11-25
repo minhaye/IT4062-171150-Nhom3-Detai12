@@ -19,6 +19,7 @@ void Server::handle_frame(Peer& peer, const protocol::RawFrame& raw) {
     }
     const auto& message = std::get<protocol::Message>(decoded);
     if (peer.phase == Phase::AwaitResponse) {
+        if (expire_auth(peer, Clock::now())) return;
         const auto* response = std::get_if<protocol::AuthResponse>(&message);
         if (!response) { failure(peer, protocol::ErrorMessage{1, raw.message_type}); return; }
         const auto id = auth::decode_client_id(response->client_id_field);
@@ -37,6 +38,8 @@ void Server::handle_frame(Peer& peer, const protocol::RawFrame& raw) {
                 failure(peer, protocol::AuthResult{3}); return;
             }
         }
+        // Credential verification must not carry acceptance across the deadline.
+        if (expire_auth(peer, Clock::now())) return;
         if (!registry.attach(*id, peer.generation)) {
             failure(peer, protocol::AuthResult{3}); return;
         }
