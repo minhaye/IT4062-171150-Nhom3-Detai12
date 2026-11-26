@@ -31,6 +31,8 @@ public:
     struct ControlDecision {
         bool receipt = false; // True => Agent được gửi CONTROL_RECEIVED ngay.
         std::optional<BackendCommand> command; // Không có => không được tác động backend.
+        // A missing command can also mean latest was retained behind issued
+        // work. Only release_latest() can subsequently authorize that work.
     };
 
     // Khởi tạo SAFE_LOCKED với mức sẵn sàng backend được cung cấp.
@@ -46,6 +48,10 @@ public:
 
     // Trả quyết định receipt và lệnh backend tùy chọn; control khi khóa không được phát lại.
     ControlDecision control(const protocol::ControlState& input, TimePoint now) noexcept;
+    // Release at most one fresh retained control after issued work resolves.
+    // The caller must already have admitted its network receipt.
+    std::optional<BackendCommand> release_latest(TimePoint now) noexcept;
+    std::optional<TimePoint> control_deadline() const noexcept;
     // Áp dụng STOP hợp lệ kể cả số thứ tự cũ, nhưng không giảm mốc đã thấy.
     bool stop(const protocol::Stop& input) noexcept;
     // Trả kết quả mở khóa; thành công chỉ arm, không trực tiếp tạo chuyển động.
@@ -78,6 +84,7 @@ public:
     bool armed() const noexcept { return armed_; }
 
 private:
+    friend struct VehicleSafetyTestAccess;
     // Khóa SAFE với lý do cho trước và tăng epoch để vô hiệu hóa công việc cũ.
     void enter_safe(std::uint8_t reason) noexcept;
     // Kiểm tra số thứ tự dương mới hơn mốc đã thấy trong vòng đời hiện tại.
@@ -96,8 +103,14 @@ private:
     std::int16_t applied_throttle_ = 0;
     std::int16_t applied_steering_ = 0;
     std::uint64_t epoch_ = 1;
+    bool epoch_exhausted_ = false;
     std::optional<TimePoint> last_valid_control_;
-    std::optional<BackendCommand> pending_backend_;
+    std::optional<BackendCommand> pending_backend_; // exact issued reservation
+    struct RetainedControl {
+        BackendCommand command;
+        TimePoint received;
+    };
+    std::optional<RetainedControl> latest_backend_;
 };
 
 } // namespace vctl::vehicle

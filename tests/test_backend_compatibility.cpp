@@ -26,7 +26,7 @@ void delayed_acceptance_boundaries() {
         check(f.app().safety().last_applied_control_seq() == 0, "no early acceptance");
         now += 1ms;
         // Pre-dispatch service resolves the prior command at its due boundary.
-        // This is limited support, NOT continuous delayed-burst compatibility.
+        // Overlap itself is covered by the separate continuous-support gate.
         f.input(protocol::ControlState{3, 60, -20});
         f.expect({protocol::VehicleStatus{1, 3}, protocol::ControlReceived{3}});
         check(f.app().safety().last_applied_control_seq() == 2 && !f.app().last_fault(),
@@ -37,19 +37,22 @@ void delayed_acceptance_boundaries() {
     }
 }
 
-void delayed_burst_is_expected_failure() {
+void delayed_burst_coalesces_latest() {
     ProductionRuntime f; arm_compatibility(f); f.backend->acceptance_delay = 50ms;
     f.input(join({protocol::ControlState{2, 40, 0}, protocol::ControlState{3, 60, 0}}));
-    f.expect({protocol::ControlReceived{2}, protocol::ControlReceived{3}, protocol::VehicleStatus{0, 6}});
-    // The real logical backend also reports DeviceFault for BackendFault SAFE;
-    // last_fault may therefore describe that later causal event.
-    check(f.app().last_fault().has_value() &&
-          !f.app().safety().armed() && f.backend->submissions == 1 &&
+    f.expect({protocol::ControlReceived{2}, protocol::ControlReceived{3}});
+    check(!f.app().last_fault() &&
+          f.app().safety().armed() && f.backend->submissions == 1 &&
           f.app().safety().last_applied_control_seq() == 0,
-          "negative gate: unresolved burst faults, not successful async operation");
+          "overlapping receipts retain actual issued command without second submission");
     now += 50ms; f.idle();
-    check(!f.backend->snapshot().active_control && !f.app().safety().armed(),
-          "faulted pending command never activates later");
+    check(f.app().safety().last_applied_control_seq() == 2 &&
+          f.backend->submissions == 2 && !f.app().last_fault(),
+          "issued2 accepted truthfully before retained3 is submitted");
+    f.expect({protocol::VehicleStatus{1, 3}});
+    now += 50ms; f.idle();
+    check(f.app().safety().last_applied_control_seq() == 3 && !f.app().last_fault(),
+          "retained3 accepted on its own exact delayed transaction");
 }
 
 void pending_work_fences() {
@@ -75,8 +78,8 @@ void pending_work_fences() {
 void delayed_safe_requires_new_unstop() {
     ProductionRuntime f; f.controlled(); f.backend->safe_delay = 50ms;
     f.input(join({protocol::Stop{22, 1}, protocol::Unstop{23}}));
-    f.expect({protocol::VehicleStatus{0, 4}, protocol::VehicleStatus{0, 6}, protocol::UnstopResult{23, 1}});
-    check(!f.app().safety().armed() && f.app().last_fault().has_value(),
+    f.expect({protocol::VehicleStatus{0, 4}, protocol::UnstopResult{23, 2}});
+    check(!f.app().safety().armed() && !f.app().last_fault(),
           "delayed SAFE cannot fabricate successful arm");
     now += 50ms; f.idle(); f.idle(); f.idle();
     neutral(f.backend->snapshot(), f.backend->snapshot().last_safe_request_id);
@@ -150,12 +153,16 @@ void acceptance_due_at_watchdog_loses() {
 }
 } // namespace
 
+#ifdef VCTL_B04_FIXTURE_ONLY
+int b04_regression_entry() {
+#else
 int main() {
+#endif
     const auto baseline = fd_count();
     try {
         for (const auto& test : std::vector<std::pair<const char*, std::function<void()>>>{
             {"single delayed acceptance/deadline/aligned successor", delayed_acceptance_boundaries},
-            {"EXPECTED FAILURE: delayed burst faults without false acceptance", delayed_burst_is_expected_failure},
+            {"delayed burst accepts issued before retained latest", delayed_burst_coalesces_latest},
             {"STOP/EOF cancel pending backend work", pending_work_fences},
             {"delayed SAFE/recovery requires fresh UNSTOP", delayed_safe_requires_new_unstop},
             {"held genuine acceptance cannot authorize telemetry", held_acceptance_cannot_authorize_telemetry},

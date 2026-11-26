@@ -154,15 +154,14 @@ void missing_safe_confirmation() {
         if (variant == 2) f.backend->emit(backend::Ready{});
         const auto before = f.backend->services;
         f.input(join({protocol::Stop{22, 1}, protocol::Unstop{variant == 3 ? 22U : 23U}}));
-        f.expect({protocol::VehicleStatus{0, 4}, protocol::VehicleStatus{0, 6},
-                  protocol::UnstopResult{variant == 3 ? 22U : 23U, static_cast<std::uint8_t>(variant == 3 ? 4 : 1)}});
-        check(!f.app->safety().armed() && f.app->last_fault() == backend::FaultCode::SafeTimeout &&
-              f.backend->services - before < 30, "missing/stale SAFE: bounded fault then actual core negative");
+        f.expect({protocol::VehicleStatus{0, 4},
+                  protocol::UnstopResult{variant == 3 ? 22U : 23U, static_cast<std::uint8_t>(variant == 3 ? 4 : 2)}});
+        check(!f.app->safety().armed() && !f.app->last_fault() &&
+              f.backend->services - before < 30, "pending/stale SAFE: bounded reason-preserving core negative");
+        f.input(protocol::Unstop{24}); f.expect({protocol::UnstopResult{24, 2}});
+        f.backend->safe_event_without_snapshot = false;
         f.backend->confirm_safe = true; f.idle();
-        f.input(protocol::Unstop{24}); f.expect({protocol::UnstopResult{24, 1}});
-        check(!f.app->safety().armed(), "SafeApplied alone does not clear fault");
-        f.backend->recover_requested = true; f.idle();
-        check(!f.app->safety().armed(), "backend recovery never arms");
+        check(!f.app->safety().armed(), "confirmation never automatically replays rejected UNSTOP");
         f.input(protocol::Unstop{24}); f.expect({protocol::UnstopResult{24, 4}});
         f.input(protocol::Unstop{25}); f.expect({protocol::UnstopResult{25, 0}});
         check(f.backend->submissions == 1, "no rejected UNSTOP/control replay");
@@ -283,9 +282,19 @@ void backend_faults_and_inconsistency() {
           f.app->safety().last_applied_control_seq() == 2, "wrong live axes faults without correlation");
     Integrated superseded; superseded.online(); superseded.arm(); superseded.backend->accept_controls = false;
     superseded.input(join({protocol::ControlState{20, 10, 0}, protocol::ControlState{21, 20, 0}}));
-    superseded.expect({protocol::ControlReceived{20}, protocol::ControlReceived{21}, protocol::VehicleStatus{0, 6}});
-    check(!superseded.app->safety().armed() && superseded.backend->submissions == 1,
-          "unresolved delayed acceptance cannot hide behind a new candidate");
+    superseded.expect({protocol::ControlReceived{20}, protocol::ControlReceived{21}});
+    check(superseded.app->safety().armed() && superseded.backend->submissions == 1,
+          "unsubmitted latest does not replace the issued identity");
+    superseded.backend->accept(superseded.backend->commands[0]); superseded.idle();
+    superseded.expect({protocol::VehicleStatus{1, 3}});
+    check(superseded.app->safety().last_applied_control_seq() == 20 &&
+          superseded.backend->submissions == 2, "actual issued acceptance promotes retained latest once");
+    auto unissued = superseded.backend->commands[1]; ++unissued.sequence;
+    superseded.backend->accept(unissued); superseded.idle();
+    superseded.expect({protocol::VehicleStatus{0, 6}});
+    check(!superseded.app->safety().armed() &&
+          superseded.app->safety().last_applied_control_seq() == 20,
+          "unissued token remains a fault, not a relaxed acceptance");
 }
 
 void stale_active_and_readiness_failures() {

@@ -47,10 +47,12 @@ public:
     std::size_t queued_events() const noexcept { return count_; }
 
 private:
+    friend struct AgentApplicationTestAccess;
     void request_safe(backend::SafeCause cause, TimePoint now) noexcept;
     void fault(backend::FaultCode code, TimePoint now) noexcept;
     void tick(TimePoint now) noexcept;
     void turn() noexcept;
+    void submit(const VehicleSafety::BackendCommand& command, TimePoint now) noexcept;
     void event(const backend::Event& event, TimePoint now) noexcept;
     bool confirmed_neutral() const noexcept;
     bool coherent_snapshot() const noexcept;
@@ -62,7 +64,6 @@ private:
     VehicleSafety safety_{false};
     std::optional<VehicleSafety::BackendCommand> candidate_;
     std::optional<VehicleSafety::BackendCommand> active_;
-    std::optional<TimePoint> freshness_deadline_;
     std::optional<TimePoint> telemetry_deadline_;
     std::optional<protocol::Telemetry> telemetry_;
     TelemetrySequence telemetry_sequence_;
@@ -75,5 +76,6 @@ private:
     std::uint64_t fence_ = 0, confirmed_fence_ = 0, retired_epoch_ = 0;
     bool authenticated_ = false, ready_ = false, faulted_ = false, failed_ = false;
     bool shutting_down_ = false, shutdown_ = false;
+    bool fault_safe_pending_ = false;
 };
 } // namespace vctl::vehicle

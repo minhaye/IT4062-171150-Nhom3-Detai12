@@ -33,6 +33,7 @@ CONTROLLER_TEST_BINS := build/tests/test_controller
 .PHONY: controller test-controller
 .PHONY: test-b02
 .PHONY: test-backend-compatibility
+.PHONY: test-hw01-async
 
 help:
 	@printf '%s\n' 'IT4062 Topic 12 - M1/M2 core and M3 routing prototype' \
@@ -43,6 +44,7 @@ help:
 	  'make test-controller Run Controller unit regressions' \
 	  'make test-simulated-backend Run production backend and deterministic Agent integration tests' \
 	  'make test-backend-compatibility Run deterministic backend contract/negative scheduling tests' \
+	  'make test-hw01-async Run bounded asynchronous Agent safety regressions (test backend only)' \
 	  'make test-vehicle-simulated-real Run actual production Agent + Server, mock Controller' \
 	  'make test-vehicle-runtime Run deterministic runtime/telemetry and production CLI checks' \
 	  'make test-vehicle-runtime-real Run real Server/runtime + TEST-ONLY Fake Backend smoke' \
@@ -86,6 +88,7 @@ all: build/tests/test_simulated_backend
 all: controller $(CONTROLLER_TEST_BINS)
 all: build/tests/test_b02_boundaries build/tests/test_b02_conformance
 all: build/tests/test_backend_compatibility
+all: build/tests/test_hw01_async
 
 controller: build/bin/vctl-controller
 
@@ -126,6 +129,14 @@ build/tests/test_backend_compatibility: tests/test_backend_compatibility.cpp tes
 
 test-backend-compatibility: build/tests/test_backend_compatibility
 	@./build/tests/test_backend_compatibility
+
+# HW01-B uses actual production components and maintained B04 linker seams.
+build/tests/test_hw01_async: tests/test_hw01_async.cpp tests/asynchronous_vehicle_backend.hpp tests/vehicle_safety_test_access.hpp tests/test_backend_compatibility.cpp tests/test_simulated_backend.cpp tests/test_vehicle_network.cpp $(SIMULATED_BACKEND) src/backends/simulated_backend.hpp $(AGENT_RUNTIME) $(AGENT_HEADERS) $(COMMON) $(wildcard include/vctl/*.hpp)
+	@mkdir -p build/tests
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_hw01_async.cpp $(SIMULATED_BACKEND) $(AGENT_RUNTIME) $(COMMON) -o $@ -Wl,--wrap=connect,--wrap=getsockopt,--wrap=poll,--wrap=send,--wrap=recv,--wrap=_ZNSt6chrono3_V212steady_clock3nowEv -lcrypto
+
+test-hw01-async: build/tests/test_hw01_async
+	@./build/tests/test_hw01_async
 
 test-vehicle-simulated-real: server vehicle
 	@python3 tests/test_vehicle_simulated_real.py build/bin/vctl-server build/bin/vctl-vehicle-agent
@@ -308,6 +319,7 @@ test: test-simulated-backend test-vehicle-simulated-real
 test: test-controller
 test: test-b02
 test: test-backend-compatibility
+test: test-hw01-async
 
 clean:
 	@rm -rf build/
