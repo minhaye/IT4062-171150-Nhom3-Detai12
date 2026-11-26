@@ -32,6 +32,7 @@ CONTROLLER_TEST_BINS := build/tests/test_controller
 .PHONY: test-simulated-backend test-vehicle-simulated-real
 .PHONY: controller test-controller
 .PHONY: test-b02
+.PHONY: test-backend-compatibility
 
 help:
 	@printf '%s\n' 'IT4062 Topic 12 - M1/M2 core and M3 routing prototype' \
@@ -41,6 +42,7 @@ help:
 	  'make controller     Build production Controller CLI (I-05E)' \
 	  'make test-controller Run Controller unit regressions' \
 	  'make test-simulated-backend Run production backend and deterministic Agent integration tests' \
+	  'make test-backend-compatibility Run deterministic backend contract/negative scheduling tests' \
 	  'make test-vehicle-simulated-real Run actual production Agent + Server, mock Controller' \
 	  'make test-vehicle-runtime Run deterministic runtime/telemetry and production CLI checks' \
 	  'make test-vehicle-runtime-real Run real Server/runtime + TEST-ONLY Fake Backend smoke' \
@@ -83,6 +85,7 @@ all: vehicle vehicle-runtime-harness build/tests/test_vehicle_runtime
 all: build/tests/test_simulated_backend
 all: controller $(CONTROLLER_TEST_BINS)
 all: build/tests/test_b02_boundaries build/tests/test_b02_conformance
+all: build/tests/test_backend_compatibility
 
 controller: build/bin/vctl-controller
 
@@ -115,6 +118,14 @@ build/tests/test_simulated_backend: tests/test_simulated_backend.cpp tests/test_
 
 test-simulated-backend: build/tests/test_simulated_backend
 	@./build/tests/test_simulated_backend
+
+# B04 deterministic contract injections, no external physics dependency.
+build/tests/test_backend_compatibility: tests/test_backend_compatibility.cpp tests/test_simulated_backend.cpp tests/test_vehicle_network.cpp $(SIMULATED_BACKEND) src/backends/simulated_backend.hpp $(AGENT_RUNTIME) $(AGENT_HEADERS) $(COMMON) $(wildcard include/vctl/*.hpp)
+	@mkdir -p build/tests
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_backend_compatibility.cpp $(SIMULATED_BACKEND) $(AGENT_RUNTIME) $(COMMON) -o $@ -Wl,--wrap=connect,--wrap=getsockopt,--wrap=poll,--wrap=send,--wrap=recv,--wrap=_ZNSt6chrono3_V212steady_clock3nowEv -lcrypto
+
+test-backend-compatibility: build/tests/test_backend_compatibility
+	@./build/tests/test_backend_compatibility
 
 test-vehicle-simulated-real: server vehicle
 	@python3 tests/test_vehicle_simulated_real.py build/bin/vctl-server build/bin/vctl-vehicle-agent
@@ -296,6 +307,7 @@ test: test-vehicle-runtime test-vehicle-runtime-real
 test: test-simulated-backend test-vehicle-simulated-real
 test: test-controller
 test: test-b02
+test: test-backend-compatibility
 
 clean:
 	@rm -rf build/
