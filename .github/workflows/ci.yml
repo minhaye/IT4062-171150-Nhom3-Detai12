@@ -23,14 +23,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y g++ make python3 libssl-dev
       - name: API declaration check
-        run: make api-check
+        run: make CXXFLAGS='-std=c++17 -Wall -Wextra -Wpedantic -Werror -O0 -g' check-toolchain api-check
       - name: Build with warnings as errors
         run: make CXXFLAGS='-std=c++17 -Wall -Wextra -Wpedantic -Werror -O0 -g' all
       - name: Stable unit and TCP regression tests
         run: |
-          make CXXFLAGS='-std=c++17 -Wall -Wextra -Wpedantic -Werror -O0 -g' \
-            test-protocol test-server test-auth test-m3 test-routing \
-            test-routing-mocks test-vehicle-safety
+          mkdir -p /tmp/opencode
+          make CXXFLAGS='-std=c++17 -Wall -Wextra -Wpedantic -Werror -O0 -g' test
       - name: Note on exploratory checks
         run: echo 'Scheduling-sensitive backpressure stress test is NOT a required CI gate.'
 

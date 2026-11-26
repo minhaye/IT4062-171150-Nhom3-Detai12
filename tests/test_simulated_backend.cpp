@@ -164,22 +164,41 @@ void fault_recovery_and_overflow() {
 }
 
 // Test-only delivery impairment, forwarding ALL logical work to the production
-// implementation. It changes only event delivery to exercise the Agent gate.
+// implementation. Optional B04 scheduling injections default to no impairment.
 class ImpairedDelivery final : public backend::VehicleHardwareInterface {
 public:
     SimulatedBackend real;
     bool suppress_safe = false, stale_safe = false;
     bool hold_accepted = false, release_on_safe = false;
     std::optional<backend::Event> withheld;
+    // TEST ONLY: no physics or asynchronous adapter implementation.
+    std::chrono::milliseconds acceptance_delay{0}, safe_delay{0}, service_cost{0};
+    std::optional<backend::TimePoint> accept_at, safe_at;
+    unsigned submissions = 0, services = 0, shutdowns = 0;
     void initialize(backend::TimePoint t) noexcept override { real.initialize(t); }
-    backend::SubmitResult submit_control(const backend::Command& c, backend::TimePoint t) noexcept override { return real.submit_control(c, t); }
+    backend::SubmitResult submit_control(const backend::Command& c, backend::TimePoint t) noexcept override {
+        const auto result = real.submit_control(c, t);
+        if (result == backend::SubmitResult::Queued) {
+            ++submissions;
+            if (!accept_at) accept_at = t + acceptance_delay;
+        }
+        return result;
+    }
     void request_safe(backend::SafeRequest r, backend::TimePoint t) noexcept override {
         real.request_safe(r, t);
+        accept_at.reset();
+        safe_at = t + safe_delay;
         // Release only AFTER dispatch has requested SAFE. Releasing before step()
         // would correctly deliver in its pre-I/O service turn, before STOP exists.
         if (release_on_safe) { hold_accepted = false; release_on_safe = false; }
     }
-    void service(backend::TimePoint t) noexcept override { real.service(t); }
+    void service(backend::TimePoint t) noexcept override {
+        ++services;
+        now += service_cost; // deterministic callback cost, not CPU measurement
+        if ((safe_at && t < *safe_at) || (accept_at && t < *accept_at)) return;
+        real.service(t);
+        safe_at.reset(); accept_at.reset();
+    }
     std::optional<backend::Event> take_event() noexcept override {
         if (withheld && !hold_accepted) {
             const auto e = withheld; withheld.reset(); return e;
@@ -195,8 +214,17 @@ public:
         return e;
     }
     backend::Snapshot snapshot() const noexcept override { return real.snapshot(); }
-    std::optional<backend::TimePoint> next_deadline() const noexcept override { return real.next_deadline(); }
-    void shutdown(backend::TimePoint t) noexcept override { real.shutdown(t); }
+    std::optional<backend::TimePoint> next_deadline() const noexcept override {
+        auto deadline = real.next_deadline();
+        if (deadline && safe_at && *deadline < *safe_at) deadline = safe_at;
+        if (deadline && accept_at && *deadline < *accept_at) deadline = accept_at;
+        return deadline;
+    }
+    void shutdown(backend::TimePoint t) noexcept override {
+        ++shutdowns;
+        real.shutdown(t);
+        withheld.reset(); accept_at.reset(); safe_at.reset();
+    }
 };
 
 struct ProductionRuntime : Fixture {
@@ -219,7 +247,14 @@ struct ProductionRuntime : Fixture {
     void idle() { ready = 0; runtime->step(0); ready.reset(); }
     void expect(const std::vector<protocol::Message>& messages) {
         for (unsigned i = 0; i < 8; ++i) { ready = POLLOUT; runtime->step(0); ready.reset(); }
-        check(drain() == join(messages), "production runtime exact required/telemetry stream");
+        const auto actual = drain(), expected = join(messages);
+        if (actual != expected) {
+            std::string detail = "production runtime exact required/telemetry stream; expected:";
+            for (const auto byte : expected) detail += " " + std::to_string(byte);
+            detail += "; actual:";
+            for (const auto byte : actual) detail += " " + std::to_string(byte);
+            throw std::runtime_error(detail);
+        }
     }
     void activate() {
         check(runtime->start(), "production injected runtime starts");
@@ -323,7 +358,11 @@ void application_timeout_loss_recovery_shutdown() {
 }
 }
 
+#ifdef VCTL_BACKEND_FIXTURE_ONLY
+int i03d_backend_regression_entry() {
+#else
 int main() {
+#endif
     try {
         for (const auto& test : std::vector<std::pair<const char*, std::function<void()>>>{
              {"initial unknown, startup SAFE-before-Ready, defensive eligibility", initialization_and_validation},
