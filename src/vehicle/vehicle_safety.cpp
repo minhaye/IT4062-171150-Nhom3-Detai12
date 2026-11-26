@@ -1,4 +1,5 @@
 #include "vehicle/vehicle_safety.hpp"
+#include <limits>
 
 namespace vctl::vehicle {
 namespace {
@@ -21,12 +22,19 @@ VehicleSafety::VehicleSafety(bool backend_ready) noexcept : backend_ready_(backe
 // Xóa lệnh chờ, dừng theo dõi độ mới và đưa ga/góc lái áp dụng về 0.
 void VehicleSafety::enter_safe(std::uint8_t reason) noexcept {
     // Mọi SAFE transition vô hiệu hóa backend work của episode trước.
-    ++epoch_;
+    if (epoch_ == std::numeric_limits<std::uint64_t>::max()) {
+        epoch_exhausted_ = true;
+        backend_fault_ = true;
+        reason = BACKEND_FAULT_REASON;
+    } else {
+        ++epoch_;
+    }
     armed_ = false;
     controlled_ = false;
     freshness_active_ = false;
     last_valid_control_.reset();
     pending_backend_.reset();
+    latest_backend_.reset();
     applied_throttle_ = 0;
     applied_steering_ = 0;
     safe_reason_ = reason;
@@ -84,15 +92,37 @@ VehicleSafety::ControlDecision VehicleSafety::control(
     // Receipt xác nhận nhận và kiểm tra hợp lệ, KHÔNG xác nhận backend đã áp dụng.
     ControlDecision decision;
     decision.receipt = true;
-    last_valid_control_ = now;
-    if (!armed_ || backend_fault_ || input.control_seq <= armed_after_seq_) {
+    if (!armed_ || backend_fault_ || epoch_exhausted_ || input.control_seq <= armed_after_seq_) {
         return decision;
     }
+    last_valid_control_ = now;
     freshness_active_ = true;
-    pending_backend_ = BackendCommand{input.control_seq, input.throttle,
-                                      input.steering, epoch_};
-    decision.command = pending_backend_;
+    const BackendCommand command{input.control_seq, input.throttle, input.steering, epoch_};
+    if (pending_backend_) {
+        latest_backend_ = RetainedControl{command, now};
+    } else {
+        latest_backend_.reset();
+        pending_backend_ = command;
+        decision.command = command;
+    }
     return decision;
+}
+
+std::optional<VehicleSafety::TimePoint> VehicleSafety::control_deadline() const noexcept {
+    if (!freshness_active_ || !last_valid_control_) return std::nullopt;
+    return *last_valid_control_ + CONTROL_TIMEOUT;
+}
+
+std::optional<VehicleSafety::BackendCommand> VehicleSafety::release_latest(TimePoint now) noexcept {
+    tick(now);
+    if (pending_backend_ || !latest_backend_) return std::nullopt;
+    const auto retained = *latest_backend_;
+    latest_backend_.reset();
+    if (!peer_active_ || !armed_ || backend_fault_ || epoch_exhausted_ ||
+        retained.command.epoch != epoch_ || retained.command.sequence <= armed_after_seq_ ||
+        now - retained.received >= CONTROL_TIMEOUT) return std::nullopt;
+    pending_backend_ = retained.command;
+    return pending_backend_;
 }
 
 // Khóa SAFE với STOP hợp lệ, kể cả số thứ tự cũ; không giảm mốc đã thấy.
@@ -117,7 +147,7 @@ VehicleSafety::ArmResult VehicleSafety::unstop(const protocol::Unstop& input,
     if (!valid_new_sequence(input.command_seq)) return ArmResult::StaleSequence;
     if (!peer_active_) return ArmResult::NotReady;
     highest_command_seq_ = input.command_seq;
-    if (backend_fault_) return ArmResult::BackendFault;
+    if (backend_fault_ || epoch_exhausted_) return ArmResult::BackendFault;
     if (!backend_ready_) return ArmResult::NotReady;
     if (armed_) return ArmResult::InvalidState;
 
@@ -126,6 +156,7 @@ VehicleSafety::ArmResult VehicleSafety::unstop(const protocol::Unstop& input,
     controlled_ = false;
     armed_after_seq_ = input.command_seq;
     pending_backend_.reset();
+    latest_backend_.reset();
     freshness_active_ = false;
     last_valid_control_.reset();
     return ArmResult::Ok;
@@ -160,13 +191,20 @@ void VehicleSafety::backend_fault() noexcept {
 // Xóa cờ lỗi backend nhưng giữ khóa và lý do SAFE, không tự khôi phục chuyển động.
 void VehicleSafety::backend_recovered() noexcept {
     // Hết lỗi backend KHÔNG tự arm hoặc replay lệnh điều khiển cũ.
-    backend_fault_ = false;
+    if (!epoch_exhausted_) backend_fault_ = false;
 }
 
 // Cập nhật mức sẵn sàng backend; mất sẵn sàng buộc SAFE, sẵn sàng không tự arm.
 void VehicleSafety::set_backend_ready(bool ready) noexcept {
     backend_ready_ = ready;
-    if (!ready) enter_safe(backend_fault_ ? BACKEND_FAULT_REASON : WAITING_FOR_CONTROL);
+    if (!ready) {
+        const auto reason = backend_fault_ || safe_reason_ == BACKEND_FAULT_REASON
+            ? BACKEND_FAULT_REASON
+            : (safe_reason_ == EXPLICIT_STOP || safe_reason_ == CONTROL_TIMEOUT_REASON
+                ? safe_reason_ : WAITING_FOR_CONTROL);
+        if (armed_) enter_safe(reason);
+        else safe_reason_ = reason;
+    }
 }
 
 // Khóa SAFE khi control của đợt đang hoạt động cũ ít nhất 250 ms.

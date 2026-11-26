@@ -87,12 +87,15 @@ int main() {
     assert(safety.backend_accepted(19, after_recovery.command->epoch, start + 742ms));
     assert(safety.status().reason == 3);
 
-    // Backend ACK của snapshot đã bị snapshot mới thay thế không được apply.
+    // A newer unsubmitted control must not overwrite the actually issued token.
     const auto old = safety.control(ControlState{20, 10, 0}, start + 750ms);
     const auto newest = safety.control(ControlState{21, 20, 0}, start + 751ms);
-    assert(old.command && newest.command);
-    assert(!safety.backend_accepted(20, old.command->epoch, start + 752ms));
-    assert(safety.backend_accepted(21, newest.command->epoch, start + 752ms));
+    assert(old.command && newest.receipt && !newest.command);
+    assert(!safety.backend_accepted(21, old.command->epoch, start + 752ms));
+    assert(safety.backend_accepted(20, old.command->epoch, start + 752ms));
+    const auto promoted = safety.release_latest(start + 752ms);
+    assert(promoted && promoted->sequence == 21);
+    assert(safety.backend_accepted(21, promoted->epoch, start + 752ms));
     assert(safety.last_applied_control_seq() == 21);
 
     // OFFLINE/TCP error phải SAFE ngay, không phụ thuộc timeout.
@@ -100,7 +103,7 @@ int main() {
     assert(!safety.armed() && !safety.peer_active());
     assert(safety.status().control_mode == 0);
     assert(safety.applied_throttle() == 0);
-    assert(!safety.backend_accepted(21, newest.command->epoch, start + 755ms));
+    assert(!safety.backend_accepted(21, promoted->epoch, start + 755ms));
 
     // Controller mới sau OFFLINE được dùng seq=1; không so với watermark cũ.
     safety.peer_online();

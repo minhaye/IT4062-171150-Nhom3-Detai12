@@ -310,9 +310,12 @@ void application_safe_gate() {
         ProductionRuntime negative; negative.controlled();
         negative.backend->suppress_safe = !stale; negative.backend->stale_safe = stale;
         negative.input(join({protocol::Stop{22, 1}, protocol::Unstop{23}}));
-        negative.expect({protocol::VehicleStatus{0, 4}, protocol::VehicleStatus{0, 6}, protocol::UnstopResult{23, 1}});
+        negative.expect({protocol::VehicleStatus{0, 4}, protocol::UnstopResult{23, 2}});
         check(!negative.app().safety().armed() && negative.app().safety().last_applied_control_seq() == 21,
               "missing/outdated SafeApplied cannot arm even with production neutral snapshot");
+        now += 100ms; negative.idle();
+        check(!negative.app().healthy() && !negative.app().telemetry(),
+              "missing/outdated SAFE confirmation still retires at required sample");
         negative.backend->suppress_safe = negative.backend->stale_safe = false;
     }
 }

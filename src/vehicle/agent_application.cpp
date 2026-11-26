@@ -48,14 +48,15 @@ void AgentApplication::finish_shutdown() noexcept {
 void AgentApplication::request_safe(backend::SafeCause cause, TimePoint now) noexcept {
     if (candidate_) retired_epoch_ = std::max(retired_epoch_, candidate_->epoch);
     if (active_) retired_epoch_ = std::max(retired_epoch_, active_->epoch);
-    candidate_.reset(); active_.reset(); freshness_deadline_.reset();
+    candidate_.reset(); active_.reset();
+    safety_.set_backend_ready(false); // arming gate, not backend health
     telemetry_.reset();
     confirmed_fence_ = 0;
     if (fence_ == std::numeric_limits<std::uint64_t>::max()) {
         // Never wrap a fence; inhibit further network/application work.
         failed_ = true;
         safety_.backend_fault();
-        backend_->shutdown(now);
+        finish_shutdown();
         return;
     }
     backend_->request_safe({++fence_, cause}, now);
@@ -66,7 +67,12 @@ void AgentApplication::fault(backend::FaultCode code, TimePoint now) noexcept {
     faulted_ = true; ready_ = false;
     safety_.backend_fault();
     safety_.set_backend_ready(false); // fault first preserves BACKEND_FAULT reason
-    request_safe(backend::SafeCause::BackendFault, now);
+    // Keep the first unresolved fault attempt; repeated notifications must not
+    // perpetually allocate a new fence or postpone backend SAFE progress.
+    if (confirmed_fence_ == fence_ || !fault_safe_pending_) {
+        fault_safe_pending_ = true;
+        request_safe(backend::SafeCause::BackendFault, now);
+    }
     status();
 }
 
@@ -110,7 +116,8 @@ void AgentApplication::check_time() noexcept { tick(Clock::now()); }
 
 std::optional<AgentApplication::TimePoint> AgentApplication::next_deadline() const noexcept {
     auto next = backend_->next_deadline();
-    if (freshness_deadline_ && (!next || *freshness_deadline_ < *next)) next = freshness_deadline_;
+    const auto freshness = safety_.control_deadline();
+    if (freshness && (!next || *freshness < *next)) next = freshness;
     if (telemetry_deadline_ && (!next || *telemetry_deadline_ < *next)) next = telemetry_deadline_;
     return next;
 }
@@ -182,6 +189,7 @@ void AgentApplication::event(const backend::Event& value, TimePoint now) noexcep
     } else if (std::holds_alternative<backend::Recovered>(value)) {
         if (confirmed_neutral()) {
             faulted_ = false; ready_ = true;
+            fault_safe_pending_ = false;
             safety_.backend_recovered(); safety_.set_backend_ready(true);
         }
     } else if (const auto* accepted = std::get_if<backend::Accepted>(&value)) {
@@ -228,15 +236,36 @@ void AgentApplication::turn() noexcept {
     }
     tick(Clock::now());
     const auto snapshot = backend_->snapshot();
-    if (ready_ && !faulted_ && (!snapshot.ready || snapshot.faulted || !snapshot.applied_known))
+    const bool owned_pending = candidate_.has_value() || confirmed_fence_ != fence_;
+    if (!coherent_snapshot()) telemetry_.reset();
+    if (ready_ && !faulted_ && (!snapshot.ready || snapshot.faulted ||
+        (!snapshot.applied_known && !owned_pending)))
         fault(backend::FaultCode::DeviceFault, Clock::now());
+    if (ready_ && !faulted_ && confirmed_neutral()) safety_.set_backend_ready(true);
+    // Never release ordinary work while knowledge is unresolved. Processing and
+    // submission remain bounded: one promotion, no service/ACK-wait loop here.
+    if (!candidate_ && !failed_ && !shutting_down_ && ready_ && !faulted_ &&
+        coherent_snapshot()) {
+        const auto promotion_time = Clock::now();
+        tick(promotion_time); // propagate newly crossed expiry before core release
+        if (const auto command = safety_.release_latest(promotion_time))
+            submit(*command, promotion_time);
+    }
+    tick(Clock::now()); // callbacks cannot be preempted; enforce expiry on return
     status();
+}
+
+void AgentApplication::submit(const VehicleSafety::BackendCommand& command, TimePoint now) noexcept {
+    candidate_ = command;
+    if (backend_->submit_control(command, now) != backend::SubmitResult::Queued)
+        fault(backend::FaultCode::InconsistentAcceptance, now);
 }
 
 void AgentApplication::service() noexcept {
     if (shutdown_) return;
     turn();
     if (!shutting_down_) sample_telemetry();
+    tick(Clock::now()); // sampling/snapshot callbacks can also cross freshness
 }
 
 void AgentApplication::network_event(const NetworkEvent& value) noexcept {
@@ -290,15 +319,7 @@ bool AgentApplication::dispatch(const protocol::Message& message) noexcept {
         // Required receipt admission precedes any submit/service/acceptance.
         if (!enqueue(protocol::ControlReceived{control->control_seq})) return false;
         if (decision.command) {
-            if (candidate_) {
-                fault(backend::FaultCode::InconsistentAcceptance, now);
-            } else {
-                candidate_ = decision.command;
-                freshness_deadline_ = now + VehicleSafety::CONTROL_TIMEOUT;
-                const auto submitted = backend_->submit_control(*candidate_, now);
-                if (submitted != backend::SubmitResult::Queued)
-                    fault(backend::FaultCode::InconsistentAcceptance, now);
-            }
+            submit(*decision.command, now);
         }
         turn(); // mandatory bounded per-frame progress, even within one feed()
         return !failed_;
@@ -307,8 +328,8 @@ bool AgentApplication::dispatch(const protocol::Message& message) noexcept {
         if (unstop->command_seq == 0) return false;
         // Gate only a possible new arm transition; core owns all sequence/result
         // decisions. Initial unready and already-armed negatives stay unchanged.
-        if (!safety_.armed() && ready_ && !faulted_ && !confirmed_neutral())
-            fault(backend::FaultCode::SafeTimeout, now);
+        if (!safety_.armed())
+            safety_.set_backend_ready(ready_ && !faulted_ && confirmed_neutral());
         const auto result = safety_.unstop(*unstop, now); // exactly once
         if (!enqueue(protocol::UnstopResult{unstop->command_seq, static_cast<std::uint8_t>(result)}))
             return false;
