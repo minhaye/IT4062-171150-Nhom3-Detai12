@@ -260,6 +260,7 @@ int main(int argc, char* argv[]) {
 
     vctl::controller::ControllerPublicationSchedule publication;
     bool running = true;
+    bool stdin_active = true;
     auto queue_frame = [&](const vctl::protocol::Message& message) {
         if (!tx.enqueue(message)) {
             std::cerr << "[TX] Cannot retain required frame; closing session. STOP delivery is unconfirmed.\n";
@@ -324,8 +325,8 @@ int main(int argc, char* argv[]) {
 
         // 3. Chuẩn bị sự kiện poll
         struct pollfd pfds[2];
-        pfds[0].fd = STDIN_FILENO;
-        pfds[0].events = POLLIN;
+        pfds[0].fd = stdin_active ? STDIN_FILENO : -1;
+        pfds[0].events = stdin_active ? POLLIN : 0;
         pfds[0].revents = 0;
 
         pfds[1].fd = sock.get();
@@ -349,7 +350,7 @@ int main(int argc, char* argv[]) {
         if (!service_timeouts(loop_now)) break;
 
         // 4. Đọc bàn phím người dùng (STDIN)
-        if (pfds[0].revents & POLLIN) {
+        if (stdin_active && (pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
             char buf[256];
             ssize_t n = ::read(STDIN_FILENO, buf, sizeof(buf));
             if (n > 0) {
@@ -417,6 +418,16 @@ int main(int argc, char* argv[]) {
                     }, cmd);
                     if (!service_sequence_exhaustion()) break;
                 }
+            } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                // Nhận EOF (Ctrl+D hoặc đóng pipe) hoặc lỗi không hồi phục:
+                // Ngừng theo dõi STDIN ngay lập tức để tránh busy-loop 100% CPU.
+                stdin_active = false;
+                std::cout << "\n[STDIN] Đầu vào đã đóng (EOF). Dừng nhận lệnh và kết thúc phiên an toàn.\n";
+                auto stop_msg = state_machine.handle_user_stop(loop_now);
+                if (stop_msg.has_value()) {
+                    queue_frame(*stop_msg);
+                }
+                running = false;
             }
         }
         if (!running) break;
