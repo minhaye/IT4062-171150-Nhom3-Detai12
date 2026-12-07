@@ -31,6 +31,7 @@ CONTROLLER_TEST_BINS := build/tests/test_controller
 .PHONY: vehicle vehicle-runtime-harness test-vehicle-runtime test-vehicle-runtime-real
 .PHONY: test-simulated-backend test-vehicle-simulated-real
 .PHONY: controller test-controller
+.PHONY: test-physics-2d
 .PHONY: test-b02
 .PHONY: test-backend-compatibility
 .PHONY: test-hw01-async
@@ -107,6 +108,13 @@ build/tests/controller_i05e_cli_fixture: tests/controller_i05e_cli_fixture.cpp t
 
 test-controller: $(CONTROLLER_TEST_BINS)
 	@./build/tests/test_controller
+
+build/tests/test_physics_2d: tests/test_physics_2d.cpp src/backends/physics_2d_model.cpp src/backends/physics_2d_model.hpp $(COMMON)
+	@mkdir -p build/tests
+	$(CXX) $(CPPFLAGS) -I. $(CXXFLAGS) $(LDFLAGS) tests/test_physics_2d.cpp src/backends/physics_2d_model.cpp $(COMMON) -o $@ $(LDLIBS)
+
+test-physics-2d: build/tests/test_physics_2d
+	@./build/tests/test_physics_2d
 
 vehicle: build/bin/vctl-vehicle-agent
 vehicle-runtime-harness: build/tests/vehicle-runtime-harness
