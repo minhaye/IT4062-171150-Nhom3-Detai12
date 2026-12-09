@@ -1,6 +1,6 @@
 # I-05C — UNSTOP result timeout closes the Controller session
 
-Non-authoritative handoff for ChatGPT review. **Dev1 authorized isolated
+Historical engineering note. **Dev1 authorized isolated
 Controller compatibility work. Dev2 remains primary Controller owner; no Dev2
 approval/adoption is asserted or obtained. Controller remains NOT E2E READY.**
 No commit, push, PR or merge was performed in I-05C. Existing contracts remain
@@ -17,11 +17,9 @@ authoritative; historical I-05A/I-05B handoffs describe their earlier snapshots.
 - Live `origin/main`: `21be6d089d84a2155ccc1aaf6b03292790ec71fe`.
 - Live Dev2 `feature/controller-cli`:
   `3c869b1c6ba96fdbcdfee8b9b2c37d6a06a03cb3`.
-- Original Dev1 checkout `/home/minh/IT4062/project`, branch
-  `feature/simulated-backend-minimal`, HEAD
-  `fde3fc0815b59c67aa6c4342ccab7060326bcb01`, clean.
-- New isolated worktree `/home/minh/IT4062/i05c-controller-worktree`, branch
-  `feature/controller-i05c-unstop-timeout`, created at the exact I-05B SHA.
+- The original `feature/simulated-backend-minimal` checkout was clean at
+  `fde3fc0815b59c67aa6c4342ccab7060326bcb01`.
+- `feature/controller-i05c-unstop-timeout` was created in isolation at the exact I-05B SHA.
 - No original checkout, I-05A/I-05B worktree or original branch was edited. No
   fetch/ref refresh, reset, stash, rebase, merge or previous-task commit occurred.
 
@@ -146,9 +144,7 @@ response bytes. No actual Vehicle, backend or motor commands are involved.
 
 ## Export / review
 
-ZIP: `/home/minh/IT4062/host-file/IT4062-I-05C.zip`, containing `report.md`,
-`changes.patch`, `git-status.txt`, this handoff, `evidence/`, `SHA256SUMS.txt`.
-Patch is **I-05C only**, relative to exact committed I-05B SHA above, including
+The historical patch is **I-05C only**, relative to exact committed I-05B SHA above, including
 both new files; it excludes already committed I-05A/I-05B diffs. Export validation
 records whitespace check, exact-base patch check/application/content comparison,
 original-worktree/ref checks, ZIP CRC and member SHA256 checks. No build binaries,

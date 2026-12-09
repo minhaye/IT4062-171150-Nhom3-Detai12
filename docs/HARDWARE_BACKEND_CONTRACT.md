@@ -1,6 +1,6 @@
 # Hardware backend contract — I-02 review proposal
 
-**Status: PROPOSED SHARED INTERFACE; BOTH OWNERS' APPROVAL REQUIRED.** Base:
+**Original I-02 status: PROPOSED SHARED INTERFACE; BOTH OWNERS' APPROVAL REQUIRED.** Base:
 `b250fc0a880f27b655855b0a95718aa856d3220c`. No header or backend implementation
 is added. Read the [Agent specification](VEHICLE_AGENT_SPEC.md), locked
 [VCTL v0.4 §18](PROTOCOL_SPEC_v0.4.md), [shared API contract §4](SHARED_API_CONTRACT.md)
@@ -18,6 +18,13 @@ public shared APIs, component ownership or the approved technical architecture.
 It authorizes no backend implementation/interface or VehicleSafety integration.
 The proposal status, R1–R4 decisions and unchecked §8 approval gates below remain
 unchanged; network/auth test results cannot establish backend or full E2E readiness.
+
+**Current navigation:** The existing internal interface is declared in
+[`vehicle_hardware_interface.hpp`](../src/backends/vehicle_hardware_interface.hpp).
+I-03B–D below record scoped implementation; use the [workflow](DEV_WORKFLOW.md#current-baseline-and-commands)
+and [HW01](HW01_ASYNC_CANDIDATE.md) for the logical Agent and async readiness.
+The [B05 adapter proposal](B05_IMPLEMENTATION_CONTRACTS.md#physics-and-agent-composition--r04)
+does not amend this interface. Allocation is tracked in the [responsibility register](DEVELOPMENT_ROADMAP.md#responsibility-register).
 
 ### I-03B scoped interface implementation
 
@@ -653,7 +660,7 @@ gate. No backend may derive epoch from status or make Server own it.
       without overwriting meaningful reason; no hidden arm/sequence machine.
 - [ ] Both approve simulator unknown-snapshot fail-closed behavior and keep
       delayed physical ACK/SAFE/unknown-state telemetry/serial issues deferred.
-- [ ] ChatGPT reviews contract-to-source consistency and unresolved limitations.
+- [ ] Review contract-to-source consistency and unresolved limitations independently.
 - [ ] No public header/code edit until approval; any future core/protocol change
       has its own authorized reviewed task.
 - [ ] Later tests A1–A12 and deterministic O1–O5 in Agent spec assigned;

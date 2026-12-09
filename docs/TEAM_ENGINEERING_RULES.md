@@ -4,11 +4,7 @@
 
 ## 1. Ownership and coordination
 
-| Area | Lead | Required coordination |
-|---|---|---|
-| `src/server/`, networking core and tests, `src/vehicle/`, Raspberry Pi/ESP32/physical backend | Member 1 | Member 2 reviews shared behavior/interface changes |
-| `src/controller/`, simulated backend, visualizer | Member 2 | Member 1 reviews wire/interface/safety dependencies |
-| `include/vctl/*.hpp`, VCTL protocol/specs, API contracts, shared Makefile, integration, architecture decisions | Joint | Both must approve deliberate contract changes |
+See the [responsibility register](DEVELOPMENT_ROADMAP.md#responsibility-register) for the current authority and proposed implementation, academic defense, and review/integration allocation. No ownership transfer is effective without Dev2's explicit agreement and owner coordination. Shared boundaries and deliberate contract changes require both owners' review.
 
 Tests may simulate the other member's components with mocks, but mocks are not product implementations and must be labeled accordingly. No agent may infer ownership from the author of a file.
 
@@ -61,3 +57,15 @@ In GitHub repository settings, protect `main` with required PR review, disallow 
 ## 7. Incident procedure
 
 If an AI changes shared APIs unexpectedly, a required test breaks, or an unsafe behavior is suspected: STOP the task, preserve the uncommitted diff and test evidence, notify both team members, and create a narrowly scoped repair task. Do not hide the regression by bypassing tests or merging another feature.
+
+## 8. Simplicity and understanding
+
+- Choose the simplest implementation that meets the requirement. Prefer direct functions, concrete structs and clear classes; reuse existing protocol, networking and backend interfaces.
+- Avoid generic factories, plugin registries, event buses, unnecessary wrappers and speculative extensibility. Add a thread or process only for a concrete need. Keep GUI, physics and bounded random movement straightforward.
+- Do not rewrite the Server without a concrete defect or approved requirement. Retain essential framing, auth, deadlines, watchdog, resource management and safety logic even when simplifying.
+- Make execution paths readable and explain non-obvious invariants in comments. Run the affected acceptance coverage and stable regressions; avoid unrelated historical reruns.
+- Use AI tools to support understanding. Review, explain and be able to modify any submitted code; do not optimize for hiding AI involvement.
+
+## 9. Publication hygiene
+
+Keep repository docs self-contained, neutral and technical. Publish decisions, defects, limitations and reproducible evidence; omit credentials, personal environment details, private discussions, reports, prompts and tool configurations. The [generic starter prompt](DEV2_TASKS.md#ai-coding-assistant--starter-prompt) is public. Preserve applicable academic disclosures and actual technical dependencies.

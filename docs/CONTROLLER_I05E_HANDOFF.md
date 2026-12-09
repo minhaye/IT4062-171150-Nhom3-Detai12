@@ -1,9 +1,9 @@
 # I-05E — Controller command-sequence exhaustion safety
 
-Engineering handoff for ChatGPT review, not a wire/API contract. **I-05E R1:
+Historical engineering note, not a wire/API contract. **I-05E R1:
 the reproduced I-05C intermittent failure is category A (racy test precondition).
 Ordering-only test correction and requested scoped regressions PASS; adoption
-remains pending ChatGPT/owner review. NOT E2E READY.** No commit,
+was pending owner review at this stage. NOT E2E READY.** No commit,
 push, PR, merge, reset, rebase, stash or package installation was performed.
 
 ## Provenance and scope
@@ -13,8 +13,7 @@ push, PR, merge, reset, rebase, stash or package installation was performed.
   (`fix(controller): retire stale TX on peer offline (I-05D)`). I-05D worktree
   was clean, including untracked files, and its live remote branch matched.
 - Branch: `feature/controller-i05e-sequence-exhaustion`.
-- Worktree: `/home/minh/IT4062/i05e-controller-worktree`, reused for R1 at that
-  exact SHA; no worktree was created/recreated or discarded in R1.
+- R1 reused the isolated worktree at that exact SHA.
 - Original-task inspection: available `origin/main` and read-only live remote main both:
   `21be6d089d84a2155ccc1aaf6b03292790ec71fe`. Current-main protocol, Controller
   spec, integration/shared API contracts were read. Their comparison with the
@@ -157,7 +156,7 @@ and 14 PASS / 1 same-assertion FAIL on exact I-05D. Those runs did not record lo
 completion timestamps; their exact bytes cannot be recovered retrospectively.
 
 **R1 observations, comparable revisions.** Exported exact I-05D with `git archive`
-to `/tmp/opencode/i05e-r1/base`, not a Git worktree. Compiled exported-base and
+to a scratch directory, not a Git worktree. Compiled exported-base and
 current-modified production CLIs with identical g++ C++17 strict `-O0 -g` flags,
 the same common sources, and the same Python harness/ephemeral auth/localhost
 fixture. `repeat.py` interleaves base then modified per iteration. No load generator
@@ -270,10 +269,9 @@ commands, failed-child output and exit codes for all experiments are preserved.
 
 ## Review export
 
-`/home/minh/IT4062/host-file/IT4062-I-05E.zip`: report, complete exact-base-relative
-patch **including all new files**, status, this handoff, full evidence, SHA256SUMS.
+The historical exact-base-relative patch included all new files.
 Validation records diff whitespace, actual nine-file scope, patch applicability
 and exact content on a clean exported base, preserved previous worktrees/branch
 tips, no packaged credentials/private logs, ZIP CRC and every member checksum.
-I-05A/B/C/D changes are already in the base, not repeated in this patch. Stop at
-export for ChatGPT review; no adoption, commit or complete E2E approval is implied.
+I-05A/B/C/D changes are already in the base, not repeated in this patch.
+No adoption, commit or complete E2E approval is implied.

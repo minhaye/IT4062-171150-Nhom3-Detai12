@@ -38,7 +38,6 @@ integrated implementation or physical safety.
 | Controller base / unchanged reference HEAD | `3c869b1c6ba96fdbcdfee8b9b2c37d6a06a03cb3` |
 | Current main remote SHA | `21be6d089d84a2155ccc1aaf6b03292790ec71fe` |
 | Isolated reference branch | `feature/controller-i05a-reference` |
-| Isolated worktree | `/home/minh/IT4062/i05a-controller-worktree` |
 | Preserved original branch | `feature/simulated-backend-minimal` |
 | Preserved original HEAD | `fde3fc0815b59c67aa6c4342ccab7060326bcb01` |
 
@@ -156,9 +155,8 @@ required preserving existing vectors. Owner review was requested rather than
 silently expanding the patch. The I-05A R1 instruction then explicitly authorized
 correcting the expected bytes/comment to the RFC value. **That correction is now
 included**, and the rerun gates above pass without modifying production HMAC.
-The prior HOLD archive is preserved as
-`/home/minh/IT4062/host-file/IT4062-I-05A.pre-R1-HOLD.zip`; its report, complete patch,
-handoff and original build/test failures are also retained in the new ZIP.
+The original HOLD and build/test failures remain historical evidence; the
+scoped rerun does not relabel them as passing.
 
 ## Verification boundaries and remaining work
 
