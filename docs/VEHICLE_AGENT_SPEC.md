@@ -1,9 +1,15 @@
 # Vehicle Agent specification — I-02 review proposal
 
-**Status: PROPOSED, NOT APPROVED FOR IMPLEMENTATION.** Base:
+**Original I-02 status: PROPOSED, NOT APPROVED FOR IMPLEMENTATION.** Base:
 `b250fc0a880f27b655855b0a95718aa856d3220c`. Owner: Member 1; backend
-interface and integration review: both members and ChatGPT. This document
+interface and integration review: both members. The original proposal
 does not implement an Agent, change VehicleSafety, or claim runtime/E2E PASS.
+
+**Current navigation:** The I-03 sections below record scoped implementation; the
+[workflow](DEV_WORKFLOW.md#current-baseline-and-commands) describes the production
+logical Agent and [HW01](HW01_ASYNC_CANDIDATE.md) describes subsequent software
+readiness behavior. The [responsibility register](DEVELOPMENT_ROADMAP.md#responsibility-register)
+tracks the pending allocation; earlier authorizations retain their original scope.
 **I-02-R1 revision:** clarifies per-frame backend progress and confirmed-SAFE
 rearming for initial simulation only; all recommendations still require both
 owners' approval.
@@ -401,10 +407,9 @@ defines one proposed C++ interface, with explicit approval blockers in §8.
 The first integration is one **real** Controller CLI, canonical `vctl-server`,
 Linux Agent and in-process Simulated Backend over real Controller/Server/Agent
 TCP connections. A Python Vehicle mock or direct call to `backend_accepted`
-is not this integration. The locally available I-01 handoff
-(`/home/minh/IT4062/host-file/IT4062-I-01.zip`, root `report.md`) records the
-missing Agent/backend and independently unmerged, strict-build-blocked
-Controller branch. Its results are historical input, not tests run by I-02.
+is not this integration. At I-01, the Agent/backend were absent and the
+unmerged Controller branch failed the strict build. These observations are
+historical, not current availability or tests run by I-02.
 There is **one Vehicle Agent executable for both backend kinds**. Selection is
 local to that Agent; Server is entirely backend-agnostic. Per-frame scheduling
 below introduces no backend-specific network messages, fields or routing.
@@ -832,7 +837,7 @@ not runtime evidence. `VS` below means `src/vehicle/vehicle_safety.cpp`;
 
 Both owners must review/approve the companion concrete interface, R1–R4 decisions,
 CLI defaults, failure/telemetry policy and acceptance plan **before** dependent
-implementation. ChatGPT review is also requested. There is no approval by silence.
+implementation. There is no approval by silence.
 Unresolved choices remain proposals; do not edit the locked authorities to hide
 them. No current source behavior is changed by these documents.
 Recommended initial scope remains **R1(a), R2(a), R3(a) and R4** in backend §8,

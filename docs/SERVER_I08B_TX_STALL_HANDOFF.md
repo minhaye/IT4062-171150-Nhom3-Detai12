@@ -6,14 +6,12 @@ The zero-byte snapshot-replacement stall defect is fixed in the private Server
 runtime. The requested strict build/regression commands, focused deterministic
 tests, genuine three-executable E2E and bounded four-production-pair smoke exited
 0. This is **not** evidence of actual kernel TCP send blockage or full M4 completion.
-Independent ChatGPT/team review is still required. No commit, push, PR or merge.
+Independent team review was still required at this stage. No commit, push, PR or merge.
 
 - Freshly fetched and verified base: `0f026de52f8356ff8c0af92b3f90884da5de768e`.
   `git fetch origin` exited 0; main had not advanced from the audited revision.
-- Worktree: `/home/minh/IT4062/i08b-server-worktree`.
 - Branch: `fix/server-i08b-tx-stall`; HEAD remains the exact base, changes uncommitted.
-- Original checkout: `/home/minh/IT4062/project`, branch
-  `feature/simulated-backend-minimal`, HEAD
+- Original branch `feature/simulated-backend-minimal`, HEAD
   `fde3fc0815b59c67aa6c4342ccab7060326bcb01`; not modified.
 - Changed paths: `src/server/runtime/routing_listener.cpp`,
   `tests/test_routing_io_faults.cpp`, this document. No Makefile, shared header,
@@ -21,9 +19,8 @@ Independent ChatGPT/team review is still required. No commit, push, PR or merge.
 
 ## Original B05 reproduction and root cause
 
-Read the supplied `IT4062-I-08A-independent.zip`. Its temporary fixture was
-relocated to this worktree **before** changing production code and strictly built
-against the exact base. Build exited 0; fixture exited **1**. With all destination
+The earlier fault-injection fixture was strictly built against the exact base
+before changing production code. Build exited 0; fixture exited **1**. With all destination
 sends fault-injected to return EAGAIN:
 
 | Destination | Replacement | Original observation | Fixed observation |
@@ -112,17 +109,17 @@ backpressure result is one scheduling-sensitive observational run, not a require
 stable CI guarantee. Its9 closure helper checks and3 mock TCP cases are not five
 independent suites. Baseline API-check is declarations only, not runtime proof.
 
-Additional exact commands (cwd is the worktree):
+Reproducible repository commands for two of the three additional checks
+(use a fresh evidence output path):
 
 ```sh
-env TMPDIR=/tmp/opencode python3 tests/test_controller_i06b_e2e.py /tmp/opencode/i08b-evidence/production-e2e
-python3 /tmp/opencode/i08b-evidence/production_pairs.py /tmp/opencode/i08b-evidence/production-four-pairs
+python3 tests/test_controller_i06b_e2e.py /path/to/fresh-evidence/production-e2e
 python3 -c 'import subprocess; [subprocess.run(["./build/tests/test_routing_io_faults"], check=True) for _ in range(10)]'
 ```
 
-All three exited0. Exact argv, cwd, elapsed time and exit status for every recorded
-build/test are in sibling evidence JSON files; stdout/stderr are in full logs.
-`run.py` is the external recording helper, not a production source change.
+These checks and the historical four-pair smoke all exited 0. The four-pair smoke
+used a separate test driver not included in this repository; it is historical
+evidence, not a runnable repository regression target.
 
 ### Production observations, explicitly separate from injected tests
 
@@ -162,11 +159,8 @@ build/test are in sibling evidence JSON files; stdout/stderr are in full logs.
 
 ## Review artifact
 
-`/home/minh/IT4062/host-file/IT4062-I-08B.zip` contains `report.md`, this document,
-the complete base-relative `changes.patch` (including this new file),
-`git-status.txt`, full evidence and `SHA256SUMS.txt`. Package validation records
-diff whitespace, exact three-file inventory, clean-base patch applicability and
+Historical packaging verified diff whitespace, exact three-file inventory, clean-base patch applicability and
 byte equality after application, original branch/worktree HEAD/status preservation,
 process cleanup, no credential/raw-trace artifacts, ZIP CRC and manifest checks.
 No original branch/worktree was reset, rebased, stashed, merged or overwritten.
-Stop after packaging for ChatGPT review; do not treat this handoff as merge approval.
+These observations do not establish merge approval.

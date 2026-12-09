@@ -1,6 +1,6 @@
 # I-07B — Controller nominal 50 ms publication cadence
 
-Engineering handoff for independent ChatGPT review, not a wire/API change or
+Historical engineering note, not a wire/API change or
 realtime certification. Changes remain uncommitted; no push, PR or merge.
 
 ## Provenance and scope
@@ -10,7 +10,6 @@ realtime certification. Changes remain uncommitted; no push, PR or merge.
   `git merge-base --is-ancestor 08d98fd05e3211d4970c965c92eaeb537ce14bd9 origin/main`
   exited 0, confirming I-06B ancestry.
 - Branch: `fix/controller-i07b-cadence`.
-- Isolated worktree: `/home/minh/IT4062/i07b-controller-worktree`.
 - Original project and all six previous worktrees were clean. No original source,
   branch HEAD, index or worktree was reset, rebased, merged, stashed or overwritten.
   Fetch only updates shared remote metadata; the new branch/worktree is deliberate.
@@ -23,8 +22,7 @@ realtime certification. Changes remain uncommitted; no push, PR or merge.
 
 ## Diagnosis, before correction
 
-I-07A evidence was available at `/tmp/opencode/i07a-20261112-audit/evidence/`.
-Its production functional P01–P07 results do not certify cadence. Its reported
+The I-07A production functional P01–P07 results did not certify cadence. The reported
 3500 traced intervals (median 72.971 ms, mean 63.320 ms) motivated investigation,
 but are not the sole basis for this correction. Fresh baseline runs below use
 executables built in this worktree before any production edit.

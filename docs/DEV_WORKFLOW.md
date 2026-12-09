@@ -1,11 +1,40 @@
-# Development workflow (Linux VM là source of truth)
+# Development workflow (Linux)
 
 Entrypoint trong repository: `bash scripts/dev/vctl.sh`.
 
-Current I-03D inventory: `make vehicle` builds an operational production Agent
-with an in-process logical Simulated Backend. No real Controller CLI, physics,
-visualizer or hardware backend is supplied. Historical I-03A/B/C subset sections
-retain their recorded scope; the I-03D section below describes current operation.
+## Current baseline and commands
+
+DOC-01 baseline: `5de39b45de5c911c2ebb2b9e14e7494a105005c1`. Use an authorized Linux checkout. Production targets are `server`, `controller` and `vehicle`; `all` includes these plus test executables. The Agent accepts only logical `--backend simulated`. The model has a separate `test-physics-2d` target outside `all`/`test`; there is no supported GUI, physics Agent mode or map. For status, ownership and tests planned for B05–B08 see the [roadmap](DEVELOPMENT_ROADMAP.md).
+
+With an owner-only external DIC-1 file and the corresponding private `VCTL_PSK_HEX` supplied in each client's environment:
+
+```bash
+make server controller vehicle
+# Run in three separate processes, with each client's own matching test PSK.
+build/bin/vctl-server --listen 127.0.0.1 --port 9000 --pairs-file "$HOME/.config/vctl/pairs.tsv"
+build/bin/vctl-vehicle-agent --host 127.0.0.1 --port 9000 --id vehicle_01 --backend simulated
+build/bin/vctl-controller --host 127.0.0.1 --port 9000 --id controller_01
+```
+
+Enter `unstop`, then a new `set <throttle> <steering>` when eligible; `stop`, `help` and `quit` are also available. The CLI keeps its existing Enter-based idle policy (default 2000 ms); EOF does not guarantee delivery of STOP. `--input gui-v1`, `--backend physics`, `--world`, `--pose-socket` and the GUI/map launchers are [proposals](B05_IMPLEMENTATION_CONTRACTS.md), not live options.
+
+For authorized implementation, run strict build/API and stable regression. These are existing commands, not DOC-01 test results:
+
+```bash
+make -B CXXFLAGS='-std=c++17 -Wall -Wextra -Wpedantic -Werror -O0 -g' check-toolchain api-check all
+make CXXFLAGS='-std=c++17 -Wall -Wextra -Wpedantic -Werror -O0 -g' test test-physics-2d
+./build/tests/test_hw01_async --require-async
+./build/tests/test_hw01_async --require-delayed-safe
+./build/tests/test_hw01_async --require-pending-unknown
+python3 tests/test_controller_i05b_cli.py build/bin/vctl-controller
+python3 tests/test_controller_i05c_cli.py build/bin/vctl-controller
+python3 tests/test_controller_i05d_cli.py build/bin/vctl-controller
+python3 tests/test_controller_i05e_cli.py build/tests/controller_i05e_cli_fixture build/bin/vctl-controller
+python3 tests/test_controller_i06b_e2e.py /path/to/fresh-logical-evidence
+python3 tests/test_controller_i07b_cadence.py build/bin/vctl-controller /path/to/fresh-cadence-output
+```
+
+Choose fresh external output paths. I06B uses already available `strace`/`stdbuf` and production logical endpoints; I07B also has a [deterministic actual-main fixture](CONTROLLER_I07B_HANDOFF.md#reproduction-and-evidence-conventions). `test-vehicle-simulated-real` uses a mock Controller. Current CI runs `check-toolchain api-check`, `all` and `test` with warnings as errors; it does not run the standalone physics target, all manual Controller scripts or desktop/LAN qualification. For the specific fixture directory required by some stable tests, follow the [B04 prerequisites](B04_BACKEND_REGRESSION.md). Keep `test-routing-backpressure` separate and observational.
 
 Đọc [README](../README.md) để xem architecture, inventory và bản đồ tài liệu; đọc [Team engineering rules](TEAM_ENGINEERING_RULES.md) trước khi sửa file. Các lệnh dưới chạy từ repository root trên Linux; cần `g++` C++17, GNU Make, Python 3 và OpenSSL development headers/`libcrypto`.
 
@@ -19,7 +48,7 @@ make test
 make demo-mocks
 ```
 
-`make` chỉ hiện help. `make all` build Server routing chính, bản routing dành cho test, listener auth/presence, listener framing M1 và các C++ tests hiện có; không build CLI/Agent/backend chưa tồn tại. CLI/config Server theo [DIC-1 §4](DEVELOPMENT_INTEGRATION_CONTRACT.md#4-local-development-process-contracts-not-wire-fields). `api-check` là compile-only, không phải runtime evidence.
+`make` prints help. Server CLI/config follows [DIC-1 §4](DEVELOPMENT_INTEGRATION_CONTRACT.md#4-local-development-process-contracts-not-wire-fields). `api-check` is compile-only. The targets below are a subset; see the current Makefile for complete dependencies.
 
 | Target | Phạm vi |
 | --- | --- |
@@ -38,17 +67,9 @@ make demo-mocks
 | `make test-routing-backpressure` | Stress quan sát, chạy riêng; không thuộc stable regression |
 | `make demo-mocks` | Demo 5 bước tự tạo credentials tạm, khởi động/dừng router trên localhost |
 
-`make test` là stable regression gồm protocol, M1 listener, auth/presence, guard/gate, routing, 16-pair mocks và VehicleSafety. `.github/workflows/ci.yml` build với `-Werror` và chạy các target ổn định này; job backpressure chỉ chạy khi `workflow_dispatch`. Xem [giới hạn mock demo](M3_SERVER_MOCK_DEMO.md) và [backpressure NOT TESTED](M4_BACKPRESSURE_EVIDENCE.md), không suy ra live E2E/hardware PASS.
+See [mock demo limits](M3_SERVER_MOCK_DEMO.md) and [backpressure evidence](M4_BACKPRESSURE_EVIDENCE.md).
 
-I-03A adds both Agent network test targets to `make test` (and therefore the
-development wrapper); the existing CI's explicitly listed test targets are not
-changed. `make all` also builds the separate harness and deterministic test.
-At the I-03A base the production target remained reserved; I-03C now builds a
-fail-closed entrypoint, still without a production backend (see below).
-See the [Dev1 scoped authorization and network boundary](VEHICLE_AGENT_SPEC.md#i-03a-scoped-implementation-authorization).
-
-The I-03A/I-03B sections retain historical subset boundaries; see I-03C below
-for the current runtime/telemetry inventory and procedures.
+The I-03A–D procedures below retain their historical scope, tool assumptions and CI/ownership notes. Use the current commands above for the reviewed baseline.
 
 ### I-03A network/auth procedures for Dev2
 
@@ -339,7 +360,7 @@ the existing delayed-UNSTOP residual risk and lack of TLS remain.
 | Lệnh trên VM | Kết quả |
 | --- | --- |
 | `bash scripts/dev/vctl.sh status` | Branch, HEAD và working tree |
-| `bash scripts/dev/vctl.sh export` | ZIP tại `~/IT4062/host-file/IT4062_Topic12_Code_snapshot.zip` |
+| `bash scripts/dev/vctl.sh export` | Snapshot ZIP in the legacy helper's configured transfer directory; see [`vctl-sync.sh`](../scripts/dev/vctl-sync.sh). |
 | `bash scripts/dev/vctl.sh test` | Build sạch + API check + toàn bộ runtime tests |
 | `bash scripts/dev/vctl.sh apply-test F2_02_auth_handshake.patch` | Check patch → apply → test |
 
@@ -348,8 +369,5 @@ Nếu apply thành công nhưng test lỗi, **không apply lại patch**: sửa 
 
 - PASS: chỉ in một dòng tổng kết, không lưu log thành công.
 - Trường `suites=` của wrapper chỉ đếm dòng `PASS`, không phải số suite độc lập. Khi handoff, ghi exact command, exit code, SHA và phạm vi test; giữ runtime evidence riêng nếu cần.
-- FAIL: ghi `~/IT4062/host-file/vctl-last-check.log`, có thể SCP về Windows dưới tên `.txt` rồi mở Notepad.
-- Windows chỉ cần transfer qua SCP/SSH và xử lý UI (Explorer/Notepad); không phải nơi quản lý Git hay logic build.
+- FAIL: the helper writes `vctl-last-check.log` in the transfer directory defined by [`vctl-flow.sh`](../scripts/dev/vctl-flow.sh). Use the direct commands above when that legacy directory layout is unavailable.
 - Không để credentials, PSK hoặc file cấu hình chứa secret trong source ZIP, bản vá hoặc Git.
-
-Để dùng các hàm PowerShell đã cài trên Windows, **chưa cần đổi profile**: `vctl-next` / `vctl-test` tiếp tục gọi `vctl-flow.sh`, cùng logic kiểm tra với entrpoint mới.

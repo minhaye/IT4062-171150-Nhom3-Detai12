@@ -1,6 +1,6 @@
 # I-06B — Production Controller integration into current main
 
-Engineering handoff for independent ChatGPT review, **not a new wire contract**.
+Historical engineering note, **not a new wire contract**.
 R1's historical HOLD and failed run are preserved below. **R2** corrects the
 review-adjudicated offline-race assertion; its verification is reported separately.
 **R2 scoped result: PASS** — deterministic verifier, strict regression and all
@@ -16,8 +16,7 @@ No joint historical approval, commit, push, PR or merge is asserted.
   `e2b326e1fe68b56ee339c10e576e47ae9b3fb921` (I-05E).
   Fetched `origin/feature/controller-i05e-sequence-exhaustion` matched exactly;
   no advanced remote Controller revision needed investigation/adoption.
-- Worktree: `/home/minh/IT4062/i06b-integration-worktree`.
-  Branch: `feature/controller-main-integration`, created at the exact main base.
+- Isolated branch: `feature/controller-main-integration`, created at the exact main base.
   Neither target previously existed. HEAD remains at that base; integration is
   an **uncommitted working-tree patch**, not an integrated commit/release.
 - Original project and I-05A/B/C/D/E worktrees were clean. Their HEADs, statuses,
@@ -75,8 +74,8 @@ onboarding edits; this note records this integration's current scope.
 
 Run from the integration root with an external, fresh evidence output directory.
 Full argv/cwd, UTC timestamps, exit codes, stdout and stderr are exported under
-`evidence/`. Original-run evidence is preserved under `evidence/prior/`; it used
-`TMPDIR=/tmp/opencode`. That was a harness-environment choice, not a requirement
+`evidence/` in the historical test artifacts. The original run set `TMPDIR` to
+a custom scratch directory. That was a harness-environment choice, not a requirement
 for this E2E test. Python bytecode generation is disabled during captured runs.
 
 Portable reproduction (the output path must not already exist):
@@ -88,14 +87,14 @@ env -u TMPDIR -u TEMP -u TMP PYTHONDONTWRITEBYTECODE=1 \
 
 The output directory is caller-selected; private test material uses standard
 Python `tempfile` selection independently. A caller may set a valid `TMPDIR`,
-but no OpenCode-specific temporary directory is required.
+but no specific temporary directory is required.
 
 ## Original I-06B results (historical evidence preserved)
 
 Paths and command/sequence observations in the original-results sections below
 describe the original package. Its evidence is now under `evidence/prior/`, and
-its report/patch/handoff copies under `evidence/prior-package/`. The original
-`/tmp/opencode` command paths are historical, not portable run instructions.
+its report/patch/handoff copies under `evidence/prior-package/`. Output paths
+in the examples are placeholders for fresh caller-selected locations.
 
 All commands below ran in this worktree. Compiler: g++ 13.3.0, Python 3.12.3.
 Each Make row uses the exact additional argument
@@ -121,7 +120,7 @@ python3 tests/test_controller_i05b_cli.py build/bin/vctl-controller
 python3 tests/test_controller_i05c_cli.py build/bin/vctl-controller
 python3 tests/test_controller_i05d_cli.py build/bin/vctl-controller
 python3 tests/test_controller_i05e_cli.py build/tests/controller_i05e_cli_fixture build/bin/vctl-controller
-python3 tests/test_controller_i06b_e2e.py /tmp/opencode/i06b/package/evidence/e2e
+python3 tests/test_controller_i06b_e2e.py /path/to/fresh-evidence/e2e
 ```
 
 Preserved evidence prefixes `10-i05b-cli` through `14-e2e` contain exact commands and full
@@ -258,8 +257,8 @@ adoption/commit/merge require a separately authorized decision.
 
 ## I-06B R1 — E2E temporary-directory portability correction
 
-Review identified that the original E2E script hardcoded `dir='/tmp/opencode'`.
-That directory is specific to the original execution environment and may not
+Review identified that the original E2E script hardcoded a custom temporary root.
+That directory was specific to the original execution environment and might not
 exist on another Linux machine/CI runner, causing failure before E2E startup.
 R1 removes only that `dir` argument and uses standard-library temporary-directory
 selection. No assertion, credential handling, mode-0700/mode-0600 permissions,
@@ -273,9 +272,8 @@ the reviewed I-06B export. Base/branch/worktree remain unchanged, with the entir
 20-path integration patch uncommitted. The regenerated patch is cumulative from
 the exact original main base, not merely the R1 delta.
 
-The original archive is preserved as
-`/home/minh/IT4062/host-file/IT4062-I-06B.pre-R1.zip` (SHA256
-`0874a501cbabd6c8bc1d6231b29979290accea66090cbc6ed3a232ba74454415`).
+The original archived evidence is identified by SHA256
+`0874a501cbabd6c8bc1d6231b29979290accea66090cbc6ed3a232ba74454415`.
 Its full evidence and report/handoff history are retained in the new package.
 Historical PASS results above are not substituted for the following R1 runs.
 
@@ -306,9 +304,9 @@ each exit **0**. These remain real CLI/mock-Server tests, not production E2E.
 Each E2E run used fresh independent keys, processes and external output directory:
 
 ```sh
-env -u TMPDIR -u TEMP -u TMP PYTHONDONTWRITEBYTECODE=1 python3 tests/test_controller_i06b_e2e.py /home/minh/IT4062/host-file/I-06B-R1-evidence/e2e-1
-env -u TMPDIR -u TEMP -u TMP PYTHONDONTWRITEBYTECODE=1 python3 tests/test_controller_i06b_e2e.py /home/minh/IT4062/host-file/I-06B-R1-evidence/e2e-2
-env -u TEMP -u TMP TMPDIR=/home/minh/IT4062/host-file/I-06B-R1-evidence/custom-temp-root PYTHONDONTWRITEBYTECODE=1 python3 tests/test_controller_i06b_e2e.py /home/minh/IT4062/host-file/I-06B-R1-evidence/e2e-3
+env -u TMPDIR -u TEMP -u TMP PYTHONDONTWRITEBYTECODE=1 python3 tests/test_controller_i06b_e2e.py /path/to/fresh-evidence/e2e-1
+env -u TMPDIR -u TEMP -u TMP PYTHONDONTWRITEBYTECODE=1 python3 tests/test_controller_i06b_e2e.py /path/to/fresh-evidence/e2e-2
+env -u TEMP -u TMP TMPDIR=/path/to/existing-temp-root PYTHONDONTWRITEBYTECODE=1 python3 tests/test_controller_i06b_e2e.py /path/to/fresh-evidence/e2e-3
 ```
 
 | Run / evidence | Exit | E01 | E02 | E03 | E04 | E05 | E06 |
@@ -333,10 +331,10 @@ replacement success for run1. Overall R1 remains **HOLD pending owner/reviewer
 disposition**; no unrelated repair is authorized/performed.
 
 **Portability evidence:** both TMPDIR-unset runs selected `/tmp/i06b-private-*`,
-not `/tmp/opencode`. Run2 completed E01–E06 successfully with no dependency on an
-OpenCode directory. Run3 honored the fresh caller-selected custom temporary root.
+not the former hardcoded root. Run2 completed E01–E06 successfully without that
+directory. Run3 honored the fresh caller-selected custom temporary root.
 AST/source checks confirm the sole TemporaryDirectory keyword is `prefix` and
-the script contains no `/tmp/opencode` path. Each `portability.json` records the
+the script contains no fixed temporary root. Each `portability.json` records the
 actual private path, removal of private material, all four production process
 exit codes (0), and absence of live launch PIDs. No existing directory was
 deleted/renamed. The test-only credentials and raw syscall files were removed;
@@ -355,8 +353,7 @@ R2 keeps the existing branch/worktree and exact main HEAD
 uncommitted. Preflight compared all 121 Git-visible files with the R1 archive.
 Only the same two authorized files (this handoff and the E2E script) change;
 Makefile, the 17 exact imports, production modules and contracts remain unchanged.
-The complete previous ZIP is preserved as
-`/home/minh/IT4062/host-file/IT4062-I-06B.pre-R2.zip`, SHA256
+The previous archived evidence is identified by SHA256
 `6cb3321ed3b116613a91b0f87064410174e5b641f44151ffedcaf5deca854f71`.
 Its evidence is under `evidence/prior-r1/`, with report/patch/handoff copies in
 `evidence/prior-r1-package/`. Paths in earlier sections describe those historical
@@ -465,7 +462,7 @@ Five fixed planned runs, not retries-until-green, invoked:
 # N was separately 1, 2, 3, 4, 5; each path was fresh and unique.
 env -u TMPDIR -u TEMP -u TMP PYTHONDONTWRITEBYTECODE=1 \
   python3 tests/test_controller_i06b_e2e.py \
-  /home/minh/IT4062/host-file/I-06B-R2-evidence/e2e-N
+  /path/to/fresh-evidence/e2e-N
 ```
 
 Exact expanded commands are in `16-e2e-1.json` through `20-e2e-5.json`.

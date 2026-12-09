@@ -20,14 +20,14 @@ Mỗi dòng là một cặp đầy đủ Controller/Vehicle, mỗi PSK đúng 32
 Tối đa 128 credentials / 64 cặp; lỗi bất kỳ dòng nào từ chối toàn bộ file.
 Cấu hình bắt buộc owner-only (`chmod 600`). **Không commit PSK**.
 
-Tạo cấu hình riêng ngoài repository (ví dụ `~/IT4062/host-file/auth-local.txt`),
-không đưa vào ZIP gửi ChatGPT. Nếu chỉ cần demo, tạo random PSK với
+Tạo cấu hình riêng ngoài repository (ví dụ `$HOME/.config/vctl/auth-local.txt`),
+không đưa vào gói chia sẻ. Nếu chỉ cần demo, tạo random PSK với
 `openssl rand -hex 32` rồi cấp cho client test tương ứng bằng đường truyền an toàn.
 
 ```bash
 make server-auth
 ./build/bin/vctl-auth-server --listen 127.0.0.1 --port 9001 \
-  --credentials "$HOME/IT4062/host-file/auth-local.txt"
+  --credentials "$HOME/.config/vctl/auth-local.txt"
 ```
 
 Không expose chương trình demo này ra Internet: PSK chỉ xác thực phía client,

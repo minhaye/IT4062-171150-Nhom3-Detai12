@@ -4,6 +4,8 @@
 **Status:** Proposed for `main`; becomes the team's active **development/integration** contract once merged and both owners have access to that `main` revision.
 **Scope:** Linux/C++17 development for VCTL v0.4 (`wire_version=3`) in the shared **code repository**. No executable implementation or runtime tests are implied by this document.
 
+**Current navigation (informational):** Use the [workflow](DEV_WORKFLOW.md#current-baseline-and-commands) for actual commands, the [roadmap](DEVELOPMENT_ROADMAP.md#implementation-packages) for remaining packages and the [responsibility register](DEVELOPMENT_ROADMAP.md#responsibility-register) for the three responsibility dimensions. The ownership and milestone examples below describe DIC-1 at issuance; the proposed reassignment is pending. CLI, wire and integration requirements below are unchanged.
+
 ## 1. Authority, purpose, and non-goals
 
 This file freezes the *collaboration-facing decisions* needed for two people to work mostly independently: ownership, build/output names, development configuration, local CLI commands, mocks, integration checkpoints and PR acceptance. It is **not** a new wire protocol or replacement for the module specs.
@@ -35,7 +37,7 @@ The Project Workspace and this code repository are **separate Git repositories**
 
 ## 3. Build targets, executable names and layout
 
-**Reserved implementation target names** (to be implemented incrementally; **they do not work yet** unless code has been added):
+**Historical pre-M1 target plan:** Availability below refers to the DIC-1 issue date. See the [current workflow](DEV_WORKFLOW.md#current-baseline-and-commands) and Makefile for implemented targets.
 
 | Make target | Expected output / meaning | Earliest gate |
 |---|---|---|
@@ -50,7 +52,7 @@ The Project Workspace and this code repository are **separate Git repositories**
 | `make test` | Runs all existing automated tests, returns failure if any fail | M1 onward |
 | `make clean` | Remove generated build outputs only | Existing target |
 
-The current Makefile's `all`/`test` are **intentional failure placeholders**. Do not report them as passing or turn them into no-op success. Add functional targets only together with actual implementation and runnable tests. C++17 and `-Wall -Wextra -Wpedantic` are baseline; the acceptance build must have no warnings. No Boost.Asio or other high-level networking framework for course core.
+At DIC-1 issuance, the Makefile's `all`/`test` were **intentional failure placeholders**. Do not report placeholders as passing or turn them into no-op success. Add functional targets only together with actual implementation and runnable tests. C++17 and `-Wall -Wextra -Wpedantic` are baseline; the acceptance build must have no warnings. No Boost.Asio or other high-level networking framework for course core.
 
 Stable paths: public API headers in `include/vctl/`; shared implementation in `src/common/`; applications in `src/server/`, `src/controller/`, `src/vehicle/`; backend code under `src/backends/` as agreed later; tests under `tests/` with discoverable names. Generated output belongs under `build/`, never checked into Git. Keep one Makefile at repo root; build/test from Linux VM or Linux host.
 
@@ -97,6 +99,8 @@ quit
   Commands are recognized after Enter. `set` accepts integer `[-100,100]` axes; malformed input does not change desired state or reset operator-idle. `stop` and `unstop` map to the wire semantics **only** when current auth/readiness permits, as required by `CONTROLLER_SPEC.md`. `help`/`quit` are local UX actions and do not create a wire message. `quit` must terminate safely; it is not a substitute for sending a reliable STOP over a broken connection. Format of diagnostic/display lines is owner-selected; include useful state, peer availability, last telemetry and errors.
 
 ### Vehicle Agent process (deferred to M3)
+
+**Historical target heading.** A production Agent with `--backend simulated` now exists; see the [workflow](DEV_WORKFLOW.md#current-baseline-and-commands). The original reservation below is retained for context.
 
 Reserve `build/bin/vctl-vehicle-agent`, runtime `--host`, `--port`, `--id`, and the same `VCTL_PSK_HEX` convention for its configured Vehicle identity. **Backend selection/arguments and the backend↔Agent interface are not locked here**; define them in `VEHICLE_AGENT_SPEC.md` and `HARDWARE_BACKEND_CONTRACT.md` before implementing two backends. The Agent uses VCTL only toward Server, never as its internal ESP32 UART/USB protocol.
 
@@ -145,7 +149,7 @@ Each feature PR supplies a short reproducibility report: exact base `main` commi
 
 **No cross-owner coordination is normally required** for implementation-internal functions/classes, console colors/formatting, test helper structure, and private refactors that preserve public API, CLI/config contract, wire semantics, observable behavior and existing acceptance tests.
 
-**One small change-request PR + review by both is required** for edits to `include/vctl/*.hpp`, `docs/PROTOCOL_SPEC_v0.4.md`, `docs/SHARED_API_CONTRACT.md`, this file, shared executable flags/paths, credential-file format, or the meaning of a shared status/error. If a change is protocol-level, update the originating Project Workspace source of truth first. Do not rely on a private chat to establish a lasting integration decision.
+**One small change-request PR + review by both is required** for edits to `include/vctl/*.hpp`, `docs/PROTOCOL_SPEC_v0.4.md`, `docs/SHARED_API_CONTRACT.md`, this file, shared executable flags/paths, credential-file format, or the meaning of a shared status/error. If a change is protocol-level, update the originating Project Workspace source of truth first. Record lasting integration decisions in the shared repository.
 
 **Before backend work**: review and merge `docs/VEHICLE_AGENT_SPEC.md` and `docs/HARDWARE_BACKEND_CONTRACT.md`. Both Simulated Backend and ESP32 Backend must honor *one* Agent-facing C++ backend contract; the ESP32 UART/USB byte protocol is a **separate** internal contract, not a use of VCTL over TCP. The map/visualizer only reads simulation snapshots and does not own vehicle state/safety.
 

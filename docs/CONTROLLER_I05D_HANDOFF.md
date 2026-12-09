@@ -1,6 +1,6 @@
 # I-05D — Controller OFFLINE TX retirement
 
-Technical handoff for ChatGPT review. Scoped Controller lifecycle/TX repair;
+Historical engineering note. Scoped Controller lifecycle/TX repair;
 **not full C01–C13/C10 coverage, not E2E readiness or physical safety evidence.**
 No commit, push, PR, merge, reset, rebase or stash was performed.
 
@@ -11,7 +11,6 @@ No commit, push, PR, merge, reset, rebase or stash was performed.
   (`fix(controller): close session on UNSTOP timeout (I-05C)`). I-05C was clean
   before creating this worktree; I-05A/I-05B/I-05C source/tests/handoffs were read.
 - Branch: `feature/controller-i05d-offline-tx`.
-- Worktree: `/home/minh/IT4062/i05d-controller-worktree`.
 - Latest available and live-verified `origin/main`:
   `21be6d089d84a2155ccc1aaf6b03292790ec71fe`. The protocol, Controller spec,
   integration contract, shared API contract and `include/vctl/transport.hpp`
@@ -158,10 +157,7 @@ that failure; this is not presented as an I-05C PASS. No modified-build test fai
 
 ## Export
 
-`/home/minh/IT4062/host-file/IT4062-I-05D.zip` contains `report.md`, complete
-I-05C-base-relative `changes.patch` including both new files, `git-status.txt`,
-this handoff, `evidence/`, and `SHA256SUMS.txt` for every other archive member.
+The historical I-05C-base-relative patch included both new files.
 Export validation covers diff whitespace, exact-base patch applicability/content,
 preserved original worktrees/refs, member checksums and ZIP CRC. No build binary,
-pair file, real credential or private runtime log is included. Stop at export
-for ChatGPT review; no complete E2E readiness is claimed.
+pair file, real credential or private runtime log was included. No complete E2E readiness is claimed.

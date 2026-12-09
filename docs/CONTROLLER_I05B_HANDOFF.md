@@ -1,6 +1,6 @@
 # I-05B — Preserve required STOP during partial Controller TX
 
-Non-authoritative engineering handoff for ChatGPT review. **Dev1 authorized
+Historical engineering note. **Dev1 authorized
 isolated compatibility work; Dev2 remains primary Controller owner and has NOT
 reviewed, approved or adopted this patch.** No commit, push, PR or merge was made.
 This is a scoped STOP/TX repair, **not full C10 PASS and not E2E READY**.
@@ -11,15 +11,12 @@ This is a scoped STOP/TX repair, **not full C10 PASS and not E2E READY**.
   `727ee17af9975a3a52ed60188add66fc53b5ee9e` (`fix(controller): correct baseline
   safety tests (I-05A)`). It contains the reviewed R1 source/tests/handoff.
 - Target branch: `feature/controller-i05b-stop-tx`.
-- Worktree: `/home/minh/IT4062/i05b-controller-worktree`.
 - Verified live `origin/main`: `21be6d089d84a2155ccc1aaf6b03292790ec71fe`.
 - Verified live Dev2 `feature/controller-cli`:
   `3c869b1c6ba96fdbcdfee8b9b2c37d6a06a03cb3`.
-- Original Dev1 checkout: `/home/minh/IT4062/project`, branch
-  `feature/simulated-backend-minimal`, HEAD
-  `fde3fc0815b59c67aa6c4342ccab7060326bcb01`, clean.
-- Original I-05A checkout: `/home/minh/IT4062/i05a-controller-worktree`, branch
-  `feature/controller-i05a-reference`, HEAD at the exact base above, clean.
+- The original checkouts on `feature/simulated-backend-minimal`
+  (`fde3fc0815b59c67aa6c4342ccab7060326bcb01`) and
+  `feature/controller-i05a-reference` (exact base above) were clean.
 
 Preflight inspected local branches/refs, all worktrees and live remote refs;
 the target path/branch did not exist. I-05A was already committed and clean: no
@@ -180,11 +177,7 @@ with mock clients and standalone VehicleSafety, not current main's Agent/backend
 
 ## Review / adoption / delivery
 
-ZIP: `/home/minh/IT4062/host-file/IT4062-I-05B.zip`. It contains `report.md`,
-complete base-relative `changes.patch` including new files, `git-status.txt`,
-this handoff, full `evidence/` and `SHA256SUMS.txt` (every other archive member).
-The patch excludes all I-05A changes: those are already in the exact committed
-base. No binaries, PSKs, pair files or private runtime logs are packaged.
+The I-05B patch excluded I-05A changes, which were already in the exact committed base.
 
 Review against the exact base/current contracts, then have Dev2 independently
 review/adopt on an authorized clean checkout. Do not blindly apply to an advanced
