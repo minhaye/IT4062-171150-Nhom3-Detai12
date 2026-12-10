@@ -1,7 +1,8 @@
 #pragma once
 
-// state_machine.hpp — Controller State Machine
-// Manages connection, peer readiness, operator control states, sequence numbers, and timers.
+// state_machine.hpp — Cỗ máy trạng thái của Controller (Controller State Machine)
+// Quản lý trạng thái kết nối mạng, trạng thái sẵn sàng của xe, các nấc điều khiển của người lái,
+// bộ sinh số thứ tự gói tin và các bộ đếm thời gian an toàn (Timers).
 
 #include <chrono>
 #include <cstdint>
@@ -12,35 +13,39 @@
 
 namespace vctl::controller {
 
-// ─── States ──────────────────────────────────────────────────────────────────
+// ─── Các tập trạng thái ──────────────────────────────────────────────────────
 
+// Trạng thái kết nối TCP với Server
 enum class ConnectionState {
-    Disconnected,
-    Connecting,
-    Authenticating,
-    Authenticated
+    Disconnected,   // Chưa kết nối hoặc đã mất kết nối
+    Connecting,     // Đang thiết lập TCP
+    Authenticating, // Đã nối TCP, đang xác thực mật khẩu (Auth Challenge/Response)
+    Authenticated   // Đã xác thực thành công với Server
 };
 
+// Trạng thái sẵn sàng của xe đối tác (Server thông báo qua PeerStatus)
 enum class PeerReadiness {
-    Offline,
-    Online
+    Offline, // Xe chưa online hoặc đã mất kết nối
+    Online   // Xe đang online và sẵn sàng nhận lệnh
 };
 
+// Trạng thái vận hành của người lái (Operator State)
 enum class OperatorState {
-    Stopped,
-    WaitingUnstopResult,
-    ArmedWaitInput,
-    Publishing
+    Stopped,             // Xe đang bị khóa an toàn (không gửi lệnh lái)
+    WaitingUnstopResult, // Đã gửi lệnh unstop, đang chờ phản hồi từ xe
+    ArmedWaitInput,      // Mở khóa thành công, chờ người dùng gõ lệnh lái đầu tiên
+    Publishing           // Đang liên tục phát lệnh điều khiển 20Hz (mỗi 50ms)
 };
 
+// Cấu trúc theo dõi giao dịch mở khóa (Unstop Transaction)
 struct UnstopTransaction {
-    std::uint32_t command_seq = 0;
-    bool send_completed = false;
-    std::chrono::steady_clock::time_point send_completed_time{};
-    std::chrono::steady_clock::time_point deadline{};
+    std::uint32_t command_seq = 0; // Số thứ tự của lệnh unstop
+    bool send_completed = false;   // Đã gửi xong toàn bộ gói tin vào socket chưa
+    std::chrono::steady_clock::time_point send_completed_time{}; // Thời điểm gửi xong
+    std::chrono::steady_clock::time_point deadline{};            // Hạn chót nhận kết quả (1000ms)
 };
 
-// ─── State Machine ───────────────────────────────────────────────────────────
+// ─── Lớp quản lý Cỗ máy trạng thái Controller ────────────────────────────────
 
 class ControllerStateMachine {
 public:
@@ -49,7 +54,7 @@ public:
         : operator_idle_ms_(operator_idle_ms),
           auth_timeout_ms_(auth_timeout_ms) {}
 
-    // Lifecycle transitions
+    // Chuyển đổi vòng đời kết nối
     void on_tcp_connected(std::chrono::steady_clock::time_point now) {
         conn_state_ = ConnectionState::Authenticating;
         auth_connected_time_ = now;
@@ -57,12 +62,12 @@ public:
     }
 
     void on_authenticated(std::chrono::steady_clock::time_point now) {
-        // Only a fresh TCP authentication may reset the session namespace.
+        // Chỉ lần xác thực TCP mới hoàn toàn mới được phép reset không gian sequence của phiên.
         if (conn_state_ != ConnectionState::Authenticating) return;
         conn_state_ = ConnectionState::Authenticated;
         peer_readiness_ = PeerReadiness::Offline;
         op_state_ = OperatorState::Stopped;
-        command_seq_ = 0; // First command emitted will be 1
+        command_seq_ = 0; // Lệnh đầu tiên phát ra sẽ mang số 1
         sequence_exhausted_ = false;
         desired_throttle_ = 0;
         desired_steering_ = 0;
@@ -82,7 +87,7 @@ public:
     void set_peer_readiness(PeerReadiness readiness) {
         peer_readiness_ = readiness;
         if (readiness == PeerReadiness::Offline) {
-            // When peer goes offline, pause publications, stop locally, reset setpoint
+            // Khi xe chuyển sang offline: tạm dừng phát lệnh, dừng cục bộ và đặt lại ga/lái về 0
             op_state_ = OperatorState::Stopped;
             desired_throttle_ = 0;
             desired_steering_ = 0;
@@ -93,7 +98,7 @@ public:
     std::uint32_t current_seq() const noexcept { return command_seq_; }
     bool sequence_exhausted() const noexcept { return sequence_exhausted_; }
 
-    // Human commands
+    // Các lệnh từ người dùng
     bool can_unstop() const noexcept {
         return conn_state_ == ConnectionState::Authenticated &&
                peer_readiness_ == PeerReadiness::Online &&
@@ -110,14 +115,14 @@ public:
         tx.send_completed = false;
         pending_unstop_ = tx;
         op_state_ = OperatorState::WaitingUnstopResult;
-        last_activity_time_ = now; // Valid command committed
+        last_activity_time_ = now; // Đã ghi nhận lệnh hợp lệ
 
         vctl::protocol::Unstop msg;
         msg.command_seq = *seq;
         return msg;
     }
 
-    // Start 1000ms deadline only AFTER entire frame is sent into local socket
+    // Chỉ bắt đầu tính hạn chót 1000ms SAU KHI toàn bộ frame đã gửi xong vào socket cục bộ
     void mark_unstop_fully_sent(std::uint32_t command_seq,
                                 std::chrono::steady_clock::time_point now) {
         if (pending_unstop_.has_value() && pending_unstop_->command_seq == command_seq) {
@@ -142,8 +147,8 @@ public:
 
     UnstopResultOutcome handle_unstop_result(const vctl::protocol::UnstopResult& res,
                                              std::chrono::steady_clock::time_point now) {
-        // Readability is not proof of timeliness: check actual dispatch time,
-        // even if the loop has not yet observed the deadline on its timer path.
+        // Socket sẵn sàng đọc không đồng nghĩa kịp thời gian: kiểm tra thời điểm thực tế,
+        // ngay cả khi vòng lặp chưa kịp chạy qua nhánh kiểm tra timer.
         if (expire_unstop(now)) return UnstopResultOutcome::TimedOut;
         if (conn_state_ != ConnectionState::Authenticated ||
             peer_readiness_ != PeerReadiness::Online ||
@@ -152,7 +157,7 @@ public:
             return UnstopResultOutcome::Ignored;
         }
         if (res.command_seq != pending_unstop_->command_seq) {
-            // Mismatched or stale sequence: ignore
+            // Sai hoặc lệch số thứ tự (gói cũ): bỏ qua
             return UnstopResultOutcome::Ignored;
         }
 
@@ -184,15 +189,15 @@ public:
             desired_throttle_ = throttle;
             desired_steering_ = steering;
             op_state_ = OperatorState::Publishing;
-            last_activity_time_ = now; // Valid command committed
+            last_activity_time_ = now; // Đã ghi nhận lệnh hợp lệ
             return SetResult::AcceptedNewPublishing;
         } else if (op_state_ == OperatorState::Publishing) {
             desired_throttle_ = throttle;
             desired_steering_ = steering;
-            last_activity_time_ = now; // Valid command committed
+            last_activity_time_ = now; // Đã ghi nhận lệnh hợp lệ
             return SetResult::AcceptedUpdatedSetpoint;
         }
-        // Rejected if STOPPED or WAITING_UNSTOP_RESULT: does NOT change state, does NOT refresh idle
+        // Từ chối nếu đang STOPPED hoặc WAITING_UNSTOP_RESULT: KHÔNG đổi trạng thái, KHÔNG làm mới đồng hồ idle
         return SetResult::RejectedNotArmed;
     }
 
@@ -201,7 +206,7 @@ public:
         desired_throttle_ = 0;
         desired_steering_ = 0;
         pending_unstop_.reset();
-        last_activity_time_ = now; // Valid command committed
+        last_activity_time_ = now; // Đã ghi nhận lệnh hợp lệ
 
         if (conn_state_ == ConnectionState::Authenticated &&
              peer_readiness_ == PeerReadiness::Online) {
@@ -209,13 +214,13 @@ public:
             if (!seq) return std::nullopt;
             vctl::protocol::Stop msg;
             msg.command_seq = *seq;
-            msg.reason = 1; // USER_REQUEST
+            msg.reason = 1; // USER_REQUEST (người dùng yêu cầu dừng)
             return msg;
         }
         return std::nullopt;
     }
 
-    // Timeout management
+    // Quản lý các mốc thời gian (Timeouts)
     struct TimeoutEvents {
         bool auth_timed_out = false;
         bool unstop_timed_out = false;
@@ -225,7 +230,7 @@ public:
     TimeoutEvents check_timeouts(std::chrono::steady_clock::time_point now) {
         TimeoutEvents ev;
 
-        // 1. Auth timeout (7000ms from connect)
+        // 1. Quá hạn xác thực (7000ms từ lúc kết nối TCP)
         if (conn_state_ == ConnectionState::Authenticating) {
             if (now >= auth_deadline_) {
                 ev.auth_timed_out = true;
@@ -233,11 +238,11 @@ public:
             }
         }
 
-        // 2. UNSTOP timeout (1000ms from full frame send)
+        // 2. Quá hạn UNSTOP (1000ms từ lúc gửi xong toàn bộ frame)
         ev.unstop_timed_out = expire_unstop(now);
 
-        // 3. Operator idle timeout (2000ms from last valid committed command)
-        // Applies to WAITING_UNSTOP_RESULT, ARMED_WAIT_INPUT, and PUBLISHING
+        // 3. Quá hạn nhàn rỗi của người lái (2000ms từ lệnh hợp lệ cuối cùng)
+        // Áp dụng cho WAITING_UNSTOP_RESULT, ARMED_WAIT_INPUT và PUBLISHING
         if (op_state_ == OperatorState::Publishing ||
             op_state_ == OperatorState::ArmedWaitInput ||
             op_state_ == OperatorState::WaitingUnstopResult) {
@@ -256,7 +261,7 @@ public:
                     if (!seq) return ev;
                     vctl::protocol::Stop msg;
                     msg.command_seq = *seq;
-                    msg.reason = 3; // OPERATOR_IDLE
+                    msg.reason = 3; // OPERATOR_IDLE (quá thời gian không thao tác)
                     ev.idle_stop = msg;
                 }
             }
@@ -265,8 +270,8 @@ public:
         return ev;
     }
 
-    // Read-only deadline view for the event-loop wait. Expiry/priority remains
-    // exclusively in check_timeouts and result dispatch, never in poll readiness.
+    // Cung cấp mốc hạn chót gần nhất (chỉ đọc) cho vòng lặp chờ. Việc kiểm tra hết hạn/ưu tiên
+    // chỉ nằm trong check_timeouts và handle_unstop_result, không phụ thuộc poll readiness.
     std::optional<std::chrono::steady_clock::time_point> next_timeout_deadline() const {
         std::optional<std::chrono::steady_clock::time_point> deadline;
         const auto include = [&](auto value) {
@@ -299,7 +304,7 @@ public:
         return msg;
     }
 
-    // Accessors
+    // Các hàm đọc thuộc tính
     ConnectionState connection_state() const noexcept { return conn_state_; }
     PeerReadiness peer_readiness() const noexcept { return peer_readiness_; }
     OperatorState operator_state() const noexcept { return op_state_; }
@@ -307,18 +312,18 @@ public:
     std::int16_t desired_steering() const noexcept { return desired_steering_; }
 
 private:
-    // Narrow boundary fixture access; no production setter or runtime override.
+    // Quyền truy cập hẹp phục vụ fixture test biên; không dùng để chỉnh sửa trong bản chạy thật.
     friend struct ControllerSequenceTestAccess;
 
-    // One namespace for all three commands. UINT32_MAX is usable exactly once;
-    // failure returns no DTO and is terminal, never a sentinel sequence of zero.
+    // Một không gian số thứ tự chung cho cả 3 lệnh. UINT32_MAX chỉ dùng được đúng một lần;
+    // khi cạn kiệt sẽ trả về nullopt và kết thúc phiên, không bao giờ quay về 0.
     std::optional<std::uint32_t> next_seq() {
         if (conn_state_ != ConnectionState::Authenticated || sequence_exhausted_)
             return std::nullopt;
         if (command_seq_ == std::numeric_limits<std::uint32_t>::max()) {
             sequence_exhausted_ = true;
-            on_disconnected(); // STOPPED, neutral, no pending local activity.
-            return std::nullopt; // Owner must retire TX and close, not flush.
+            on_disconnected(); // Dừng cục bộ, đưa về trung tính, xóa hoạt động chờ.
+            return std::nullopt; // Bên gọi phải đóng TX và socket, không cố gửi thêm.
         }
         return ++command_seq_;
     }
@@ -326,8 +331,8 @@ private:
     bool expire_unstop(std::chrono::steady_clock::time_point now) {
         if (!pending_unstop_.has_value() || !pending_unstop_->send_completed ||
             now < pending_unstop_->deadline) return false;
-        // Terminal for this session, not a same-session retry opportunity.
-        // The owner must retire TX and close the socket immediately.
+        // Hết hạn là kết thúc phiên luôn, không thử lại trong cùng phiên.
+        // Bên gọi phải đóng TX và ngắt socket ngay lập tức.
         on_disconnected();
         return true;
     }

@@ -19,15 +19,15 @@
 
 using namespace vctl::controller;
 
-// Existing regression cases expect successful allocations. Keep every original
-// DTO assertion and additionally require the new fallible factory to succeed.
+// Các bài kiểm thử hồi quy kỳ vọng cấp phát thành công. Giữ nguyên mọi assertion DTO
+// ban đầu và bổ sung yêu cầu factory mới cũng phải thành công.
 vctl::protocol::ControlState control_snapshot(ControllerStateMachine& sm) {
     const auto control = sm.create_control_state();
     assert(control);
     return *control;
 }
 
-// ─── Test 1: Command Parser ──────────────────────────────────────────────────
+// ─── Bài test 1: Bộ phân tích cú pháp lệnh (Command Parser) ──────────────────
 void test_command_parser() {
     std::cout << "[TEST] Command parsing..." << std::endl;
 
@@ -90,7 +90,7 @@ void test_command_parser() {
     std::cout << "  -> Command parser: PASS" << std::endl;
 }
 
-// ─── Test 2: C03 — Set while STOPPED or WAITING ──────────────────────────────
+// ─── Bài test 2: C03 — Cấm set khi đang STOPPED hoặc WAITING ──────────────────
 void test_c03_set_while_stopped_or_waiting() {
     std::cout << "[TEST] C03: set while STOPPED / WAITING..." << std::endl;
 
@@ -127,7 +127,7 @@ void test_c03_set_while_stopped_or_waiting() {
     std::cout << "  -> C03: PASS" << std::endl;
 }
 
-// ─── Test 3: C05 — UNSTOP negative result ────────────────────────────────────
+// ─── Bài test 3: C05 — Kết quả UNSTOP thất bại từ xe ──────────────────────────
 void test_c05_unstop_negative_result() {
     std::cout << "[TEST] C05: UNSTOP negative result..." << std::endl;
 
@@ -157,7 +157,7 @@ void test_c05_unstop_negative_result() {
     std::cout << "  -> C05: PASS" << std::endl;
 }
 
-// ─── Test 4: C06 — Mismatched UNSTOP_RESULT ──────────────────────────────────
+// ─── Bài test 4: C06 — Bỏ qua UNSTOP_RESULT sai số thứ tự seq ─────────────────
 void test_c06_mismatched_unstop_result() {
     std::cout << "[TEST] C06: Mismatched UNSTOP_RESULT seq..." << std::endl;
 
@@ -186,7 +186,7 @@ void test_c06_mismatched_unstop_result() {
     std::cout << "  -> C06: PASS" << std::endl;
 }
 
-// ─── Test 5: C08 — Arming + 50ms publish ticks ───────────────────────────────
+// ─── Bài test 5: C08 — Mở khóa thành công + chu kỳ phát 50ms ──────────────────
 void test_c08_arming_and_publication() {
     std::cout << "[TEST] C08: Valid new setpoint after OK + publication..." << std::endl;
 
@@ -229,7 +229,7 @@ void test_c08_arming_and_publication() {
     std::cout << "  -> C08: PASS" << std::endl;
 }
 
-// ─── Test 6: C09 — Operator idle timeout ─────────────────────────────────────
+// ─── Bài test 6: C09 — Tự động phanh sau 2000ms người lái nhàn rỗi ──────────────
 void test_c09_operator_idle_timeout() {
     std::cout << "[TEST] C09: 2000ms operator idle timeout..." << std::endl;
 
@@ -313,7 +313,7 @@ void test_c09_operator_idle_timeout() {
     std::cout << "  -> C09: PASS (2000ms idle despite 50ms publishes; STOP seq=41, reason=3; wire round-trip)" << std::endl;
 }
 
-// ─── Test 7: C13 — Idle timeout while WAITING_UNSTOP_RESULT ──────────────────
+// ─── Bài test 7: C13 — Hết hạn nhàn rỗi khi đang WAITING_UNSTOP_RESULT ─────────
 void test_c13_idle_while_waiting_unstop() {
     std::cout << "[TEST] C13: Idle expires while WAITING_UNSTOP_RESULT..." << std::endl;
 
@@ -369,7 +369,7 @@ void test_c13_idle_while_waiting_unstop() {
     std::cout << "  -> C13: PASS (idle at 500ms cancels live UNSTOP; one STOP seq=2, reason=3; late OK ignored)" << std::endl;
 }
 
-// ─── Test 8: UNSTOP timeout precedes default operator idle (C07 timing only) ──
+// ─── Bài test 8: UNSTOP timeout (1000ms) xảy ra trước idle mặc định (2000ms) ─
 void test_unstop_timeout_precedes_default_idle() {
     std::cout << "[TEST] UNSTOP timeout precedence: 1000ms result vs default 2000ms idle..." << std::endl;
 
@@ -411,7 +411,7 @@ void test_unstop_timeout_precedes_default_idle() {
     std::cout << "  -> UNSTOP timeout precedence: PASS (1000ms retires local session; no idle STOP at 2000ms)" << std::endl;
 }
 
-// ─── Test 9: HMAC-SHA256 test vector ─────────────────────────────────────────
+// ─── Bài test 9: Vector kiểm thử chuẩn HMAC-SHA256 RFC 4231 ───────────────────
 void test_hmac_sha256() {
     std::cout << "[TEST] HMAC-SHA256 RFC 4231 test vector..." << std::endl;
 

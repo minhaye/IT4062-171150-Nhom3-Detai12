@@ -1,7 +1,7 @@
 #pragma once
 
-// command.hpp — Controller CLI command parser
-// Parses user line input into typed Command variants.
+// command.hpp — Bộ phân tích cú pháp lệnh người dùng cho Controller CLI
+// Bóc tách chuỗi ký tự người dùng nhập từ bàn phím thành các kiểu Command cụ thể.
 
 #include <cstdint>
 #include <optional>
@@ -10,20 +10,20 @@
 
 namespace vctl::controller {
 
-// ─── Parsed command types ──────────────────────────────────────────────────
+// ─── Các kiểu lệnh sau khi phân tích cú pháp ─────────────────────────────────
 
-struct CmdHelp   {};
-struct CmdStop   {};
-struct CmdUnstop {};
-struct CmdQuit   {};
+struct CmdHelp   {}; // Lệnh trợ giúp
+struct CmdStop   {}; // Lệnh phanh khẩn cấp
+struct CmdUnstop {}; // Lệnh yêu cầu mở khóa an toàn
+struct CmdQuit   {}; // Lệnh thoát ứng dụng
 
 struct CmdSet {
-    int throttle = 0;  // -100..100
-    int steering = 0;  // -100..100
+    int throttle = 0;  // Ga trong khoảng: -100..100
+    int steering = 0;  // Lái trong khoảng: -100..100
 };
 
-// ParseError is returned when the input is non-empty but malformed.
-// Empty / whitespace-only lines are silently ignored (nullopt).
+// ParseError được trả về khi người dùng nhập có nội dung nhưng sai cú pháp/tham số.
+// Các dòng trống hoặc chỉ chứa dấu cách sẽ bị bỏ qua trong im lặng (std::nullopt).
 struct ParseError {
     std::string message;
 };
@@ -31,9 +31,9 @@ struct ParseError {
 using Command = std::variant<CmdHelp, CmdStop, CmdUnstop, CmdQuit, CmdSet>;
 using ParseResult = std::variant<Command, ParseError>;
 
-// ─── Helpers ──────────────────────────────────────────────────────────────
+// ─── Các hàm bổ trợ xử lý chuỗi ─────────────────────────────────────────────
 
-// Trim leading/trailing whitespace.
+// Cắt bỏ khoảng trắng ở đầu và cuối chuỗi.
 inline std::string trim(const std::string& s) {
     std::size_t a = s.find_first_not_of(" \t\r\n");
     if (a == std::string::npos) return {};
@@ -41,7 +41,7 @@ inline std::string trim(const std::string& s) {
     return s.substr(a, b - a + 1);
 }
 
-// Try to parse a decimal integer with no extra text. Returns false on failure.
+// Thử chuyển đổi chuỗi thành số nguyên hệ thập phân, không chứa ký tự lạ. Trả về false nếu lỗi.
 inline bool parse_int(const std::string& tok, int& out) {
     if (tok.empty()) return false;
     try {
@@ -55,7 +55,7 @@ inline bool parse_int(const std::string& tok, int& out) {
     }
 }
 
-// Split a string into at most `max_parts` whitespace-delimited tokens.
+// Tách chuỗi thành các từ cách nhau bởi khoảng trắng (tối đa `max_parts` từ).
 inline std::vector<std::string> split(const std::string& s, int max_parts = 8) {
     std::vector<std::string> parts;
     std::size_t i = 0;
@@ -70,12 +70,13 @@ inline std::vector<std::string> split(const std::string& s, int max_parts = 8) {
     return parts;
 }
 
-// ─── Main parse function ───────────────────────────────────────────────────
+// ─── Hàm phân tích cú pháp chính ────────────────────────────────────────────
 
-// Returns:
-//   nullopt              — empty / whitespace-only line (no effect, no error)
-//   ParseResult(Command) — successfully parsed command
-//   ParseResult(ParseError) — non-empty but invalid input
+// Giá trị trả về:
+//   nullopt              — Dòng trống / toàn dấu cách (không làm gì, không báo lỗi)
+//   ParseResult(Command) — Lệnh phân tích cú pháp thành công
+//   ParseResult(ParseError) — Có nhập nội dung nhưng không hợp lệ
+
 inline std::optional<ParseResult> parse_command(const std::string& raw_line) {
     std::string line = trim(raw_line);
     if (line.empty()) return std::nullopt;

@@ -30,8 +30,8 @@ CONTROLLER_TEST_BINS := build/tests/test_controller
 .PHONY: vehicle-application-harness test-vehicle-application test-vehicle-application-real
 .PHONY: vehicle vehicle-runtime-harness test-vehicle-runtime test-vehicle-runtime-real
 .PHONY: test-simulated-backend test-vehicle-simulated-real
-.PHONY: controller test-controller
-.PHONY: test-physics-2d
+.PHONY: controller test-controller test-web-drive test-controller-web-drive test-fleet-script
+.PHONY: test-physics-2d test-simulation-bridge test-web-visualizer test-vehicle-visualizer demo-visualizer
 .PHONY: test-b02
 .PHONY: test-backend-compatibility
 .PHONY: test-hw01-async
@@ -86,7 +86,9 @@ all: vehicle-network-harness build/tests/test_vehicle_network
 all: vehicle-application-harness build/tests/test_vehicle_application
 all: vehicle vehicle-runtime-harness build/tests/test_vehicle_runtime
 all: build/tests/test_simulated_backend
-all: controller $(CONTROLLER_TEST_BINS)
+all: build/tests/test_physics_2d build/tests/test_simulation_bridge build/tests/test_web_visualizer
+all: build/bin/vctl-demo-visualizer
+all: controller $(CONTROLLER_TEST_BINS) build/tests/test_web_drive
 all: build/tests/test_b02_boundaries build/tests/test_b02_conformance
 all: build/tests/test_backend_compatibility
 all: build/tests/test_hw01_async
@@ -109,6 +111,22 @@ build/tests/controller_i05e_cli_fixture: tests/controller_i05e_cli_fixture.cpp t
 test-controller: $(CONTROLLER_TEST_BINS)
 	@./build/tests/test_controller
 
+# Web Drive (HTTP loopback for browser keyboard driving): parser/auth/routing + real loopback sockets.
+build/tests/test_web_drive: tests/test_web_drive.cpp $(CONTROLLER_HEADERS)
+	@mkdir -p build/tests
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_web_drive.cpp -o $@
+
+test-web-drive: build/tests/test_web_drive
+	@./build/tests/test_web_drive
+
+# Real vctl-controller process + Python MOCK Server (no OpenSSL): HTTP -> state machine -> wire frames.
+test-controller-web-drive: controller
+	@python3 tests/test_controller_web_drive.py build/bin/vctl-controller
+
+# Launcher script vs STUB binaries (no OpenSSL needed): args, pairs.tsv, PSK/token handling, cleanup.
+test-fleet-script:
+	@python3 tests/test_fleet_script.py
+
 build/tests/test_physics_2d: tests/test_physics_2d.cpp src/backends/physics_2d_model.cpp src/backends/physics_2d_model.hpp $(COMMON)
 	@mkdir -p build/tests
 	$(CXX) $(CPPFLAGS) -I. $(CXXFLAGS) $(LDFLAGS) tests/test_physics_2d.cpp src/backends/physics_2d_model.cpp $(COMMON) -o $@ $(LDLIBS)
@@ -116,12 +134,41 @@ build/tests/test_physics_2d: tests/test_physics_2d.cpp src/backends/physics_2d_m
 test-physics-2d: build/tests/test_physics_2d
 	@./build/tests/test_physics_2d
 
+# Read-only Visualizer: physics model + bridge + HTTP/SSE server (no OpenSSL needed).
+VIS_SOURCES := src/backends/physics_2d_model.cpp src/backends/web_visualizer.cpp
+VIS_HEADERS := src/backends/physics_2d_model.hpp src/backends/web_visualizer.hpp src/backends/web_assets.hpp src/backends/simulation_bridge.hpp
+
+build/tests/test_simulation_bridge: tests/test_simulation_bridge.cpp src/backends/simulation_bridge.hpp src/backends/physics_2d_model.cpp src/backends/physics_2d_model.hpp src/backends/vehicle_hardware_interface.hpp $(SIMULATED_BACKEND) src/backends/simulated_backend.hpp $(wildcard include/vctl/*.hpp)
+	@mkdir -p build/tests
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_simulation_bridge.cpp src/backends/physics_2d_model.cpp $(SIMULATED_BACKEND) -o $@
+
+test-simulation-bridge: build/tests/test_simulation_bridge
+	@./build/tests/test_simulation_bridge
+
+build/tests/test_web_visualizer: tests/test_web_visualizer.cpp $(VIS_SOURCES) $(VIS_HEADERS)
+	@mkdir -p build/tests
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_web_visualizer.cpp $(VIS_SOURCES) -o $@ -pthread
+
+test-web-visualizer: build/tests/test_web_visualizer
+	@./build/tests/test_web_visualizer
+
+# Real Agent process with VCTL_VISUALIZER_PORT: HTTP/SSE reachable, no Server/Controller needed.
+test-vehicle-visualizer: vehicle
+	@python3 tests/test_vehicle_visualizer.py build/bin/vctl-vehicle-agent
+
+# Standalone demo (no Server/Agent/OpenSSL): physics + Visualizer + keyboard driving from the page.
+demo-visualizer: build/bin/vctl-demo-visualizer
+
+build/bin/vctl-demo-visualizer: src/backends/demo_visualizer.cpp src/controller/command.hpp $(VIS_SOURCES) $(VIS_HEADERS)
+	@mkdir -p build/bin
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) src/backends/demo_visualizer.cpp $(VIS_SOURCES) -o $@ -pthread
+
 vehicle: build/bin/vctl-vehicle-agent
 vehicle-runtime-harness: build/tests/vehicle-runtime-harness
 
-build/bin/vctl-vehicle-agent: src/vehicle/main.cpp $(SIMULATED_BACKEND) src/backends/simulated_backend.hpp $(AGENT_RUNTIME) $(AGENT_HEADERS) $(COMMON) $(wildcard include/vctl/*.hpp)
+build/bin/vctl-vehicle-agent: src/vehicle/main.cpp $(SIMULATED_BACKEND) src/backends/simulated_backend.hpp $(AGENT_RUNTIME) $(AGENT_HEADERS) $(VIS_SOURCES) $(VIS_HEADERS) $(COMMON) $(wildcard include/vctl/*.hpp)
 	@mkdir -p build/bin
-	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) src/vehicle/main.cpp $(SIMULATED_BACKEND) $(AGENT_RUNTIME) $(COMMON) -o $@ -lcrypto
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) src/vehicle/main.cpp $(SIMULATED_BACKEND) $(VIS_SOURCES) $(AGENT_RUNTIME) $(COMMON) -o $@ -pthread -lcrypto
 
 build/tests/test_simulated_backend: tests/test_simulated_backend.cpp tests/test_vehicle_network.cpp $(SIMULATED_BACKEND) src/backends/simulated_backend.hpp $(AGENT_RUNTIME) $(AGENT_HEADERS) $(COMMON) $(wildcard include/vctl/*.hpp)
 	@mkdir -p build/tests
@@ -324,7 +371,8 @@ test: test-vehicle-network test-vehicle-network-real
 test: test-vehicle-application test-vehicle-application-real
 test: test-vehicle-runtime test-vehicle-runtime-real
 test: test-simulated-backend test-vehicle-simulated-real
-test: test-controller
+test: test-controller test-web-drive test-controller-web-drive test-fleet-script
+test: test-physics-2d test-simulation-bridge test-web-visualizer test-vehicle-visualizer
 test: test-b02
 test: test-backend-compatibility
 test: test-hw01-async
