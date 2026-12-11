@@ -30,6 +30,7 @@ using namespace std::chrono_literals;
 
 inline constexpr auto AUTH_TIMEOUT = 5000ms;
 inline constexpr auto TX_STALL_TIMEOUT = 1000ms;
+inline constexpr auto POLL_MAX_WAIT = 50ms;
 inline constexpr std::size_t MAX_PEERS = 64;
 inline constexpr std::size_t MAX_REQUIRED_EVENTS = 16;
 
@@ -110,6 +111,7 @@ struct Server {
     void receive(Peer& peer);
     void cleanup();
     void deadlines(Clock::time_point now);
+    int poll_timeout_ms(Clock::time_point now) const;
 };
 
 } // namespace vctl::server_runtime

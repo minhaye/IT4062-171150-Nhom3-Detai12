@@ -122,4 +122,32 @@ void Server::deadlines(Clock::time_point now) {
     }
 }
 
+// Tính thời gian chờ poll theo mốc hết hạn gần nhất, chặn trên 50 ms.
+// Dùng chung đúng 4 hạn với deadlines(); làm tròn lên phần dương dưới 1 ms.
+int Server::poll_timeout_ms(Clock::time_point now) const {
+    auto wait = std::chrono::duration_cast<Clock::duration>(POLL_MAX_WAIT);
+    auto consider = [&](Clock::time_point deadline) {
+        if (deadline <= now) {
+            wait = Clock::duration::zero();
+            return;
+        }
+        const auto remaining = deadline - now;
+        if (remaining < wait) wait = remaining;
+    };
+    for (const auto& peer : peers) {
+        if (peer.closed) continue;
+        if (peer.phase == Phase::AwaitResponse) consider(peer.deadline);
+        if (peer.tx_progress) consider(*peer.tx_progress + TX_STALL_TIMEOUT);
+    }
+    for (const auto& entry : flows) {
+        const auto& state = entry.second;
+        if (const auto deadline = state.gate.receipt_deadline()) consider(*deadline);
+        if (state.unstop && state.unstop->canceled)
+            consider(state.unstop->cancellation_deadline);
+    }
+    if (wait <= Clock::duration::zero()) return 0;
+    const auto ms = std::chrono::ceil<std::chrono::milliseconds>(wait);
+    return static_cast<int>(std::min(ms, POLL_MAX_WAIT).count());
+}
+
 } // namespace vctl::server_runtime

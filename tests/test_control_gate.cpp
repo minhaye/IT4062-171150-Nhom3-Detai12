@@ -20,9 +20,11 @@ int main() {
 
     // Chưa gửi byte nào thì luôn chọn snapshot mới nhất.
     ControlGate gate;
+    assert(!gate.receipt_deadline().has_value());
     gate.offer(state(100), 11);
     gate.offer(state(101), 11);
     assert(gate.stage() == Stage::Selected);
+    assert(!gate.receipt_deadline().has_value());
     assert(gate.selected()->control.control_seq == 101);
     assert(!gate.has_outstanding_barrier());
     assert(gate.acknowledge(101, t) == Receipt::Unsolicited);
@@ -31,6 +33,7 @@ int main() {
     // Barrier chỉ chiếm từ byte dương đầu tiên, receipt timer chờ full send.
     assert(gate.on_positive_tx(1));
     assert(gate.stage() == Stage::PartialTx);
+    assert(!gate.receipt_deadline().has_value());
     gate.offer(state(102), 11);
     gate.offer(state(103), 11);
     gate.offer(state(104), 11);
@@ -41,6 +44,7 @@ int main() {
     assert(gate.on_positive_tx(7));
     assert(gate.on_full_tx(t + 2000ms));
     assert(gate.stage() == Stage::AwaitReceipt);
+    assert(gate.receipt_deadline() == t + 2500ms);
     assert(!gate.on_full_tx(t + 2100ms));
     assert(!gate.receipt_expired(t + 2499ms));
     assert(gate.receipt_expired(t + 2500ms));
@@ -49,6 +53,7 @@ int main() {
     // Wrong seq không hủy barrier, đúng seq trước deadline mới retire.
     assert(gate.acknowledge(100, t + 2400ms) == Receipt::WrongSequence);
     assert(gate.acknowledge(101, t + 2400ms) == Receipt::Matched);
+    assert(!gate.receipt_deadline().has_value());
     assert(gate.stage() == Stage::Selected);
     assert(gate.selected()->control.control_seq == 104);
     assert(!gate.latest_pending());
@@ -83,7 +88,9 @@ int main() {
     gate.offer(state(20), 22);
     assert(gate.on_positive_tx(1));
     assert(gate.on_full_tx(t));
+    assert(gate.receipt_deadline() == t + 500ms);
     gate.reset_for_vehicle_disconnect();
+    assert(!gate.receipt_deadline().has_value());
     assert(gate.stage() == Stage::Idle);
     assert(!gate.has_outstanding_barrier());
     assert(gate.acknowledge(20, t + 20ms) == Receipt::Unsolicited);
