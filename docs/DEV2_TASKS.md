@@ -1,5 +1,7 @@
 # Dev2 — start here
 
+**Current requested work:** See [DEV2-FINAL-01](DEV2_FINAL_01.md) for the active correction package targeting the reviewed PR #26 candidate and endpoint/simulation completion. The sections below record the historical `5de39b4` (PR #23) baseline guide and B05 roadmap plan; existing approved contracts remain authoritative, and pending decisions remain unapproved until explicitly agreed by both owners.
+
 The reviewed production baseline is `5de39b45de5c911c2ebb2b9e14e7494a105005c1` (PR #23). The Server, Controller CLI and logical Agent already work through production entrypoints; the physics model is separate, and there is no supported GUI or integrated map. The objective is a reusable standalone control panel and a real two-computer spatial demo, starting with three pairs and retaining the separate 16-pair qualification.
 
 ## Confirm before touching source
