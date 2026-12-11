@@ -32,7 +32,13 @@ bool Server::has_control_work(const Peer& peer) {
     const auto c = credentials.find(peer.owner_id);
     if (c == credentials.end() || c->second.role != server::EndpointRole::Vehicle) return false;
     const auto& state = flows.at(peer.pair_id);
-    return state.active && state.gate.stage() == server::ControlGate::Stage::Selected;
+    if (!state.active || state.gate.stage() != server::ControlGate::Stage::Selected)
+        return false;
+    const auto& selected = state.gate.selected();
+    // Không bắt đầu gửi CONTROL_STATE từ Controller đã đóng trong cùng lượt poll.
+    const Peer* controller = counterpart(peer);
+    return selected && controller &&
+           controller->generation == selected->controller_generation;
 }
 
 // Cho biết còn khung, sự kiện hoặc snapshot cần gửi để đăng ký POLLOUT.
@@ -54,7 +60,9 @@ void Server::sync_zero_byte_tx(Peer& peer) {
     if (peer.tx_kind == TxKind::Control) {
         const auto& state = flow(peer);
         const auto& selected = state.gate.selected();
-        if (!state.active || !selected ||
+        const Peer* controller = counterpart(peer);
+        if (!state.active || !selected || !controller ||
+            controller->generation != selected->controller_generation ||
             selected->control.control_seq != peer.tx_control_seq ||
             selected->controller_generation != peer.tx_controller_generation ||
             !peer.required.empty()) {

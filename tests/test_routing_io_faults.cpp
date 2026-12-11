@@ -46,6 +46,8 @@ struct Script {
 std::map<int, Script> sends, receives;
 std::map<int, unsigned> turn_sends, turn_receives;
 bool loop_running = false;
+int captured_poll_timeout = -1;
+std::function<void()> now_hook;
 std::function<int(pollfd*, nfds_t)> poll_script;
 std::deque<int> accepts;
 
@@ -852,11 +854,811 @@ void challenge_full_send_clock() {
     check(peer.phase == Phase::Closing, "auth deadline exact");
     f.flush(); f.router.cleanup(); f.expect({protocol::AuthResult{4}}, 2, true); f.healthy();
 }
+
+struct LoopPeer {
+    std::string id;
+    int server_fd;
+    net::UniqueFd socket;
+    protocol::FrameParser parser;
+    std::vector<protocol::Message> rx_msgs;
+    bool online = false;
+    bool eof = false;
+    bool challenged = false;
+    int auth_code = -1;
+};
+
+LoopPeer make_loop_peer(const std::string& id) {
+    int pair[2];
+    check(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair) == 0,
+          "loop peer socketpair");
+    accepts.push_back(pair[0]);
+    return LoopPeer{id, pair[0], net::UniqueFd{pair[1]}, {}, {}, false, false, false, -1};
+}
+
+void drain_loop_peer(LoopPeer& p, const server::CredentialMap& credentials, bool auto_auth = true) {
+    bool eof = false;
+    const auto bytes = drain(p.socket.get(), &eof);
+    p.eof = p.eof || eof;
+    const auto parsed = p.parser.feed(bytes.data(), bytes.size(), [&](protocol::RawFrame&& raw) {
+        const auto msg = std::get<protocol::Message>(
+            protocol::decode_payload(raw.message_type, raw.payload));
+        p.rx_msgs.push_back(msg);
+        if (const auto* ch = std::get_if<protocol::AuthChallenge>(&msg)) {
+            p.challenged = true;
+            if (auto_auth) {
+                protocol::AuthResponse resp{};
+                check(auth::encode_client_id(p.id, resp.client_id_field), "encode loop id");
+                resp.authenticator = *auth::compute_authenticator(
+                    credentials.at(p.id).secret, ch->nonce, resp.client_id_field);
+                write_bytes(p.socket.get(), encode(resp));
+            }
+        } else if (const auto* ar = std::get_if<protocol::AuthResult>(&msg)) {
+            p.auth_code = ar->result_code;
+        } else if (const auto* st = std::get_if<protocol::PeerStatus>(&msg)) {
+            if (st->peer_state == 1) p.online = true;
+        }
+    });
+    check(parsed.status == protocol::ParseStatus::Ok, "loop peer frame parse ok");
+}
+
+void same_pass_controller_retirement_zero_byte() {
+    // Subcases 1-3: actual run() loop where Controller (peers[0]) closes in the same
+    // poll() pass that Vehicle (peers[1]) has POLLOUT, with healthy pair p2 (c2, v2).
+    for (int mode = 0; mode < 4; ++mode) {
+        const auto baseline = fd_count();
+        auto credentials = config(2);
+        for (auto& entry : credentials) entry.second.secret.assign(32, 0x31);
+        std::vector<LoopPeer> lp;
+        lp.push_back(make_loop_peer("c1")); // peers[0]
+        lp.push_back(make_loop_peer("v1")); // peers[1]
+        lp.push_back(make_loop_peer("c2")); // peers[2]
+        lp.push_back(make_loop_peer("v2")); // peers[3]
+
+        sends.clear(); receives.clear();
+        fake_now = Clock::time_point{10s};
+        loop_running = true; stop_requested = 0;
+        int stage = 0, turns = 0;
+        bool same_pass = false;
+        bool p2_progressed = false;
+        std::size_t v1_cursor = 0;
+        std::vector<protocol::Message> v1_after;
+        Clock::time_point stall_origin{};
+
+        poll_script = [&](pollfd* fds, nfds_t count) {
+            check(++turns < 80, "CF-01 zero-byte bounded turns");
+            for (auto& p : lp) drain_loop_peer(p, credentials, true);
+
+            if (stage == 0 && lp[0].online && lp[1].online && lp[2].online && lp[3].online) {
+                v1_cursor = lp[1].rx_msgs.size();
+                if (mode == 1) {
+                    // Pending-only during AwaitReceipt: c1 sends ControlState{1} (delivered),
+                    // then ControlState{2} (pending_); later c1 EOF + v1 ControlReceived{1} in same pass.
+                    write_bytes(lp[0].socket.get(), encode(protocol::ControlState{1, 10, -10}));
+                    stage = 1;
+                } else if (mode == 3) {
+                    // Controller TX stall at 1000ms + Vehicle POLLOUT in same pass:
+                    // start c1 stall 500ms earlier than v1 so only c1 expires at +1000ms.
+                    sends[lp[0].server_fd] = Script{{}, -EAGAIN, 0};
+                    sends[lp[1].server_fd] = Script{{}, -EAGAIN, 0};
+                    stall_origin = fake_now;
+                    write_bytes(lp[1].socket.get(), encode(protocol::Telemetry{1, 0, 5, -5}));
+                    stage = 1;
+                } else {
+                    // mode 0: selected-at-zero + clean EOF; mode 2: selected-at-zero + malformed/POLLERR
+                    sends[lp[1].server_fd] = Script{{}, -EAGAIN, 0};
+                    write_bytes(lp[0].socket.get(), encode(protocol::ControlState{1, 10, -10}));
+                    stage = 1;
+                }
+            } else if (stage == 1) {
+                if (mode == 1) {
+                    bool got1 = false;
+                    for (std::size_t i = v1_cursor; i < lp[1].rx_msgs.size(); ++i) {
+                        if (std::holds_alternative<protocol::ControlState>(lp[1].rx_msgs[i])) got1 = true;
+                    }
+                    if (got1) {
+                        v1_cursor = lp[1].rx_msgs.size();
+                        write_bytes(lp[0].socket.get(), encode(protocol::ControlState{2, 20, -20}));
+                        stage = 2;
+                    }
+                } else if (mode == 3) {
+                    if (sends.at(lp[0].server_fd).calls >= 1 && sends.at(lp[1].server_fd).calls == 0) {
+                        fake_now = stall_origin + 500ms;
+                        write_bytes(lp[0].socket.get(), encode(protocol::ControlState{1, 10, -10}));
+                    } else if (sends.at(lp[1].server_fd).calls >= 1) {
+                        fake_now = stall_origin + 1000ms;
+                        sends.erase(lp[1].server_fd);
+                        stage = 2;
+                    }
+                } else if (sends.at(lp[1].server_fd).calls >= 1) {
+                    if (mode == 0) {
+                        ::shutdown(lp[0].socket.get(), SHUT_WR);
+                    } else {
+                        // Malformed header from Controller
+                        write_bytes(lp[0].socket.get(), Bytes{'B', 'A', 'D', '!', 3, 5, 0, 0});
+                    }
+                    sends.erase(lp[1].server_fd);
+                    stage = 2;
+                }
+            } else if (stage == 2 && mode == 1) {
+                // Trigger c1 EOF and v1 ControlReceived{1} in the same poll pass.
+                ::shutdown(lp[0].socket.get(), SHUT_WR);
+                write_bytes(lp[1].socket.get(), encode(protocol::ControlReceived{1}));
+                stage = 3;
+            } else if ((stage == 2 && mode != 1) || (stage == 3 && mode == 1)) {
+                for (; v1_cursor < lp[1].rx_msgs.size(); ++v1_cursor)
+                    v1_after.push_back(lp[1].rx_msgs[v1_cursor]);
+                bool saw_offline = false;
+                for (const auto& m : v1_after) {
+                    if (const auto* ps = std::get_if<protocol::PeerStatus>(&m)) {
+                        if (ps->peer_state == 0 && ps->reason == (mode == 0 || mode == 1 ? 2 : 3))
+                            saw_offline = true;
+                    }
+                }
+                if (saw_offline) {
+                    // Verify healthy unrelated pair p2 still exchanges control/receipt cleanly.
+                    write_bytes(lp[2].socket.get(), encode(protocol::ControlState{1, 15, -15}));
+                    stage = 4;
+                }
+            } else if (stage == 4) {
+                for (const auto& m : lp[3].rx_msgs) {
+                    if (const auto* cs = std::get_if<protocol::ControlState>(&m)) {
+                        if (cs->control_seq == 1) {
+                            write_bytes(lp[3].socket.get(), encode(protocol::ControlReceived{1}));
+                            p2_progressed = true;
+                            stop_requested = 1;
+                            return 0;
+                        }
+                    }
+                }
+            }
+
+            const int ready = __real_poll(fds, count, 0);
+            if ((stage == 2 && mode != 1) || (stage == 3 && mode == 1)) {
+                short c1_rev = 0, v1_rev = 0;
+                for (nfds_t i = 1; i < count; ++i) {
+                    if (fds[i].fd == lp[0].server_fd) c1_rev = fds[i].revents;
+                    if (fds[i].fd == lp[1].server_fd) v1_rev = fds[i].revents;
+                }
+                if (mode == 3) {
+                    if (v1_rev & POLLOUT) same_pass = true;
+                } else if ((c1_rev & POLLIN) && (v1_rev & POLLOUT)) {
+                    same_pass = true;
+                } else if (mode == 1 && (c1_rev & POLLIN)) {
+                    same_pass = true;
+                }
+            }
+            if (!accepts.empty()) { fds[0].revents |= POLLIN; return ready + 1; }
+            return ready;
+        };
+
+        try {
+            check(run("127.0.0.1", 0, credentials) == 0, "CF-01 zero-byte run exit");
+        } catch (...) {
+            poll_script = {}; loop_running = false; stop_requested = 0;
+            for (int fd : accepts) ::close(fd);
+            accepts.clear(); sends.clear(); receives.clear(); lp.clear();
+            throw;
+        }
+        poll_script = {}; loop_running = false; stop_requested = 0;
+        sends.clear(); receives.clear(); accepts.clear(); lp.clear();
+        check(same_pass && p2_progressed, "CF-01 same-pass observed and p2 healthy");
+        for (const auto& m : v1_after) {
+            check(!std::holds_alternative<protocol::ControlState>(m),
+                  "CF-01 zero-byte ControlState must not start after Controller closure");
+        }
+        check(fd_count() == baseline, "CF-01 zero-byte FD recovery");
+    }
+
+    // Subcase 4: POLLERR on Controller in same pass as Vehicle POLLOUT with zero-byte ControlState.
+    {
+        const auto baseline = fd_count();
+        auto credentials = config(2);
+        for (auto& entry : credentials) entry.second.secret.assign(32, 0x32);
+        std::vector<LoopPeer> lp;
+        lp.push_back(make_loop_peer("c1"));
+        lp.push_back(make_loop_peer("v1"));
+        lp.push_back(make_loop_peer("c2"));
+        lp.push_back(make_loop_peer("v2"));
+        sends.clear(); receives.clear();
+        fake_now = Clock::time_point{10s};
+        loop_running = true; stop_requested = 0;
+        int stage = 0, turns = 0;
+        std::size_t v1_cursor = 0;
+        std::vector<protocol::Message> v1_after;
+        bool p2_progressed = false;
+
+        poll_script = [&](pollfd* fds, nfds_t count) {
+            check(++turns < 60, "CF-01 POLLERR bounded turns");
+            for (auto& p : lp) drain_loop_peer(p, credentials, true);
+            if (stage == 0 && lp[0].online && lp[1].online && lp[2].online && lp[3].online) {
+                v1_cursor = lp[1].rx_msgs.size();
+                sends[lp[1].server_fd] = Script{{}, -EAGAIN, 0};
+                write_bytes(lp[0].socket.get(), encode(protocol::ControlState{1, 10, -10}));
+                stage = 1;
+            } else if (stage == 1 && sends.at(lp[1].server_fd).calls >= 1) {
+                sends.erase(lp[1].server_fd);
+                stage = 2;
+            } else if (stage == 2) {
+                for (; v1_cursor < lp[1].rx_msgs.size(); ++v1_cursor)
+                    v1_after.push_back(lp[1].rx_msgs[v1_cursor]);
+                for (const auto& m : v1_after) {
+                    if (const auto* ps = std::get_if<protocol::PeerStatus>(&m)) {
+                        if (ps->peer_state == 0 && ps->reason == 3) {
+                            write_bytes(lp[2].socket.get(), encode(protocol::ControlState{1, 15, -15}));
+                            stage = 3;
+                        }
+                    }
+                }
+            } else if (stage == 3) {
+                for (const auto& m : lp[3].rx_msgs) {
+                    if (std::holds_alternative<protocol::ControlState>(m)) {
+                        write_bytes(lp[3].socket.get(), encode(protocol::ControlReceived{1}));
+                        p2_progressed = true;
+                        stop_requested = 1;
+                        return 0;
+                    }
+                }
+            }
+            int ready = __real_poll(fds, count, 0);
+            if (stage == 2) {
+                for (nfds_t i = 1; i < count; ++i) {
+                    if (fds[i].fd == lp[0].server_fd) {
+                        fds[i].revents |= POLLERR;
+                        ++ready;
+                    }
+                }
+            }
+            if (!accepts.empty()) { fds[0].revents |= POLLIN; return ready + 1; }
+            return ready;
+        };
+        check(run("127.0.0.1", 0, credentials) == 0, "CF-01 POLLERR exit");
+        poll_script = {}; loop_running = false; stop_requested = 0;
+        sends.clear(); receives.clear(); accepts.clear(); lp.clear();
+        check(p2_progressed, "CF-01 POLLERR p2 healthy");
+        for (const auto& m : v1_after) {
+            check(!std::holds_alternative<protocol::ControlState>(m),
+                  "CF-01 POLLERR must prevent zero-byte ControlState");
+        }
+        check(fd_count() == baseline, "CF-01 POLLERR FD recovery");
+    }
+
+    // Subcase 5: Closure by another peer in the same pass via required queue overflow.
+    {
+        Fixture f;
+        f.rx(protocol::ControlState{1, 10, -10});
+        f.pause(0);
+        for (int i = 0; i < 16; ++i)
+            check(f.router.required(f.peer(1), protocol::VehicleStatus{0, 4}), "fill c1 required");
+        f.rx(protocol::VehicleStatus{0, 4}, 2); // 17th overflows & closes c1 before cleanup()
+        check(f.peer(1).closed, "c1 closed by required overflow");
+        f.flush(2);
+        f.expect({}, 2); // Zero bytes of ControlState{1} started on v1!
+        f.router.cleanup();
+        f.flush(2);
+        f.expect({protocol::PeerStatus{0, 3}}, 2);
+        f.healthy();
+    }
+}
+
+void same_pass_controller_retirement_partial() {
+    for (const std::size_t offset : {std::size_t{1}, std::size_t{15}}) {
+        const auto baseline = fd_count();
+        auto credentials = config(2);
+        for (auto& entry : credentials) entry.second.secret.assign(32, 0x33);
+        std::vector<LoopPeer> lp;
+        lp.push_back(make_loop_peer("c1")); // peers[0]
+        lp.push_back(make_loop_peer("v1")); // peers[1]
+        lp.push_back(make_loop_peer("c2")); // peers[2]
+        lp.push_back(make_loop_peer("v2")); // peers[3]
+
+        sends.clear(); receives.clear();
+        fake_now = Clock::time_point{10s};
+        loop_running = true; stop_requested = 0;
+        int stage = 0, turns = 0;
+        bool same_pass = false;
+        std::size_t v1_cursor = 0;
+        std::vector<protocol::Message> v1_after;
+        bool replacement_blocked = false, replacement_activated = false, p2_progressed = false;
+
+        poll_script = [&](pollfd* fds, nfds_t count) {
+            check(++turns < 80, "CF-01 partial bounded turns");
+            for (auto& p : lp) drain_loop_peer(p, credentials, true);
+
+            if (stage == 0 && lp[0].online && lp[1].online && lp[2].online && lp[3].online) {
+                v1_cursor = lp[1].rx_msgs.size();
+                sends[lp[1].server_fd] = Script{{static_cast<int>(offset)}, -EAGAIN, 0};
+                write_bytes(lp[0].socket.get(), encode(protocol::ControlState{1, 10, -10}));
+                stage = 1;
+            } else if (stage == 1 && sends.at(lp[1].server_fd).calls >= 1) {
+                // Queue a pending snapshot {2} while {1} is partial, then trigger same-pass EOF + POLLOUT.
+                write_bytes(lp[0].socket.get(), encode(protocol::ControlState{2, 20, -20}));
+                ::shutdown(lp[0].socket.get(), SHUT_WR);
+                sends.erase(lp[1].server_fd);
+                stage = 2;
+            } else if (stage == 2) {
+                for (; v1_cursor < lp[1].rx_msgs.size(); ++v1_cursor)
+                    v1_after.push_back(lp[1].rx_msgs[v1_cursor]);
+                bool saw_ctrl1 = false, saw_offline = false;
+                for (const auto& m : v1_after) {
+                    if (const auto* cs = std::get_if<protocol::ControlState>(&m)) {
+                        check(cs->control_seq == 1, "pending {2} must never be sent after retirement");
+                        saw_ctrl1 = true;
+                    } else if (const auto* ps = std::get_if<protocol::PeerStatus>(&m)) {
+                        if (ps->peer_state == 0 && ps->reason == 2) {
+                            check(saw_ctrl1, "OFFLINE must follow completed partial ControlState{1}");
+                            saw_offline = true;
+                        }
+                    }
+                }
+                if (saw_offline) {
+                    lp.push_back(make_loop_peer("c1")); // replacement Controller at index 4
+                    stage = 3;
+                }
+            } else if (stage == 3 && lp.size() == 5 && lp[4].auth_code == 0) {
+                replacement_blocked = !lp[4].online;
+                check(replacement_blocked, "replacement Controller must stay WAITING before receipt");
+                write_bytes(lp[1].socket.get(), encode(protocol::ControlReceived{1}));
+                stage = 4;
+            } else if (stage == 4 && lp[4].online) {
+                replacement_activated = true;
+                write_bytes(lp[4].socket.get(), encode(protocol::ControlState{1, 25, -25}));
+                write_bytes(lp[2].socket.get(), encode(protocol::ControlState{1, 30, -30}));
+                stage = 5;
+            } else if (stage == 5) {
+                bool got_new_p1 = false, got_p2 = false;
+                for (; v1_cursor < lp[1].rx_msgs.size(); ++v1_cursor) {
+                    const auto& m = lp[1].rx_msgs[v1_cursor];
+                    if (const auto* cs = std::get_if<protocol::ControlState>(&m)) {
+                        if (cs->control_seq == 1 && cs->throttle == 25) got_new_p1 = true;
+                    }
+                }
+                for (const auto& m : lp[3].rx_msgs) {
+                    if (const auto* cs = std::get_if<protocol::ControlState>(&m)) {
+                        if (cs->control_seq == 1 && cs->throttle == 30) got_p2 = true;
+                    }
+                }
+                if (got_new_p1 && got_p2) {
+                    write_bytes(lp[1].socket.get(), encode(protocol::ControlReceived{1}));
+                    write_bytes(lp[3].socket.get(), encode(protocol::ControlReceived{1}));
+                    p2_progressed = true;
+                    stop_requested = 1;
+                    return 0;
+                }
+            }
+
+            const int ready = __real_poll(fds, count, 0);
+            if (stage == 2 && !same_pass) {
+                short c1_rev = 0, v1_rev = 0;
+                for (nfds_t i = 1; i < count; ++i) {
+                    if (fds[i].fd == lp[0].server_fd) c1_rev = fds[i].revents;
+                    if (fds[i].fd == lp[1].server_fd) v1_rev = fds[i].revents;
+                }
+                if ((c1_rev & POLLIN) && (v1_rev & POLLOUT)) same_pass = true;
+            }
+            if (!accepts.empty()) { fds[0].revents |= POLLIN; return ready + 1; }
+            return ready;
+        };
+
+        check(run("127.0.0.1", 0, credentials) == 0, "CF-01 partial run exit");
+        poll_script = {}; loop_running = false; stop_requested = 0;
+        sends.clear(); receives.clear(); accepts.clear(); lp.clear();
+        check(same_pass && replacement_blocked && replacement_activated && p2_progressed,
+              "CF-01 partial-TX retirement and replacement order");
+        check(fd_count() == baseline, "CF-01 partial FD recovery");
+    }
+}
+
+void poll_timeout_nearest_deadline() {
+    // Subcase 1: Idle cap, SendingChallenge, AwaitResponse (50, 2, 1, sub-ms->1), and retirement.
+    {
+        const auto baseline = fd_count();
+        auto credentials = config(1);
+        for (auto& entry : credentials) entry.second.secret.assign(32, 0x41);
+        std::vector<LoopPeer> lp;
+        sends.clear(); receives.clear(); accepts.clear();
+        fake_now = Clock::time_point{10s};
+        loop_running = true; stop_requested = 0;
+        int stage = 0, turns = 0;
+        Clock::time_point challenge_at{};
+
+        poll_script = [&](pollfd* fds, nfds_t count) {
+            check(++turns < 40, "CF-02 auth timeout bounded");
+            for (auto& p : lp) drain_loop_peer(p, credentials, false);
+
+            if (stage == 0) {
+                check(captured_poll_timeout == 50, "idle cap must be 50ms");
+                lp.push_back(make_loop_peer("c1"));
+                sends[lp[0].server_fd] = Script{{1}, -EAGAIN, 0}; // Partial AuthChallenge
+                stage = 1;
+            } else if (stage == 1 && sends.at(lp[0].server_fd).calls >= 1) {
+                check(captured_poll_timeout == 50, "SendingChallenge uses TX stall cap 50ms, not unset deadline");
+                sends.erase(lp[0].server_fd);
+                stage = 2;
+            } else if (stage == 2 && lp[0].challenged) {
+                challenge_at = fake_now;
+                check(captured_poll_timeout == 50, "fresh AwaitResponse capped at 50ms");
+                fake_now = challenge_at + 4950ms;
+                stage = 3;
+            } else if (stage == 3) {
+                check(captured_poll_timeout == 50, "50ms remaining -> 50ms");
+                fake_now = challenge_at + 4998ms + 500us; // 1.5ms remaining -> ceil to 2ms
+                stage = 4;
+            } else if (stage == 4) {
+                check(captured_poll_timeout == 2, "1.5ms remaining must ceil to 2ms");
+                fake_now = challenge_at + 4999ms; // 1ms remaining -> 1ms
+                stage = 5;
+            } else if (stage == 5) {
+                check(captured_poll_timeout == 1, "1ms remaining must be 1ms");
+                fake_now = challenge_at + 4999ms + 999us; // 1us remaining -> ceil to 1ms
+                stage = 6;
+            } else if (stage == 6) {
+                check(captured_poll_timeout == 1, "1us remaining must ceil to 1ms");
+                // Authenticate before 5000ms and confirm retired auth timer no longer constrains poll.
+                const auto* ch = std::get_if<protocol::AuthChallenge>(&lp[0].rx_msgs.front());
+                check(ch != nullptr, "challenge present");
+                protocol::AuthResponse resp{};
+                check(auth::encode_client_id("c1", resp.client_id_field), "encode c1");
+                resp.authenticator = *auth::compute_authenticator(
+                    credentials.at("c1").secret, ch->nonce, resp.client_id_field);
+                write_bytes(lp[0].socket.get(), encode(resp));
+                stage = 7;
+            } else if (stage == 7 && lp[0].auth_code == 0) {
+                fake_now = challenge_at + 5100ms;
+                stage = 8;
+            } else if (stage == 8) {
+                check(captured_poll_timeout == 50, "retired auth deadline must return to 50ms");
+                stop_requested = 1;
+                return 0;
+            }
+            const int ready = __real_poll(fds, count, 0);
+            if (!accepts.empty()) { fds[0].revents |= POLLIN; return ready + 1; }
+            return ready;
+        };
+        check(run("127.0.0.1", 0, credentials) == 0, "CF-02 subcase 1 exit");
+        poll_script = {}; loop_running = false; stop_requested = 0;
+        sends.clear(); accepts.clear(); lp.clear();
+        check(fd_count() == baseline, "CF-02 subcase 1 FD recovery");
+    }
+
+    // Subcase 1b: Expired deadline observed by poll_timeout_ms() must clamp to 0ms.
+    {
+        const auto baseline = fd_count();
+        auto credentials = config(1);
+        for (auto& entry : credentials) entry.second.secret.assign(32, 0x42);
+        std::vector<LoopPeer> lp;
+        lp.push_back(make_loop_peer("c1"));
+        sends.clear(); receives.clear();
+        fake_now = Clock::time_point{10s};
+        loop_running = true; stop_requested = 0;
+        int stage = 0, turns = 0;
+        Clock::time_point challenge_at{};
+        int now_calls = 0;
+
+        poll_script = [&](pollfd* fds, nfds_t count) {
+            check(++turns < 30, "CF-02 expired->0 bounded");
+            for (auto& p : lp) drain_loop_peer(p, credentials, false);
+            if (stage == 0 && lp[0].challenged) {
+                challenge_at = fake_now;
+                fake_now = challenge_at + 4999ms;
+                stage = 1;
+            } else if (stage == 1) {
+                check(captured_poll_timeout == 1, "1ms before expiry");
+                // Call 1: post-poll deadlines(); Call 2: pre-poll deadlines(); Call 3: poll_timeout_ms().
+                now_calls = 0;
+                now_hook = [&]() {
+                    if (++now_calls == 3) fake_now = challenge_at + 5001ms;
+                };
+                stage = 2;
+            } else if (stage == 2) {
+                now_hook = {};
+                check(captured_poll_timeout == 0, "already-expired deadline before poll must yield 0ms");
+                stage = 3;
+            } else if (stage == 3 && lp[0].auth_code == 4 && lp[0].eof) {
+                stage = 4;
+            } else if (stage == 4) {
+                check(captured_poll_timeout == 50, "post-expiry cleanup returns poll timeout to 50ms");
+                stop_requested = 1;
+                return 0;
+            }
+            const int ready = __real_poll(fds, count, 0);
+            if (!accepts.empty()) { fds[0].revents |= POLLIN; return ready + 1; }
+            return ready;
+        };
+        check(run("127.0.0.1", 0, credentials) == 0, "CF-02 subcase 1b exit");
+        now_hook = {}; poll_script = {}; loop_running = false; stop_requested = 0;
+        sends.clear(); accepts.clear(); lp.clear();
+        check(fd_count() == baseline, "CF-02 subcase 1b FD recovery");
+    }
+
+    // Subcases 2, 3, 4: Monotonic sequence of TX stall, PartialTx vs AwaitReceipt, and Canceled UNSTOP.
+    {
+        const auto baseline = fd_count();
+        auto credentials = config(1);
+        for (auto& entry : credentials) entry.second.secret.assign(32, 0x43);
+        std::vector<LoopPeer> lp;
+        lp.push_back(make_loop_peer("c1"));
+        lp.push_back(make_loop_peer("v1"));
+        sends.clear(); receives.clear();
+        fake_now = Clock::time_point{10s};
+        loop_running = true; stop_requested = 0;
+        int stage = 0, turns = 0;
+        Clock::time_point t0{};
+
+        poll_script = [&](pollfd* fds, nfds_t count) {
+            check(++turns < 80, "CF-02 tx/receipt/unstop bounded");
+            for (auto& p : lp) drain_loop_peer(p, credentials, true);
+
+            if (stage == 0 && lp[0].online && lp[1].online) {
+                // TX stall episode (1000ms)
+                t0 = fake_now;
+                sends[lp[1].server_fd] = Script{{}, -EAGAIN, 0};
+                write_bytes(lp[0].socket.get(), encode(protocol::ControlState{1, 10, -10}));
+                stage = 1;
+            } else if (stage == 1 && sends.at(lp[1].server_fd).calls >= 1) {
+                fake_now = t0 + 10ms;
+                stage = 2;
+            } else if (stage == 2) {
+                check(captured_poll_timeout == 50, "TX stall 990ms rem capped at 50");
+                fake_now = t0 + 988ms; // 12ms left
+                stage = 3;
+            } else if (stage == 3) {
+                check(captured_poll_timeout == 12, "TX stall 12ms rem");
+                fake_now = t0 + 999ms; // 1ms left
+                stage = 4;
+            } else if (stage == 4) {
+                check(captured_poll_timeout == 1, "TX stall 1ms rem");
+                fake_now = t0 + 999ms + 500us; // 500us left -> ceil 1ms
+                stage = 5;
+            } else if (stage == 5) {
+                check(captured_poll_timeout == 1, "TX stall 500us rem ceils to 1ms");
+                sends.erase(lp[1].server_fd);
+                stage = 6;
+            } else if (stage == 6) {
+                bool got1 = false;
+                for (const auto& m : lp[1].rx_msgs) {
+                    if (std::holds_alternative<protocol::ControlState>(m)) got1 = true;
+                }
+                if (got1) {
+                    check(captured_poll_timeout == 50, "full send cleared TX episode; 500ms receipt capped at 50");
+                    write_bytes(lp[1].socket.get(), encode(protocol::ControlReceived{1}));
+                    stage = 7;
+                }
+            } else if (stage == 7) {
+                // PartialTx must NOT start receipt timer; AwaitReceipt starts 500ms timer.
+                t0 = fake_now;
+                sends[lp[1].server_fd] = Script{{1}, -EAGAIN, 0};
+                write_bytes(lp[0].socket.get(), encode(protocol::ControlState{2, 20, -20}));
+                stage = 8;
+            } else if (stage == 8 && sends.at(lp[1].server_fd).calls >= 1) {
+                fake_now = t0 + 499ms; // 501ms left on TX stall, no receipt timer yet
+                stage = 9;
+            } else if (stage == 9) {
+                check(captured_poll_timeout == 50, "PartialTx must not have receipt timer");
+                sends.erase(lp[1].server_fd);
+                stage = 10;
+            } else if (stage == 10) {
+                bool got2 = false;
+                for (const auto& m : lp[1].rx_msgs) {
+                    if (const auto* cs = std::get_if<protocol::ControlState>(&m)) {
+                        if (cs->control_seq == 2) got2 = true;
+                    }
+                }
+                if (got2) {
+                    t0 = fake_now;
+                    fake_now = t0 + 499ms; // 1ms left on receipt
+                    stage = 11;
+                }
+            } else if (stage == 11) {
+                check(captured_poll_timeout == 1, "AwaitReceipt 1ms rem");
+                fake_now = t0 + 499ms + 250us; // 750us left -> ceil 1ms
+                stage = 12;
+            } else if (stage == 12) {
+                check(captured_poll_timeout == 1, "AwaitReceipt sub-ms rem ceils to 1ms");
+                write_bytes(lp[1].socket.get(), encode(protocol::ControlReceived{2}));
+                stage = 13;
+            } else if (stage == 13) {
+                check(captured_poll_timeout == 50, "retired receipt returns to 50ms");
+                // Active UNSTOP has no deadline until canceled.
+                write_bytes(lp[0].socket.get(), encode(protocol::Unstop{3}));
+                stage = 14;
+            } else if (stage == 14) {
+                bool got_u = false;
+                for (const auto& m : lp[1].rx_msgs) {
+                    if (const auto* u = std::get_if<protocol::Unstop>(&m)) {
+                        if (u->command_seq == 3) got_u = true;
+                    }
+                }
+                if (got_u) {
+                    fake_now += 999ms;
+                    stage = 15;
+                }
+            } else if (stage == 15) {
+                check(captured_poll_timeout == 50, "active UNSTOP has no deadline");
+                t0 = fake_now;
+                write_bytes(lp[0].socket.get(), encode(protocol::Stop{4, 1}));
+                stage = 16;
+            } else if (stage == 16) {
+                bool got_s = false;
+                for (const auto& m : lp[1].rx_msgs) {
+                    if (const auto* s = std::get_if<protocol::Stop>(&m)) {
+                        if (s->command_seq == 4) got_s = true;
+                    }
+                }
+                if (got_s) {
+                    fake_now = t0 + 999ms;
+                    stage = 17;
+                }
+            } else if (stage == 17) {
+                check(captured_poll_timeout == 1, "canceled UNSTOP 1ms rem");
+                fake_now = t0 + 999ms + 900us; // 100us left -> ceil 1ms
+                stage = 18;
+            } else if (stage == 18) {
+                check(captured_poll_timeout == 1, "canceled UNSTOP 100us rem ceils to 1ms");
+                write_bytes(lp[1].socket.get(), encode(protocol::UnstopResult{3, 0}));
+                stage = 19;
+            } else if (stage == 19) {
+                check(captured_poll_timeout == 50, "late UnstopResult retires canceled deadline");
+                // Second canceled UNSTOP expires at 1000ms and closes Vehicle.
+                write_bytes(lp[0].socket.get(), encode(protocol::Unstop{5}));
+                stage = 20;
+            } else if (stage == 20) {
+                bool got_u5 = false;
+                for (const auto& m : lp[1].rx_msgs) {
+                    if (const auto* u = std::get_if<protocol::Unstop>(&m)) {
+                        if (u->command_seq == 5) got_u5 = true;
+                    }
+                }
+                if (got_u5) {
+                    t0 = fake_now;
+                    write_bytes(lp[0].socket.get(), encode(protocol::Stop{6, 1}));
+                    stage = 21;
+                }
+            } else if (stage == 21) {
+                bool got_s6 = false;
+                for (const auto& m : lp[1].rx_msgs) {
+                    if (const auto* s = std::get_if<protocol::Stop>(&m)) {
+                        if (s->command_seq == 6) got_s6 = true;
+                    }
+                }
+                if (got_s6) {
+                    fake_now = t0 + 999ms;
+                    stage = 22;
+                }
+            } else if (stage == 22) {
+                check(captured_poll_timeout == 1, "second canceled UNSTOP 1ms rem");
+                fake_now = t0 + 1000ms;
+                stage = 23;
+            } else if (stage == 23 && lp[1].eof) {
+                stage = 24;
+            } else if (stage == 24) {
+                check(captured_poll_timeout == 50, "post-UNSTOP-expiry cleanup returns to 50ms");
+                stop_requested = 1;
+                return 0;
+            }
+
+            const int ready = __real_poll(fds, count, 0);
+            if (!accepts.empty()) { fds[0].revents |= POLLIN; return ready + 1; }
+            return ready;
+        };
+        check(run("127.0.0.1", 0, credentials) == 0, "CF-02 subcase 2-4 exit");
+        poll_script = {}; loop_running = false; stop_requested = 0;
+        sends.clear(); accepts.clear(); lp.clear();
+        check(fd_count() == baseline, "CF-02 subcase 2-4 FD recovery");
+    }
+
+    // Subcase 5: Multiple competing deadlines (canceled UNSTOP +3ms, receipt +6ms, TX +14ms, auth +25ms).
+    {
+        const auto baseline = fd_count();
+        auto credentials = config(3);
+        for (auto& entry : credentials) entry.second.secret.assign(32, 0x44);
+        std::vector<LoopPeer> lp;
+        lp.push_back(make_loop_peer("c1")); // 0
+        lp.push_back(make_loop_peer("v1")); // 1
+        lp.push_back(make_loop_peer("c2")); // 2
+        lp.push_back(make_loop_peer("v2")); // 3
+        lp.push_back(make_loop_peer("c3")); // 4
+        lp.push_back(make_loop_peer("v3")); // 5
+        sends.clear(); receives.clear();
+        fake_now = Clock::time_point{10s};
+        loop_running = true; stop_requested = 0;
+        int stage = 0, turns = 0;
+        Clock::time_point t_base{};
+
+        poll_script = [&](pollfd* fds, nfds_t count) {
+            check(++turns < 80, "CF-02 competing deadlines bounded");
+            for (auto& p : lp) drain_loop_peer(p, credentials, p.id != "unauth");
+
+            if (stage == 0 && lp[0].online && lp[1].online && lp[2].online &&
+                lp[3].online && lp[4].online && lp[5].online) {
+                lp.push_back(make_loop_peer("unauth")); // index 6
+                stage = 1;
+            } else if (stage == 1 && lp.size() == 7 && lp[6].challenged) {
+                t_base = fake_now; // unauth auth_deadline = t_base + 5000ms (T + 25ms where T = t_base + 4975ms)
+                write_bytes(lp[4].socket.get(), encode(protocol::Unstop{1})); // p3 Unstop
+                stage = 2;
+            } else if (stage == 2) {
+                bool got_u = false;
+                for (const auto& m : lp[5].rx_msgs) {
+                    if (std::holds_alternative<protocol::Unstop>(m)) got_u = true;
+                }
+                if (got_u) {
+                    fake_now = t_base + 3978ms; // p3 canceled UNSTOP deadline = t_base + 4978ms (T + 3ms)
+                    write_bytes(lp[4].socket.get(), encode(protocol::Stop{2, 1}));
+                    stage = 3;
+                }
+            } else if (stage == 3) {
+                bool got_s = false;
+                for (const auto& m : lp[5].rx_msgs) {
+                    if (std::holds_alternative<protocol::Stop>(m)) got_s = true;
+                }
+                if (got_s) {
+                    fake_now = t_base + 3989ms; // p1 TX stall deadline = t_base + 4989ms (T + 14ms)
+                    sends[lp[1].server_fd] = Script{{}, -EAGAIN, 0};
+                    write_bytes(lp[0].socket.get(), encode(protocol::ControlState{1, 10, -10}));
+                    stage = 4;
+                }
+            } else if (stage == 4 && sends.at(lp[1].server_fd).calls >= 1) {
+                fake_now = t_base + 4481ms; // p2 receipt deadline = t_base + 4981ms (T + 6ms)
+                write_bytes(lp[2].socket.get(), encode(protocol::ControlState{1, 20, -20}));
+                stage = 5;
+            } else if (stage == 5) {
+                bool got_c2 = false;
+                for (const auto& m : lp[3].rx_msgs) {
+                    if (std::holds_alternative<protocol::ControlState>(m)) got_c2 = true;
+                }
+                if (got_c2) {
+                    fake_now = t_base + 4975ms; // T
+                    stage = 6;
+                }
+            } else if (stage == 6) {
+                check(captured_poll_timeout == 3, "nearest competing deadline must be 3ms (canceled UNSTOP)");
+                write_bytes(lp[5].socket.get(), encode(protocol::UnstopResult{1, 0}));
+                stage = 7;
+            } else if (stage == 7) {
+                check(captured_poll_timeout == 6, "after UNSTOP retires, nearest must be 6ms (receipt)");
+                write_bytes(lp[3].socket.get(), encode(protocol::ControlReceived{1}));
+                stage = 8;
+            } else if (stage == 8) {
+                check(captured_poll_timeout == 14, "after receipt retires, nearest must be 14ms (TX stall)");
+                sends.erase(lp[1].server_fd); // completes TX -> starts 500ms receipt (>> 25ms)
+                stage = 9;
+            } else if (stage == 9) {
+                bool got_c1 = false;
+                for (const auto& m : lp[1].rx_msgs) {
+                    if (std::holds_alternative<protocol::ControlState>(m)) got_c1 = true;
+                }
+                if (got_c1) {
+                    check(captured_poll_timeout == 25, "after TX completes, nearest must be 25ms (auth)");
+                    write_bytes(lp[1].socket.get(), encode(protocol::ControlReceived{1}));
+                    ::shutdown(lp[6].socket.get(), SHUT_WR);
+                    stage = 10;
+                }
+            } else if (stage == 10 && lp[6].eof) {
+                stage = 11;
+            } else if (stage == 11) {
+                check(captured_poll_timeout == 50, "after all short deadlines retire, poll returns to 50ms");
+                stop_requested = 1;
+                return 0;
+            }
+
+            const int ready = __real_poll(fds, count, 0);
+            if (!accepts.empty()) { fds[0].revents |= POLLIN; return ready + 1; }
+            return ready;
+        };
+        check(run("127.0.0.1", 0, credentials) == 0, "CF-02 subcase 5 exit");
+        poll_script = {}; loop_running = false; stop_requested = 0;
+        sends.clear(); accepts.clear(); lp.clear();
+        check(fd_count() == baseline, "CF-02 subcase 5 FD recovery");
+    }
+}
 } // namespace
 
 // Wrap the executable's unresolved libstdc++ steady_clock::now reference, not
 // libc wall time or a duplicated timeout implementation. ABI is GNU/Linux only.
-extern "C" Clock::time_point __wrap__ZNSt6chrono3_V212steady_clock3nowEv() noexcept { return fake_now; }
+extern "C" Clock::time_point __wrap__ZNSt6chrono3_V212steady_clock3nowEv() noexcept {
+    if (now_hook) now_hook();
+    return fake_now;
+}
 
 namespace {
 ssize_t scripted_io(bool sending, int fd, void* data, size_t length, int flags) {
@@ -884,6 +1686,7 @@ extern "C" ssize_t __wrap_recv(int fd, void* data, size_t length, int flags) {
     return scripted_io(false, fd, data, length, flags);
 }
 extern "C" int __wrap_poll(pollfd* fds, nfds_t count, int timeout) {
+    captured_poll_timeout = timeout;
     if (!poll_script) return __real_poll(fds, count, timeout);
     return poll_script(fds, count);
 }
@@ -917,6 +1720,12 @@ int main() {
          [] { busy_production_poll_loop(false); }},
         {"actual poll loop:16 pairs, slow Controller, sustained readiness/deadlines/budgets/idle interest",
          [] { busy_production_poll_loop(true); }},
+        {"CF-01 same-pass Controller retirement before first byte across closure paths",
+         same_pass_controller_retirement_zero_byte},
+        {"CF-01 same-pass Controller retirement during partial TX preserves barrier and replacement order",
+         same_pass_controller_retirement_partial},
+        {"CF-02 poll timeout follows nearest active deadline and clears retired timers",
+         poll_timeout_nearest_deadline},
     };
     int failures = 0;
     for (const auto& test : tests) {

@@ -53,6 +53,10 @@ public:
 
     // Kiểm tra hạn receipt bằng thời gian đơn điệu do bên gọi cung cấp.
     bool receipt_expired(TimePoint now) const noexcept;
+    // Trả mốc hết hạn receipt chỉ khi khung đã gửi trọn và đang chờ CONTROL_RECEIVED.
+    std::optional<TimePoint> receipt_deadline() const noexcept {
+        return stage_ == Stage::AwaitReceipt ? receipt_deadline_ : std::nullopt;
+    }
     // Cho biết còn barrier của Controller đã rời đi hay không.
     bool has_retiring_barrier() const noexcept;
     // Cho biết có khung gửi dở hoặc đang chờ receipt hay không.

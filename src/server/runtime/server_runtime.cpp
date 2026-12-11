@@ -65,7 +65,8 @@ int run(const std::string& ip, std::uint16_t port, const server::CredentialMap& 
             if (state.has_tx_work(peer)) events |= POLLOUT;
             fds.push_back({peer.socket.get(), events, 0});
         }
-        const int ready = ::poll(fds.data(), static_cast<nfds_t>(fds.size()), 50);
+        const int timeout_ms = state.poll_timeout_ms(Clock::now());
+        const int ready = ::poll(fds.data(), static_cast<nfds_t>(fds.size()), timeout_ms);
         if (ready < 0) { if (errno == EINTR) continue; std::perror("poll"); return 1; }
         state.deadlines(Clock::now());
         if (ready <= 0) continue;
