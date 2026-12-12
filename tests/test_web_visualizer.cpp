@@ -14,6 +14,8 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
+#include <cstdlib>
 
 using namespace vctl::backends;
 
@@ -93,7 +95,7 @@ static void test_sse_stream_delivers_updates() {
     snap.applied_throttle = 60; snap.collision_fault = true;
     viz.update_state(snap, 2);
 
-    const std::string all = read_until(fd, "\"fault\":1}");
+    const std::string all = read_until(fd, "\"fault\":1,");
     CHECK(all.find("text/event-stream") != std::string::npos);
     CHECK(all.find("data: {\"x\":4.250,\"y\":7.500,\"th\":0.500,\"v\":1.500") != std::string::npos);
     CHECK(all.find("\"th_pct\":60") != std::string::npos);
@@ -296,6 +298,84 @@ static void test_drive_rejects_bad_requests() {
     viz.stop();
 }
 
+// ---- DEV2-FINAL-01 F06: vòng đời client, dữ liệu cũ, không còn luồng detach ----
+
+static void test_f06_stream_reports_validity_and_age() {
+    WebVisualizer viz(0);
+    CHECK(viz.start());
+    const int fd = connect_to(viz.port());
+    const char req[] = "GET /stream HTTP/1.1\r\nHost: x\r\n\r\n";
+    ::send(fd, req, sizeof(req) - 1, 0);
+    read_until(fd, "\r\n\r\n");
+    // Chưa có dữ liệu: chỉ keepalive, KHÔNG có "valid":1 giả.
+    const std::string idle = read_until(fd, "keepalive");
+    CHECK(idle.find("keepalive") != std::string::npos && idle.find("\"valid\":1") == std::string::npos);
+    viz.update_state(VehicleStateSnapshot{}, 1);
+    const std::string first = read_until(fd, "\"seq\"");
+    CHECK(first.find("\"valid\":1") != std::string::npos && first.find("\"age_ms\":") != std::string::npos);
+    // Không có cập nhật mới: dữ liệu vẫn được gửi lại và age_ms phải tăng (viewer thấy dữ liệu đứng).
+    std::this_thread::sleep_for(std::chrono::milliseconds(1300));
+    const std::string later = read_until(fd, "\"seq\"");
+    const auto pos = later.rfind("\"age_ms\":");
+    CHECK(pos != std::string::npos && std::atoll(later.c_str() + pos + 9) >= 400);
+    ::close(fd);
+    viz.stop();
+}
+
+static void test_f06_many_and_stalled_clients_teardown() {
+    std::vector<int> fds;
+    {
+        WebVisualizer viz(0);
+        CHECK(viz.start());
+        const char req[] = "GET /stream HTTP/1.1\r\nHost: x\r\n\r\n";
+        for (int i = 0; i < 12; ++i) {                  // vượt MAX_CLIENTS: phần dư bị từ chối, không rò luồng
+            const int fd = connect_to(viz.port());
+            ::send(fd, req, sizeof(req) - 1, 0);        // gửi request nhưng KHÔNG BAO GIỜ đọc (client treo)
+            fds.push_back(fd);
+        }
+        const int silent = connect_to(viz.port());      // kết nối không gửi gì (slow-loris)
+        fds.push_back(silent);
+        for (int i = 0; i < 200; ++i) viz.update_state(VehicleStateSnapshot{}, 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        const auto t0 = std::chrono::steady_clock::now();
+        viz.stop();
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(ms < 1500);
+        CHECK(!viz.is_running());
+    }                                                   // destructor chạy với client còn mở: không UAF/hang
+    for (int fd : fds) ::close(fd);
+}
+
+static void test_f06_destroy_with_open_clients_and_churn() {
+    // 25 vòng: vòng lẻ client đóng TRƯỚC khi viewer bị hủy, vòng chẵn viewer bị hủy (chỉ destructor, không gọi
+    // stop()) trong khi client còn mở. Mỗi vòng phải kết thúc nhanh; ASan/UBSan bắt use-after-free nếu còn luồng
+    // client chạy trên `this` sau destructor.
+    const char req[] = "GET /stream HTTP/1.1\r\nHost: x\r\n\r\n";
+    for (int round = 0; round < 25; ++round) {
+        std::vector<int> fds;
+        const auto t0 = std::chrono::steady_clock::now();
+        {
+            WebVisualizer viz(0);
+            CHECK(viz.start());
+            for (int i = 0; i < 3; ++i) {
+                const int fd = connect_to(viz.port());
+                CHECK(fd >= 0);
+                ::send(fd, req, sizeof(req) - 1, 0);
+                fds.push_back(fd);
+            }
+            viz.update_state(VehicleStateSnapshot{}, 0);
+            if (round % 2) {
+                for (int fd : fds) ::close(fd);
+                fds.clear();
+            }
+        }   // destructor: shutdown + join mọi luồng client
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        CHECK(ms < 1500);
+        for (int fd : fds) ::close(fd);   // client của vòng chẵn chỉ đóng SAU khi viewer đã bị hủy
+    }
+}
+
 int main() {
     test_cors_and_preflight_only_on_read_endpoints();
     test_arena_endpoint();
@@ -307,7 +387,10 @@ int main() {
     test_loopback_only_and_port_conflict();
     test_stop_with_open_stream_client_is_bounded();
     test_update_state_without_clients_and_restart();
+    test_f06_stream_reports_validity_and_age();
+    test_f06_many_and_stalled_clients_teardown();
+    test_f06_destroy_with_open_clients_and_churn();
     if (failures) { std::fprintf(stderr, "test_web_visualizer: %d failure(s)\n", failures); return 1; }
-    std::puts("test_web_visualizer: ALL 10 TESTS PASSED");
+    std::puts("test_web_visualizer: ALL 13 TESTS PASSED");
     return 0;
 }

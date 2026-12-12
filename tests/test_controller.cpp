@@ -8,6 +8,7 @@
 
 #include "src/controller/command.hpp"
 #include "src/controller/hmac_sha256.hpp"
+#include "src/controller/input_authority.hpp"
 #include "src/controller/state_machine.hpp"
 #include "src/controller/tx_scheduler.hpp"
 #include "vctl/frame_parser.hpp"
@@ -88,6 +89,170 @@ void test_command_parser() {
     assert(std::holds_alternative<ParseError>(*parse_command("drive")));
 
     std::cout << "  -> Command parser: PASS" << std::endl;
+}
+
+// ─── DEV2-FINAL-01 F05: số nguyên phải được phân tích đầy đủ và kiểm tra khoảng ───
+void test_f05_integer_boundaries() {
+    std::cout << "[TEST] F05: integer parsing boundaries..." << std::endl;
+    // Trước khi sửa, 4294967296 bị thu hẹp thành 0 và "set 4294967296 0" được nhận là (0,0).
+    for (const char* bad : {"set 4294967296 0", "set 0 4294967296", "set 4294967396 0",
+                            "set 2147483648 0", "set -2147483649 0", "set 99999999999999999999 0",
+                            "set 12x 0", "set 0 5.0", "set 0x10 0", "set +5 0", "set 1e1 0",
+                            "set - 0", "set -- 0", "set 5- 0", "set " "5 0"}) {
+        auto parsed = parse_command(bad);
+        assert(parsed.has_value());
+        assert(std::holds_alternative<ParseError>(*parsed));
+    }
+    // Biên hợp lệ giữ nguyên.
+    auto lo = std::get<CmdSet>(std::get<Command>(*parse_command("set -100 -100")));
+    auto hi = std::get<CmdSet>(std::get<Command>(*parse_command("set 100 100")));
+    assert(lo.throttle == -100 && lo.steering == -100 && hi.throttle == 100 && hi.steering == 100);
+    assert(std::holds_alternative<ParseError>(*parse_command("set 101 100")));
+    assert(std::holds_alternative<ParseError>(*parse_command("set -101 0")));
+
+    long long out = 0;
+    assert(parse_int_range("65535", 1, 65535, out) && out == 65535);
+    assert(parse_int_range("1", 1, 65535, out) && out == 1);
+    assert(!parse_int_range("0", 1, 65535, out));
+    assert(!parse_int_range("65536", 1, 65535, out));
+    assert(!parse_int_range("4294967297", 1, 65535, out));   // sẽ thu hẹp thành 1 nếu cắt cụt 32 bit
+    assert(!parse_int_range("", 1, 65535, out));
+    assert(!parse_int_range(" 80", 1, 65535, out));
+    assert(!parse_int_range("80 ", 1, 65535, out));
+    assert(!parse_int_range("80a", 1, 65535, out));
+    assert(!parse_int_range("-", 1, 65535, out));
+    assert(parse_int_range("3600000", 1, 3600000, out) && out == 3600000);
+    assert(!parse_int_range("3600001", 1, 3600000, out));
+    assert(!parse_int_range("4294967296", 1, 3600000, out));
+    int small = 7;
+    assert(!parse_int("2147483648", small) && small == 7);   // không ghi đè khi lỗi
+    assert(parse_int("-2147483648", small) && small == -2147483647 - 1);
+    std::cout << "  -> F05: PASS" << std::endl;
+}
+
+// ─── DEV2-FINAL-01 F02/F03/F04: quyền đầu vào (epoch, lease, nguồn) tại Controller ───
+static ControllerStateMachine make_online_sm(std::chrono::steady_clock::time_point now) {
+    ControllerStateMachine sm(2000);
+    sm.on_tcp_connected(now);
+    sm.on_authenticated(now);
+    sm.set_peer_readiness(PeerReadiness::Online);
+    return sm;
+}
+
+static void arm(ControllerStateMachine& sm, std::chrono::steady_clock::time_point now) {
+    auto u = sm.handle_user_unstop(now);
+    assert(u.has_value());
+    sm.mark_unstop_fully_sent(now);
+    vctl::protocol::UnstopResult r;
+    r.command_seq = u->command_seq;
+    r.result_code = 0;
+    assert(sm.handle_unstop_result(r, now) == ControllerStateMachine::UnstopResultOutcome::Armed);
+}
+
+void test_input_authority_epoch_lease_source() {
+    std::cout << "[TEST] F02/F03/F04: InputAuthority epoch/lease/source..." << std::endl;
+    using Admit = InputAuthority::Admit;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto ms = [](int v) { return std::chrono::milliseconds(v); };
+    auto sm = make_online_sm(t0);
+    InputAuthority auth(300);
+    auth.observe(sm);
+    const auto e_stopped = auth.epoch();
+
+    // Arm: Stopped -> Waiting -> Armed đều thu hồi; epoch mới sau arm khác epoch lúc còn khóa.
+    auto u = sm.handle_user_unstop(t0);
+    assert(u.has_value());
+    auth.observe(sm);
+    const auto e_waiting = auth.epoch();
+    assert(e_waiting != e_stopped);
+    // UNSTOP mang epoch cũ (trước khi gửi) phải bị từ chối; epoch hiện tại thì hợp lệ.
+    assert(!auth.admit_unstop(e_stopped));
+    sm.mark_unstop_fully_sent(t0);
+    vctl::protocol::UnstopResult res; res.command_seq = u->command_seq; res.result_code = 0;
+    assert(sm.handle_unstop_result(res, t0) == ControllerStateMachine::UnstopResultOutcome::Armed);
+    auth.observe(sm);
+    const auto e_armed = auth.epoch();
+    assert(e_armed != e_waiting);
+
+    // Phím giữ qua lúc arm mang epoch cũ => bị từ chối, không khởi động được xe.
+    assert(auth.admit_set(InputSource::Manual, e_waiting, false, t0) == Admit::StaleEpoch);
+    assert(!auth.active());
+    // Nhấn mới sau arm (epoch hiện tại) => nhận và có lease hữu hạn.
+    assert(auth.admit_set(InputSource::Manual, e_armed, false, t0) == Admit::Accepted);
+    assert(auth.active() && auth.source() == InputSource::Manual);
+    assert(auth.remaining_ms(t0) == 300);
+    assert(auth.deadline().value() == t0 + ms(300));
+    assert(sm.handle_user_set(50, 0, t0) == ControllerStateMachine::SetResult::AcceptedNewPublishing);
+    auth.observe(sm);                          // ArmedWaitInput -> Publishing KHÔNG thu hồi
+    assert(auth.epoch() == e_armed && auth.active());
+
+    // Nguồn khác không giành được quyền khi lease còn hiệu lực; sau khi hết hạn thì được.
+    assert(auth.admit_set(InputSource::Auto, e_armed, false, t0 + ms(100)) == Admit::SourceBusy);
+    assert(!auth.lease_expired(t0 + ms(299)) && auth.lease_expired(t0 + ms(300)));
+    assert(auth.admit_set(InputSource::Auto, e_armed, false, t0 + ms(300)) == Admit::Accepted);
+    assert(auth.source() == InputSource::Auto);
+    // Heartbeat cùng nguồn gia hạn lease.
+    assert(auth.admit_set(InputSource::Auto, e_armed, false, t0 + ms(400)) == Admit::Accepted);
+    assert(auth.deadline().value() == t0 + ms(700));
+    // Trung tính luôn được nhận (kể cả epoch cũ / nguồn khác) và nhả quyền.
+    assert(auth.admit_set(InputSource::Manual, 1, true, t0 + ms(410)) == Admit::Accepted);
+    assert(!auth.active() && !auth.deadline().has_value());
+
+    // STOP / peer offline / idle => epoch tăng, UNSTOP và set muộn đều stale.
+    const auto before_stop = auth.epoch();
+    auth.revoke();
+    assert(auth.epoch() != before_stop);
+    assert(auth.admit_set(InputSource::Manual, before_stop, false, t0) == Admit::StaleEpoch);
+    assert(!auth.admit_unstop(before_stop));
+    sm.set_peer_readiness(PeerReadiness::Offline);
+    const auto e_online = auth.epoch();
+    auth.observe(sm);
+    assert(auth.epoch() != e_online);
+
+    // epoch không bao giờ về 0 (0 = "chưa biết") kể cả khi tràn.
+    InputAuthority wrap(300);
+    for (int i = 0; i < 3; ++i) wrap.revoke();
+    assert(wrap.epoch() != 0);
+    std::cout << "  -> InputAuthority: PASS" << std::endl;
+}
+
+void test_lease_expiry_neutralizes_without_extending_idle() {
+    std::cout << "[TEST] F03: lease expiry neutralizes without refreshing idle..." << std::endl;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto ms = [](int v) { return std::chrono::milliseconds(v); };
+    auto sm = make_online_sm(t0);
+    arm(sm, t0);
+    assert(sm.handle_user_set(60, 20, t0 + ms(10)) == ControllerStateMachine::SetResult::AcceptedNewPublishing);
+    // Controller tự trung tính hóa khi lease hết hạn; đồng hồ idle vẫn tính từ lệnh hợp lệ cuối (t0+10ms).
+    sm.neutralize_setpoint();
+    assert(sm.desired_throttle() == 0 && sm.desired_steering() == 0);
+    assert(sm.operator_state() == OperatorState::Publishing);
+    auto none = sm.check_timeouts(t0 + ms(1999));
+    assert(!none.idle_stop.has_value());
+    auto idle = sm.check_timeouts(t0 + ms(2010));
+    assert(idle.idle_stop.has_value() && idle.idle_stop->reason == 3);   // OPERATOR_IDLE, không bị kéo dài
+    assert(sm.operator_state() == OperatorState::Stopped);
+    // Khi Stopped, neutralize_setpoint không làm gì.
+    sm.neutralize_setpoint();
+    assert(sm.operator_state() == OperatorState::Stopped);
+    std::cout << "  -> lease/idle: PASS" << std::endl;
+}
+
+void test_retire_after_vehicle_safe() {
+    std::cout << "[TEST] F07/F09: retire publication on vehicle SAFE..." << std::endl;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto sm = make_online_sm(t0);
+    assert(!sm.retire_after_vehicle_safe());            // Stopped: không có gì để rút
+    arm(sm, t0);
+    assert(sm.handle_user_set(30, 0, t0) == ControllerStateMachine::SetResult::AcceptedNewPublishing);
+    assert(sm.should_publish_control());
+    assert(sm.retire_after_vehicle_safe());
+    assert(sm.operator_state() == OperatorState::Stopped);
+    assert(!sm.should_publish_control() && !sm.create_control_state().has_value());
+    assert(sm.desired_throttle() == 0 && sm.desired_steering() == 0);
+    // Không tự arm lại, và set kế tiếp bị từ chối cho đến khi có UNSTOP mới.
+    assert(sm.handle_user_set(30, 0, t0) == ControllerStateMachine::SetResult::RejectedNotArmed);
+    std::cout << "  -> retire on SAFE: PASS" << std::endl;
 }
 
 // ─── Bài test 2: C03 — Cấm set khi đang STOPPED hoặc WAITING ──────────────────
@@ -1531,6 +1696,10 @@ int main() {
     std::cout << "========================================" << std::endl;
 
     test_command_parser();
+    test_f05_integer_boundaries();
+    test_input_authority_epoch_lease_source();
+    test_lease_expiry_neutralizes_without_extending_idle();
+    test_retire_after_vehicle_safe();
     test_c03_set_while_stopped_or_waiting();
     test_c05_unstop_negative_result();
     test_c06_mismatched_unstop_result();
@@ -1570,7 +1739,7 @@ int main() {
     test_i07b_schedule_with_blocked_tx();
 
     std::cout << "========================================" << std::endl;
-    std::cout << " ALL CONTROLLER TESTS PASSED! (38/38; scoped unit tests, NOT full C10/E2E)" << std::endl;
+    std::cout << " ALL CONTROLLER TESTS PASSED! (42/42; scoped unit tests, NOT full C10/E2E)" << std::endl;
     std::cout << "========================================" << std::endl;
     return 0;
 }

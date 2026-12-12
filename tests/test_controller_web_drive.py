@@ -148,6 +148,51 @@ def terminate(proc):
     return out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
 
 
+def post(port, body, **kw):
+    return http_request(port, "POST", "/api/drive", body, **kw)
+
+
+def do_unstop(port, epoch=None):
+    if epoch is None:
+        epoch = status_json(port)["epoch"]
+    code, _, raw = post(port, {"action": "unstop", "epoch": epoch})
+    return code, json.loads(raw)
+
+
+def do_set(port, throttle, steering, epoch=None, source="manual"):
+    if epoch is None:
+        epoch = status_json(port)["epoch"]
+    code, _, raw = post(port, {"action": "set", "throttle": throttle, "steering": steering,
+                               "epoch": epoch, "source": source})
+    return code, json.loads(raw)
+
+
+def do_stop(port):
+    code, _, raw = post(port, {"action": "stop"})
+    return code, json.loads(raw)
+
+
+def no_frame(peer, seconds=0.4):
+    peer.settimeout(seconds)
+    try:
+        got = receive(peer)
+    except socket.timeout:
+        got = None
+    peer.settimeout(5)
+    return got
+
+
+def arm_vehicle(drive_port, peer):
+    """Deliberate arm: HTTP unstop with the current epoch, then a matching UNSTOP_RESULT(OK) from the mock vehicle."""
+    code, body = do_unstop(drive_port)
+    assert code == 202 and body["result"] == "unstop_sent", (code, body)
+    payload, _ = receive_until(peer, 11)
+    seq = struct.unpack("!I", payload)[0]
+    peer.sendall(frame(12, struct.pack("!IB", seq, 0)))
+    st = wait_status(drive_port, lambda s: s["op"] == "armed_wait_input", "armed_wait_input")
+    return st
+
+
 def scenario_drive(binary):
     drive_port = free_port()
     with socket.socket() as listener:
@@ -162,25 +207,33 @@ def scenario_drive(binary):
                 st = wait_status(drive_port, lambda s: s["conn"] == "authenticated" and s["peer"] == "online",
                                  "authenticated + vehicle online")
                 assert proc.poll() is None, "controller exited on stdin EOF despite --drive-port"
-                assert st["op"] == "stopped" and st["telemetry"] is None, st
+                assert st["op"] == "stopped", st
+                # F07/F09: groups are separate; nothing is "valid" before the vehicle reports anything.
+                assert st["telemetry"] == {"valid": False} and st["vehicle_status"] == {"valid": False}, st
+                assert st["source"] == "none" and st["intent"] == {"throttle": 0, "steering": 0, "publishing": False}, st
+                assert st["lease_ms"] == 300 and st["epoch"] >= 1, st
 
                 # --- Rejected requests never reach the wire or the state machine ---
-                code, _, _ = http_request(drive_port, "POST", "/api/drive", {"action": "unstop"}, token=None)
+                code, _, _ = post(drive_port, {"action": "unstop", "epoch": 1}, token=None)
                 assert code == 401, code
-                code, _, _ = http_request(drive_port, "POST", "/api/drive", {"action": "unstop"}, token="x" * 24)
+                code, _, _ = post(drive_port, {"action": "unstop", "epoch": 1}, token="x" * 24)
                 assert code == 401, code
-                code, _, _ = http_request(drive_port, "POST", "/api/drive", {"action": "unstop"},
-                                          origin="http://evil.example")
+                code, _, _ = post(drive_port, {"action": "unstop", "epoch": 1}, origin="http://evil.example")
                 assert code == 403, code
-                code, _, _ = http_request(drive_port, "POST", "/api/drive", {"action": "unstop"},
-                                          host="evil.example:80")
+                code, _, _ = post(drive_port, {"action": "unstop", "epoch": 1}, host="evil.example:80")
                 assert code == 403, code
-                code, _, _ = http_request(drive_port, "POST", "/api/drive", b"nope", content_type="text/plain")
+                code, _, _ = post(drive_port, b"nope", content_type="text/plain")
                 assert code == 415, code
-                code, _, _ = http_request(drive_port, "POST", "/api/drive", {"action": "set", "throttle": 101, "steering": 0})
+                code, _, _ = post(drive_port, {"action": "set", "throttle": 101, "steering": 0, "epoch": 1, "source": "manual"})
                 assert code == 400, code
-                code, _, _ = http_request(drive_port, "POST", "/api/drive", {"action": "quit"})
+                code, _, _ = post(drive_port, {"action": "quit"})
                 assert code == 400, code
+                # F08 over a real socket: duplicate key, float, trailing garbage, missing schema fields.
+                for raw_body in (b'{"action":"stop","action":"stop"}', b'{"action":"unstop","epoch":1.0}',
+                                 b'{"action":"stop"} x', b'{"action":"unstop"}',
+                                 b'{"action":"set","throttle":4294967296,"steering":0,"epoch":1,"source":"manual"}'):
+                    code, _, _ = post(drive_port, raw_body)
+                    assert code == 400, (raw_body, code)
                 assert proc.poll() is None
                 code, hdrs, raw = http_request(drive_port, "GET", "/", token=None)
                 assert code == 200 and "text/html" in hdrs["content-type"] and b"Web Drive" in raw
@@ -194,31 +247,48 @@ def scenario_drive(binary):
                 assert code == 200 and hdrs["access-control-allow-origin"] == DASHBOARD_ORIGIN
                 code, _, _ = http_request(drive_port, "OPTIONS", "/api/drive", token=None, origin="http://evil.example")
                 assert code == 403, code
+                assert no_frame(peer, 0.2) is None, "a rejected request produced a wire frame"
 
                 # --- set before UNSTOP is refused by the state machine itself ---
-                code, _, raw = http_request(drive_port, "POST", "/api/drive", {"action": "set", "throttle": 50, "steering": 0})
-                assert code == 409 and json.loads(raw)["error"] == "not_armed", (code, raw)
+                code, body = do_set(drive_port, 50, 0)
+                assert code == 409 and body["error"] == "not_armed", (code, body)
+
+                # --- F02/F04: UNSTOP with a stale epoch is refused and never reaches the wire ---
+                e0 = status_json(drive_port)["epoch"]
+                code, body = do_unstop(drive_port, epoch=e0 + 1000)
+                assert code == 409 and body["error"] == "stale_epoch", (code, body)
+                assert no_frame(peer, 0.2) is None
 
                 # --- UNSTOP -> exact wire frame, then ARMED after a matching result ---
-                code, _, raw = http_request(drive_port, "POST", "/api/drive", {"action": "unstop"})
-                assert code == 202 and json.loads(raw)["result"] == "unstop_sent", (code, raw)
+                code, body = do_unstop(drive_port, epoch=e0)
+                assert code == 202 and body["result"] == "unstop_sent" and body["epoch"] != e0, (code, body)
                 kind, payload = receive(peer)
-                # No frame may have been produced by the rejected requests above.
                 assert (kind, payload) == (11, struct.pack("!I", 1)), (kind, payload)
                 wait_status(drive_port, lambda s: s["op"] == "waiting_unstop_result", "waiting_unstop_result")
-                code, _, raw = http_request(drive_port, "POST", "/api/drive", {"action": "unstop"})
-                assert code == 409 and json.loads(raw)["error"] == "not_stopped", (code, raw)
+                code, body = do_unstop(drive_port)
+                assert code == 409 and body["error"] == "not_stopped", (code, body)
+                e_waiting = status_json(drive_port)["epoch"]
                 peer.sendall(frame(12, struct.pack("!IB", 1, 0)))
-                wait_status(drive_port, lambda s: s["op"] == "armed_wait_input", "armed_wait_input")
+                st = wait_status(drive_port, lambda s: s["op"] == "armed_wait_input", "armed_wait_input")
+                e_armed = st["epoch"]
+                assert e_armed != e_waiting, "arm result must start a new authority epoch"
 
-                # --- set -> controller publishes CONTROL_STATE at its own cadence ---
-                code, _, raw = http_request(drive_port, "POST", "/api/drive", {"action": "set", "throttle": 50, "steering": -75})
-                assert code == 200 and json.loads(raw)["result"] == "publishing", (code, raw)
+                # --- F03: a key held across the arm carries the OLD epoch and cannot start motion ---
+                code, body = do_set(drive_port, 50, 0, epoch=e_waiting)
+                assert code == 409 and body["error"] == "stale_epoch", (code, body)
+                assert status_json(drive_port)["op"] == "armed_wait_input"
+                assert no_frame(peer, 0.2) is None, "stale input produced CONTROL_STATE"
+
+                # --- fresh press with the current epoch -> controller publishes at its own cadence ---
+                code, body = do_set(drive_port, 50, -75, epoch=e_armed)
+                assert code == 200 and body["result"] == "publishing" and body["epoch"] == e_armed, (code, body)
                 payload, skipped = receive_until(peer, 5)
                 seq, throttle, steering = struct.unpack("!Ihh", payload)
                 assert (seq, throttle, steering) == (2, 50, -75), (seq, throttle, steering)
-                code, _, raw = http_request(drive_port, "POST", "/api/drive", {"action": "set", "throttle": 100, "steering": 75})
-                assert code == 200 and json.loads(raw)["result"] == "updated", (code, raw)
+                st = status_json(drive_port)
+                assert st["source"] == "manual" and 0 < st["lease_remaining_ms"] <= 300, st
+                code, body = do_set(drive_port, 100, 75, epoch=e_armed)
+                assert code == 200 and body["result"] == "updated", (code, body)
                 for _ in range(40):
                     payload, _ = receive_until(peer, 5)
                     seq2, throttle, steering = struct.unpack("!Ihh", payload)
@@ -230,60 +300,113 @@ def scenario_drive(binary):
                     raise AssertionError("updated setpoint never appeared on the wire")
                 st = status_json(drive_port)
                 assert st["op"] == "publishing" and st["throttle"] == 100 and st["steering"] == 75, st
+                assert st["intent"] == {"throttle": 100, "steering": 75, "publishing": True}, st
 
-                # --- telemetry is exposed via /api/status and NOT spammed on stdout ---
+                # --- F03: another source cannot steal a live lease ---
+                code, body = do_set(drive_port, 10, 0, epoch=e_armed, source="auto")
+                assert code == 409 and body["error"] == "authority_busy", (code, body)
+
+                # --- F03: lease expiry (browser "froze"): controller neutralizes by itself, no STOP, idle not extended ---
+                t_last_valid = time.monotonic()
+                st = wait_status(drive_port, lambda s: s["throttle"] == 0 and s["steering"] == 0 and s["op"] == "publishing",
+                                 "lease expiry neutralization", timeout=2.0)
+                assert st["source"] == "none" and st["epoch"] == e_armed, st
+                deadline = time.monotonic() + 1.0
+                saw_neutral = False
+                while time.monotonic() < deadline:
+                    got_kind, got_payload = receive(peer)
+                    assert got_kind != 7, "lease expiry must not send STOP"
+                    if got_kind == 5:
+                        _, t_, s_ = struct.unpack("!Ihh", got_payload)
+                        if (t_, s_) == (0, 0):
+                            saw_neutral = True
+                            break
+                assert saw_neutral, "neutral CONTROL_STATE did not follow lease expiry"
+                # Idle timer was NOT refreshed by the neutralization: STOP(OPERATOR_IDLE) arrives ~2 s after the last valid set.
+                peer.settimeout(IDLE_MS / 1000 + 2)
+                payload, _ = receive_until(peer, 7)
+                peer.settimeout(5)
+                idle_after = time.monotonic() - t_last_valid
+                assert struct.unpack("!IB", payload)[1] == 3, payload
+                assert idle_after < IDLE_MS / 1000 + 0.6, f"lease neutralization extended idle: {idle_after:.2f}s"
+                st = wait_status(drive_port, lambda s: s["op"] == "stopped", "stopped after idle")
+                assert st["epoch"] != e_armed, "idle STOP must revoke the authority epoch"
+
+                # --- re-arm (deliberate), then telemetry/status are exposed separately with ages ---
+                st = arm_vehicle(drive_port, peer)
+                e_armed = st["epoch"]
                 peer.sendall(frame(8, struct.pack("!IIhh", 7, 3, 100, 75)))
-                st = wait_status(drive_port, lambda s: s["telemetry"] is not None, "telemetry")
-                assert st["telemetry"] == {"seq": 7, "applied_throttle": 100, "applied_steering": 75,
-                                           "last_applied_control_seq": 3}, st
+                peer.sendall(frame(9, bytes((1, 3))))                     # VEHICLE_STATUS CONTROLLED/FRESH_CONTROL
+                st = wait_status(drive_port, lambda s: s["telemetry"].get("valid") and s["vehicle_status"].get("valid"),
+                                 "telemetry + vehicle_status")
+                tele = st["telemetry"]
+                assert (tele["seq"], tele["applied_throttle"], tele["applied_steering"],
+                        tele["last_applied_control_seq"]) == (7, 100, 75, 3) and tele["age_ms"] >= 0, st
+                assert st["vehicle_status"]["control_mode"] == 1 and st["vehicle_status"]["reason"] == 3, st
+                assert st["intent"]["publishing"] is False, "local intent must not claim remote CONTROLLED"
 
-                # --- STOP: neutral state, STOP frame on the wire, CONTROL stream ends ---
-                code, _, raw = http_request(drive_port, "POST", "/api/drive", {"action": "stop"})
-                assert code == 200 and json.loads(raw)["result"] == "stopped", (code, raw)
-                payload, _ = receive_until(peer, 7)
-                stop_seq, reason = struct.unpack("!IB", payload)
-                assert stop_seq > seq and reason == 1, (stop_seq, seq, reason)
+                # --- F07/F09: SAFE with CONTROL_TIMEOUT retires ordinary publication locally ---
+                code, body = do_set(drive_port, 40, 0, epoch=e_armed)
+                assert code == 200, (code, body)
+                receive_until(peer, 5)
+                peer.sendall(frame(9, bytes((0, 5))))                     # SAFE / CONTROL_TIMEOUT
+                st = wait_status(drive_port, lambda s: s["op"] == "stopped", "retired after vehicle SAFE")
+                assert st["epoch"] != e_armed and st["intent"]["publishing"] is False, st
+                code, body = do_set(drive_port, 40, 0)
+                assert code == 409 and body["error"] == "not_armed", (code, body)
+                # drain whatever CONTROL frames were already in flight; no further ones may appear.
+                while no_frame(peer, 0.3) is not None:
+                    pass
+
+                # --- F04: UNSTOP then STOP: the STOP wins; a late UNSTOP of the old epoch is refused ---
                 st = status_json(drive_port)
-                assert st["op"] == "stopped" and st["throttle"] == 0 and st["steering"] == 0, st
-                peer.settimeout(0.4)
-                try:
-                    extra = receive(peer)
-                except socket.timeout:
-                    extra = None
-                peer.settimeout(5)
-                assert extra is None, f"frame sent after STOP: {extra}"
+                e_pre = st["epoch"]
+                code, body = do_unstop(drive_port, epoch=e_pre)
+                assert code == 202, (code, body)
+                code, body = do_stop(drive_port)
+                assert code == 200 and body["result"] == "stopped" and body["epoch"] != e_pre, (code, body)
+                code, body = do_unstop(drive_port, epoch=e_pre)           # "late" UNSTOP of the revoked epoch
+                assert code == 409 and body["error"] == "stale_epoch", (code, body)
+                st = status_json(drive_port)
+                assert st["op"] == "stopped"
+                # Wire order: UNSTOP then STOP, never a second UNSTOP after the STOP.
+                seen = []
+                cancelled_unstop_seq = None
+                while True:
+                    f = no_frame(peer, 0.4)
+                    if f is None:
+                        break
+                    seen.append(f[0])
+                    if f[0] == 11:
+                        cancelled_unstop_seq = struct.unpack("!I", f[1])[0]
+                assert 11 in seen and 7 in seen and seen.index(11) < seen.index(7) and seen.count(11) == 1, seen
+                # A late UNSTOP_RESULT for the cancelled UNSTOP cannot arm the vehicle.
+                peer.sendall(frame(12, struct.pack("!IB", cancelled_unstop_seq, 0)))
+                time.sleep(0.2)
+                assert status_json(drive_port)["op"] == "stopped"
 
-                # --- operator-idle rule is unchanged: 2 s after UNSTOP with no input => STOP (reason 3) ---
-                code, _, _ = http_request(drive_port, "POST", "/api/drive", {"action": "unstop"})
-                assert code == 202, code
-                payload = receive(peer)
-                assert payload[0] == 11
-                unstop_seq = struct.unpack("!I", payload[1])[0]
-                peer.sendall(frame(12, struct.pack("!IB", unstop_seq, 0)))
-                wait_status(drive_port, lambda s: s["op"] == "armed_wait_input", "re-armed")
-                started = time.monotonic()
-                peer.settimeout(IDLE_MS / 1000 + 3)
-                payload, _ = receive_until(peer, 7)
-                elapsed = time.monotonic() - started
-                peer.settimeout(5)
-                idle_seq, idle_reason = struct.unpack("!IB", payload)
-                assert idle_reason == 3, f"expected OPERATOR_IDLE(3), got {idle_reason}"
-                assert 1.0 <= elapsed <= IDLE_MS / 1000 + 1.5, f"idle STOP after {elapsed:.2f}s"
-                assert wait_status(drive_port, lambda s: s["op"] == "stopped", "stopped after idle")["op"] == "stopped"
-                code, _, raw = http_request(drive_port, "POST", "/api/drive", {"action": "set", "throttle": 10, "steering": 0})
-                assert code == 409 and json.loads(raw)["error"] == "not_armed", (code, raw)
-
-                # --- vehicle goes OFFLINE: unstop refused with a clear reason ---
+                # --- vehicle goes OFFLINE: feedback cleared, unstop refused with a clear reason ---
+                peer.sendall(frame(8, struct.pack("!IIhh", 9, 4, 10, 10)))
+                wait_status(drive_port, lambda s: s["telemetry"].get("valid"), "telemetry before offline")
+                e_before = status_json(drive_port)["epoch"]
                 peer.sendall(frame(4, b"\0\2"))
-                wait_status(drive_port, lambda s: s["peer"] == "offline", "peer offline")
-                code, _, raw = http_request(drive_port, "POST", "/api/drive", {"action": "unstop"})
-                assert code == 409 and json.loads(raw)["error"] == "offline", (code, raw)
+                st = wait_status(drive_port, lambda s: s["peer"] == "offline", "peer offline")
+                assert st["telemetry"] == {"valid": False} and st["vehicle_status"] == {"valid": False}, st
+                assert st["epoch"] != e_before, "peer offline must revoke authority"
+                code, body = do_unstop(drive_port)
+                assert code == 409 and body["error"] == "offline", (code, body)
+
+                # --- RX direction: a CONTROL_STATE sent TO the controller is a protocol violation and ends the session ---
+                peer.sendall(frame(5, struct.pack("!Ihh", 1, 0, 0)))
+                proc.wait(timeout=5)
         finally:
             out, err = terminate(proc)
     assert "[WEB DRIVE]" in out, out
     assert "[VIỄN TRẮC]" not in out, "telemetry must not be printed per frame in Web Drive mode"
     assert "[STDIN]" in out and "Web Drive" in out, out
-    print("PASS drive: HTTP -> state machine -> wire frames; idle rule intact; rejected requests inert")
+    assert "[LEASE]" in out, out
+    assert "sai chiều" in err, err
+    print("PASS drive: HTTP -> state machine -> wire frames; epoch/lease/idle/STOP ordering; RX direction check")
 
 
 def scenario_startup_refusals(binary):
@@ -295,6 +418,12 @@ def scenario_startup_refusals(binary):
         ("origin without port", ["--drive-allow-origin", DASHBOARD_ORIGIN], None, "--drive-allow-origin"),
         ("bad origin", ["--drive-port", str(port), "--drive-allow-origin", "http://x/path"], None, "--drive-allow-origin"),
         ("bad port", ["--drive-port", "0"], None, "--drive-port"),
+        ("port overflow", ["--drive-port", "4294967297"], None, "--drive-port"),
+        ("lease too small", ["--input-lease-ms", "99"], None, "--input-lease-ms"),
+        ("lease overflow", ["--input-lease-ms", "4294967396"], None, "--input-lease-ms"),
+        ("idle overflow", ["--operator-idle-ms", "4294967296"], None, "--operator-idle-ms"),
+        ("idle partial token", ["--operator-idle-ms", "12ms"], None, "--operator-idle-ms"),
+        ("server port overflow", ["--port", "65536"], None, "--port"),
     ]
     for name, extra, env_extra, needle in cases:
         proc, _ = start_controller(binary, 9, 0, extra_args=extra, env_extra=env_extra)
@@ -314,6 +443,33 @@ def scenario_startup_refusals(binary):
             out, err = proc.communicate(timeout=5)
             assert proc.returncode == 1 and b"Web Drive" in err, (proc.returncode, err)
     print("PASS startup refusals: missing/short/invalid token, bad origin/port, port in use")
+
+
+def scenario_preauth_rx_phase(binary):
+    # PROTOCOL §25.2: Server may send ERROR while still authenticating, then close. The Controller must
+    # surface it (not drop it as "application message before auth"), while TELEMETRY before auth is ignored.
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(5)
+        proc, key = start_controller(binary, listener.getsockname()[1], free_port())
+        try:
+            peer, _ = listener.accept()
+            peer.settimeout(5)
+            peer.sendall(frame(1, secrets.token_bytes(32)))          # AUTH_CHALLENGE -> Authenticating
+            kind, _ = receive(peer)
+            assert kind == 2, kind
+            peer.sendall(frame(8, struct.pack("!IIhh", 1, 0, 0, 0)))  # TELEMETRY before AUTH_RESULT: ignored
+            peer.sendall(frame(10, bytes([1, 2])))                   # ERROR during auth: must be reported
+            time.sleep(0.4)
+            peer.close()
+            proc.wait(timeout=5)
+        finally:
+            out, err = terminate(proc)
+    assert "[LỖI SERVER]" in out, out
+    assert "trước khi xác thực xong" in out, out
+    assert "sai chiều" not in err, err
+    print("PASS pre-auth RX phase: ERROR during authentication reported, early TELEMETRY ignored")
 
 
 def scenario_eof_without_drive_still_ends_session(binary):
@@ -341,5 +497,6 @@ if __name__ == "__main__":
     assert len(sys.argv) == 2, "usage: test_controller_web_drive.py build/bin/vctl-controller"
     scenario_startup_refusals(sys.argv[1])
     scenario_eof_without_drive_still_ends_session(sys.argv[1])
+    scenario_preauth_rx_phase(sys.argv[1])
     scenario_drive(sys.argv[1])
-    print("test_controller_web_drive: ALL 3 SCENARIOS PASSED (mock Server only; NOT real Server/Agent/browser E2E)")
+    print("test_controller_web_drive: ALL 4 SCENARIOS PASSED (mock Server only; NOT real Server/Agent/browser E2E)")

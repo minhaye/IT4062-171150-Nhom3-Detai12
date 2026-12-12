@@ -139,7 +139,7 @@ static void test_helpers() {
 static void test_api_host_origin_and_token() {
     Recorder rec;
     const Api api = make_api(rec);
-    const std::string set = "{\"action\":\"set\",\"throttle\":50,\"steering\":-75}";
+    const std::string set = "{\"action\":\"set\",\"throttle\":50,\"steering\":-75,\"epoch\":7,\"source\":\"manual\"}";
 
     // Host sai => 403, lệnh không được áp dụng.
     for (const char* host : {"evil.example:9123", "127.0.0.1:1", "127.0.0.1", "localhost", ""}) {
@@ -193,24 +193,26 @@ static void test_api_commands_and_results() {
     Recorder rec;
     const Api api = make_api(rec);
 
-    auto r = api.handle(req("POST", "/api/drive", "{\"action\":\"set\",\"throttle\":-100,\"steering\":100}"));
+    auto r = api.handle(req("POST", "/api/drive", "{\"action\":\"set\",\"throttle\":-100,\"steering\":100,\"epoch\":7,\"source\":\"auto\"}"));
     CHECK(r.status == 200 && rec.calls == 1);
     CHECK(std::holds_alternative<CmdSet>(rec.last));
     CHECK(std::get<CmdSet>(rec.last).throttle == -100 && std::get<CmdSet>(rec.last).steering == 100);
-    CHECK(r.body == "{\"ok\":true,\"result\":\"ok\"}");
+    CHECK(r.body == "{\"ok\":true,\"result\":\"ok\",\"epoch\":0}");
+    CHECK(std::get<CmdSet>(rec.last).epoch == 7u && std::get<CmdSet>(rec.last).source == InputSource::Auto);
 
     r = api.handle(req("POST", "/api/drive", "{ \"action\" : \"stop\" }"));
     CHECK(r.status == 200 && std::holds_alternative<CmdStop>(rec.last));
-    r = api.handle(req("POST", "/api/drive", "{\"action\":\"unstop\"}"));
+    r = api.handle(req("POST", "/api/drive", "{\"action\":\"unstop\",\"epoch\":7}"));
     CHECK(std::holds_alternative<CmdUnstop>(rec.last));
+    CHECK(std::get<CmdUnstop>(rec.last).epoch == 7u);
 
     // Kết quả từ chối của state machine được chuyển nguyên thành HTTP status + mã lỗi.
     rec.next = {false, 409, "not_armed"};
-    r = api.handle(req("POST", "/api/drive", "{\"action\":\"set\",\"throttle\":10,\"steering\":0}"));
-    CHECK(r.status == 409 && r.body == "{\"ok\":false,\"error\":\"not_armed\"}");
+    r = api.handle(req("POST", "/api/drive", "{\"action\":\"set\",\"throttle\":10,\"steering\":0,\"epoch\":7,\"source\":\"manual\"}"));
+    CHECK(r.status == 409 && r.body == "{\"ok\":false,\"error\":\"not_armed\",\"epoch\":0}");
     rec.next = {true, 202, "unstop_sent"};
-    r = api.handle(req("POST", "/api/drive", "{\"action\":\"unstop\"}"));
-    CHECK(r.status == 202 && r.body == "{\"ok\":true,\"result\":\"unstop_sent\"}");
+    r = api.handle(req("POST", "/api/drive", "{\"action\":\"unstop\",\"epoch\":7}"));
+    CHECK(r.status == 202 && r.body == "{\"ok\":true,\"result\":\"unstop_sent\",\"epoch\":0}");
     const int before = rec.calls;
 
     // Đầu vào sai: không bao giờ gọi apply.
@@ -249,6 +251,55 @@ static void test_api_status_and_index() {
     CHECK(wire.find("Content-Length: " + std::to_string(status.body.size())) != std::string::npos);
     CHECK(wire.find("Connection: close") != std::string::npos);
     CHECK(wire.find("Cache-Control: no-store") != std::string::npos);
+}
+
+// ---------------- F08: lược đồ JSON chặt ----------------
+static void test_f08_strict_schema() {
+    Recorder rec;
+    const Api api = make_api(rec);
+    const std::string ok_set = "{\"action\":\"set\",\"throttle\":10,\"steering\":-5,\"epoch\":9,\"source\":\"manual\"}";
+    CHECK(api.handle(req("POST", "/api/drive", ok_set)).status == 200);
+    CHECK(rec.calls == 1);
+    const int base = rec.calls;
+    // Mọi biến thể mơ hồ/lệch lược đồ đều bị 400 và KHÔNG được gọi apply.
+    const char* bad[] = {
+        // khóa trùng
+        "{\"action\":\"set\",\"throttle\":10,\"throttle\":20,\"steering\":0,\"epoch\":9,\"source\":\"manual\"}",
+        "{\"action\":\"stop\",\"action\":\"set\"}",
+        // khóa lạ / thiếu epoch / thiếu source / nguồn lạ
+        "{\"action\":\"stop\",\"extra\":1}",
+        "{\"action\":\"set\",\"throttle\":1,\"steering\":0,\"epoch\":9}",
+        "{\"action\":\"set\",\"throttle\":1,\"steering\":0,\"source\":\"manual\"}",
+        "{\"action\":\"set\",\"throttle\":1,\"steering\":0,\"epoch\":9,\"source\":\"robot\"}",
+        "{\"action\":\"unstop\"}", "{\"action\":\"unstop\",\"epoch\":0}", "{\"action\":\"unstop\",\"epoch\":-1}",
+        "{\"action\":\"unstop\",\"epoch\":4294967296}", "{\"action\":\"unstop\",\"epoch\":1,\"throttle\":0}",
+        // số không hợp lệ: thực, mũ, +, 0 đứng đầu, partial token, tràn
+        "{\"action\":\"set\",\"throttle\":1.5,\"steering\":0,\"epoch\":9,\"source\":\"manual\"}",
+        "{\"action\":\"set\",\"throttle\":1e1,\"steering\":0,\"epoch\":9,\"source\":\"manual\"}",
+        "{\"action\":\"set\",\"throttle\":+1,\"steering\":0,\"epoch\":9,\"source\":\"manual\"}",
+        "{\"action\":\"set\",\"throttle\":010,\"steering\":0,\"epoch\":9,\"source\":\"manual\"}",
+        "{\"action\":\"set\",\"throttle\":10abc,\"steering\":0,\"epoch\":9,\"source\":\"manual\"}",
+        "{\"action\":\"set\",\"throttle\":4294967296,\"steering\":0,\"epoch\":9,\"source\":\"manual\"}",
+        "{\"action\":\"set\",\"throttle\":99999999999999999999,\"steering\":0,\"epoch\":9,\"source\":\"manual\"}",
+        "{\"action\":\"set\",\"throttle\":-,\"steering\":0,\"epoch\":9,\"source\":\"manual\"}",
+        // cấu trúc JSON hỏng / thừa
+        "{\"action\":\"stop\"} garbage", "{\"action\":\"stop\"}}", "{\"action\":\"stop\",}", "[\"action\"]",
+        "{\"action\":\"stop\"", "{action:\"stop\"}", "{\"action\":\"st\\u006fp\"}", "{\"action\":\"stop\\\"}",
+        "{\"action\":null}", "{\"action\":true}", "{\"action\":[\"stop\"]}", "{\"action\":{\"a\":1}}",
+        "{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5,\"f\":6,\"g\":7,\"h\":8,\"i\":9}",
+        "{\"action\":\"averyveryveryverylongstring\"}"};
+    for (const char* body : bad) {
+        const int status = api.handle(req("POST", "/api/drive", body)).status;
+        if (status != 400) std::fprintf(stderr, "unexpected status %d for %s\n", status, body);
+        CHECK(status == 400);
+    }
+    CHECK(rec.calls == base);
+    // Biên hợp lệ: epoch tối đa 2^32-1, -100/100, khoảng trắng và xuống dòng giữa các token.
+    CHECK(api.handle(req("POST", "/api/drive",
+        "{\n \"action\" : \"set\" , \"throttle\" : -100 , \"steering\" : 100 , \"epoch\" : 4294967295 , \"source\" : \"auto\" \n}"))
+        .status == 200);
+    CHECK(std::get<CmdSet>(rec.last).epoch == 4294967295u);
+    CHECK(rec.calls == base + 1);
 }
 
 // ---------------- DriveServer trên socket loopback ----------------
@@ -307,9 +358,9 @@ static void test_server_roundtrip_and_loopback_bind() {
     Recorder rec;
     const Api api = make_api(rec, "", server.port());
 
-    const std::string good = exchange(server, api, post_raw(server.port(), "{\"action\":\"unstop\"}"));
+    const std::string good = exchange(server, api, post_raw(server.port(), "{\"action\":\"unstop\",\"epoch\":3}"));
     CHECK(good.rfind("HTTP/1.1 200 OK", 0) == 0);
-    CHECK(good.find("{\"ok\":true,\"result\":\"ok\"}") != std::string::npos);
+    CHECK(good.find("{\"ok\":true,\"result\":\"ok\",\"epoch\":0}") != std::string::npos);
     CHECK(rec.calls == 1 && std::holds_alternative<CmdUnstop>(rec.last));
 
     const std::string denied = exchange(server, api, post_raw(server.port(), "{\"action\":\"stop\"}", "wrong-token-wrong-token"));
@@ -401,10 +452,11 @@ int main() {
     test_api_preflight();
     test_api_commands_and_results();
     test_api_status_and_index();
+    test_f08_strict_schema();
     test_server_roundtrip_and_loopback_bind();
     test_server_split_request_and_errors();
     test_server_slow_clients_and_capacity();
     if (failures) { std::fprintf(stderr, "test_web_drive: %d failure(s)\n", failures); return 1; }
-    std::puts("test_web_drive: ALL 10 TESTS PASSED");
+    std::puts("test_web_drive: ALL 11 TESTS PASSED");
     return 0;
 }

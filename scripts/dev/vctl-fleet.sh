@@ -10,7 +10,10 @@
 # Mọi cổng HTTP chỉ bind 127.0.0.1. PSK và token sinh ngẫu nhiên mỗi lần start, nằm trong
 # thư mục chạy (chmod 700/600, ngoài git), không bao giờ in ra màn hình trừ URL dashboard (chứa token
 # trong phần #fragment) in một lần và lưu ở dashboard_url.txt (chmod 600).
-# Backend mô phỏng: KHÔNG phải xe/hardware thật; các Agent có mô phỏng riêng nên xe không va chạm nhau.
+# Backend mô phỏng không gian (--backend spatial): KHÔNG phải xe/hardware thật; mỗi Agent chỉ mô phỏng xe của mình
+# nên xe không va chạm nhau. Chạy bằng bash (không phải sh): `bash scripts/dev/vctl-fleet.sh start 4`.
+# Sẵn sàng = Controller của từng cặp báo conn=authenticated VÀ peer=online qua /api/status có token (không chỉ cổng mở).
+# Chạy A/B trên LAN: xem docs/DEV2_FINAL_01_PLAN.md mục "Runbook A/B".
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -28,6 +31,14 @@ rand_hex() { head -c "$1" /dev/urandom | od -An -tx1 | tr -d ' \n'; }
 is_port() { [[ "$1" =~ ^[0-9]+$ ]] && (( $1 >= 1 && $1 <= 65535 )); }
 
 port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+
+# GET /api/status của Controller (cổng $1) với token $2; in phản hồi. Token chỉ đi qua header, không qua argv.
+http_status() {
+  local port="$1" token="$2"
+  ( exec 3<>"/dev/tcp/127.0.0.1/$port" || exit 1
+    printf 'GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:%s\r\nX-VCTL-Token: %s\r\nConnection: close\r\n\r\n' "$port" "$token" >&3
+    timeout 2 cat <&3 ) 2>/dev/null
+}
 
 # Chỉ kill tiến trình mà cmdline thật sự là binary của dự án (tránh kill nhầm khi PID bị tái sử dụng).
 is_ours() {
@@ -51,6 +62,7 @@ stop_all() {
     sleep 0.3
   done
   while read -r pid _; do [[ -n "$pid" ]] && is_ours "$pid" && kill -9 "$pid" 2>/dev/null || true; done < "$RUN/pids"
+  rm -rf "$RUN/psk"
   rm -f "$RUN/pairs.tsv" "$RUN/pids" "$RUN/dashboard_url.txt" "$RUN/token"
   echo "[vctl-fleet] đã dừng và xóa PSK/token tạm"
 }
@@ -93,6 +105,7 @@ start() {
   : > "$RUN/pids"
   # Mọi đường thoát lỗi (die, lệnh lỗi) sau điểm này đều dừng tiến trình đã chạy và xóa PSK/token.
   trap 'echo "[vctl-fleet] start thất bại, dọn dẹp..." >&2; stop_all >/dev/null 2>&1 || true' EXIT
+  trap 'exit 130' INT TERM HUP                   # Ctrl-C/kill giữa chừng cũng đi qua trap EXIT ở trên
 
   local token; token="$(rand_hex 24)"            # 48 ký tự hex
   printf '%s' "$token" > "$RUN/token"
@@ -118,7 +131,7 @@ start() {
     psk_v="$(cat "$RUN/psk/veh_$id")"   # đọc TRƯỚC khi chạy nền: "A=$(...) cmd &" chạy cả phần mở rộng trong tiến trình con
     VCTL_PSK_HEX="$psk_v" VCTL_OPEN_ARENA=1 VCTL_SPAWN_INDEX="$i" \
       VCTL_VISUALIZER_PORT=$((VIS_BASE + i)) \
-      "$BIN/vctl-vehicle-agent" --host 127.0.0.1 --port "$SERVER_PORT" --id "veh_$id" --backend simulated \
+      "$BIN/vctl-vehicle-agent" --host 127.0.0.1 --port "$SERVER_PORT" --id "veh_$id" --backend spatial \
       > "$RUN/agent_$id.log" 2>&1 < /dev/null &
     echo "$! agent_$id" >> "$RUN/pids"
   done
@@ -140,6 +153,16 @@ start() {
       (( SECONDS < deadline )) || die "cổng $p không mở sau 15 giây (xem log trong $RUN)"
       while read -r pid role; do is_ours "$pid" || die "$role đã thoát sớm (xem $RUN/${role}.log)"; done < "$RUN/pids"
       sleep 0.2
+    done
+  done
+  # Sẵn sàng thật: mỗi Controller đã xác thực với Server VÀ thấy Vehicle online (cổng mở chưa đủ).
+  local resp
+  for ((i = 0; i < n; i++)); do
+    until resp="$(http_status $((DRIVE_BASE + i)) "$token")" &&
+          [[ "$resp" == *'"conn":"authenticated"'* && "$resp" == *'"peer":"online"'* ]]; do
+      (( SECONDS < deadline + 15 )) || die "cặp $((i + 1)) chưa sẵn sàng (xác thực/peer online) sau 30 giây (xem $RUN/controller_$(printf '%02d' $((i + 1))).log)"
+      while read -r pid role; do is_ours "$pid" || die "$role đã thoát sớm (xem $RUN/${role}.log)"; done < "$RUN/pids"
+      sleep 0.3
     done
   done
   trap - EXIT

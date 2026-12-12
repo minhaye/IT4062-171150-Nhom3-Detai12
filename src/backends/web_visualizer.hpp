@@ -3,8 +3,10 @@
 #include "physics_2d_model.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -42,7 +44,7 @@ public:
     // Khởi động HTTP/SSE server trên background thread. false nếu không bind được.
     bool start();
 
-    // Dừng server và đợi các thread client kết thúc (có giới hạn thời gian).
+    // Dừng server: shutdown socket của MỌI client rồi join luồng accept và từng luồng client (không detach).
     void stop() noexcept;
 
     // Cập nhật snapshot mới nhất. Khóa mutex rất ngắn, không I/O, không chặn xe.
@@ -67,6 +69,16 @@ private:
     struct SharedState {
         VehicleStateSnapshot snap;
         std::uint8_t safety_status = 0;
+        bool valid = false;                                  // false cho đến lần update_state đầu tiên
+        std::chrono::steady_clock::time_point updated{};     // để SSE báo tuổi của dữ liệu
+    };
+
+    // Mỗi client có luồng riêng được THEO DÕI (không detach): stop() shutdown socket rồi join, nên không có luồng
+    // nào còn chạy trên `this` sau khi đối tượng bị hủy, và mọi fd đều được đóng đúng một lần bởi chính luồng đó.
+    struct ClientSlot {
+        std::thread thread;
+        int fd = -1;                                         // -1 sau khi luồng đã đóng; chỉ đổi dưới clients_mutex_
+        std::atomic<bool> done{false};
     };
 
     void server_worker(int listen_fd);
@@ -81,7 +93,10 @@ private:
     std::atomic<bool> running_{false};
     std::unique_ptr<std::thread> thread_;
     int server_fd_{-1};
-    std::atomic<int> active_clients_{0};
+    std::mutex clients_mutex_;
+    std::list<ClientSlot> clients_;                          // chỉ luồng accept thêm/gỡ; stop() chỉ shutdown rồi join
+    void reap_finished_clients() noexcept;
+    void run_client(ClientSlot* slot) noexcept;
 
     // Dữ liệu chia sẻ giữa thread xe (ghi) và thread web (đọc), bảo vệ bằng mutex.
     // seq_ tăng sau mỗi lần ghi để reader biết có dữ liệu mới.

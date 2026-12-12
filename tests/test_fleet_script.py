@@ -9,6 +9,7 @@ Run: python3 tests/test_fleet_script.py
 """
 import json
 import os
+import random
 import re
 import socket
 import stat
@@ -37,7 +38,23 @@ with open(os.path.join(os.environ["STUB_LOG"], tag + ".json"), "w") as f: json.d
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind(("127.0.0.1", port)); s.listen(8)
 signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
-while True: time.sleep(0.2)
+# Controller stub: chỉ trả trạng thái khi có đúng token; STUB_NOAUTH=<tag> giả lập "cổng mở nhưng chưa xác thực".
+tok = os.environ.get("VCTL_DRIVE_TOKEN")
+while True:
+    if role != "vctl-controller":
+        time.sleep(0.2); continue
+    s.settimeout(0.2)
+    try: c, _ = s.accept()
+    except Exception: continue
+    try:
+        data = c.recv(4096).decode("latin1")
+        ok = ("X-VCTL-Token: " + tok) in data and data.startswith("GET /api/status")
+        if os.environ.get("STUB_NOAUTH") == tag: body = '{"conn":"connecting","peer":"offline"}'
+        else: body = '{"conn":"authenticated","peer":"online"}'
+        if ok: c.sendall(("HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body)).encode())
+        else: c.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+    except Exception: pass   # client đóng sớm (probe cổng) không được làm stub thoát
+    finally: c.close()
 '''
 
 failures = 0
@@ -60,6 +77,32 @@ def free_ports(count):
     return ports
 
 
+def _bindable(port):
+    with socket.socket() as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("127.0.0.1", port))
+            return True
+        except OSError:
+            return False
+
+
+def free_base():
+    """Base port for one fleet run: server=base, vis=base+100.., drive=base+300.. (up to 16 each).
+
+    Chosen BELOW the Linux ephemeral range (32768+) so outgoing connections of other tests running in the
+    same `make test` cannot occupy a stub's port between this check and the stub's bind (observed flake:
+    EADDRINUSE in controller_16). Every port the run needs is verified bindable now.
+    """
+    rng = random.Random()
+    for _ in range(200):
+        base = rng.randrange(20000, 32000 - 320)
+        needed = [base] + list(range(base + 100, base + 116)) + list(range(base + 300, base + 316))
+        if all(_bindable(p) for p in needed):
+            return base
+    raise AssertionError("no free port block below the ephemeral range")
+
+
 def setup(tmp):
     bindir = os.path.join(tmp, "bin")
     os.makedirs(bindir)
@@ -74,11 +117,16 @@ def setup(tmp):
 
 
 def run(tmp, bindir, logdir, args, extra_env=None, ports=None):
-    base = ports or free_ports(1)[0]
+    base = ports or free_base()
     env = dict(os.environ, VCTL_BIN_DIR=bindir, VCTL_FLEET_DIR=os.path.join(tmp, "run"), STUB_LOG=logdir,
                VCTL_SERVER_PORT=str(base), VCTL_VIS_BASE=str(base + 100), VCTL_DRIVE_BASE=str(base + 300))
     env.update(extra_env or {})
     proc = subprocess.run(["bash", SCRIPT] + args, env=env, capture_output=True, text=True, timeout=60)
+    if os.environ.get("FLEET_TEST_DEBUG") and proc.returncode != 0:
+        rundir = env["VCTL_FLEET_DIR"]
+        for name in sorted(os.listdir(rundir)) if os.path.isdir(rundir) else []:
+            if name.endswith(".log") and os.path.getsize(os.path.join(rundir, name)):
+                print(f"--- {name}:", open(os.path.join(rundir, name)).read()[-400:], file=sys.stderr)
     return proc, env, base
 
 
@@ -120,7 +168,7 @@ def scenario_start_stop(n):
                 veh = json.load(open(os.path.join(logdir, f"veh_{tag}.json")))
                 check(ctl["psk"] == r[2] and veh["psk"] == r[4], f"car {tag}: PSKs match pairs.tsv via env")
                 check(ctl["token"] == token, f"car {tag}: controller got the dashboard token via env")
-                check(veh["spawn"] == str(i) and veh["open"] == "1", f"car {tag}: spawn index/open arena")
+                check(veh["spawn"] == str(i) and veh["open"] == "1" and veh["argv"][veh["argv"].index("--backend") + 1] == "spatial", f"car {tag}: spawn index/open arena")
                 check(ctl["argv"][ctl["argv"].index("--drive-port") + 1] == str(base + 300 + i), f"car {tag}: drive port")
                 check(ctl["argv"][ctl["argv"].index("--drive-allow-origin") + 1] == f"http://127.0.0.1:{base + 300}",
                       f"car {tag}: allow-origin is the dashboard origin")
@@ -159,7 +207,7 @@ def scenario_validation():
         check(proc.returncode != 0 and "thiếu" in proc.stderr, "missing binaries refused")
         proc, env, base = run(tmp, bindir, logdir, ["start", "2"], extra_env={"VCTL_VIS_BASE": "70000"})
         check(proc.returncode != 0, "invalid port range refused")
-        base = free_ports(1)[0]
+        base = free_base()
         proc, env, _ = run(tmp, bindir, logdir, ["start", "4"], ports=base,
                            extra_env={"VCTL_VIS_BASE": str(base + 1), "VCTL_DRIVE_BASE": str(base + 3)})
         check(proc.returncode != 0 and "chồng nhau" in proc.stderr, "overlapping port ranges refused")
@@ -169,13 +217,13 @@ def scenario_validation():
 def scenario_port_conflict_and_early_exit():
     with tempfile.TemporaryDirectory() as tmp:
         bindir, logdir = setup(tmp)
-        base = free_ports(1)[0]
+        base = free_base()
         with socket.socket() as blocker:
             blocker.bind(("127.0.0.1", base + 301)); blocker.listen(1)
             proc, env, _ = run(tmp, bindir, logdir, ["start", "3"], ports=base)
             check(proc.returncode != 0 and str(base + 301) in proc.stderr and "bị chiếm" in proc.stderr, "busy port refused")
             check(not os.path.exists(os.path.join(env["VCTL_FLEET_DIR"], "pairs.tsv")), "busy port created no secrets")
-        base = free_ports(1)[0]
+        base = free_base()
         proc, env, _ = run(tmp, bindir, logdir, ["start", "3"], ports=base, extra_env={"STUB_DIE_ROLE": "ctl_02"})
         check(proc.returncode != 0 and "controller_02" in proc.stderr, f"early exit of a controller reported: {proc.stderr[-200:]}")
         time.sleep(0.5)
@@ -183,6 +231,17 @@ def scenario_port_conflict_and_early_exit():
             with socket.socket() as s:
                 check(s.connect_ex(("127.0.0.1", base + off)) != 0, f"failed start left nothing on port {base + off}")
         check(not os.path.exists(os.path.join(env["VCTL_FLEET_DIR"], "pairs.tsv")), "failed start removed secrets")
+        # Cổng mở nhưng Controller KHÔNG xác thực được: readiness phải thất bại (không coi cổng mở là sẵn sàng) và dọn sạch.
+        base = free_base()
+        proc, env, _ = run(tmp, bindir, logdir, ["start", "2"], ports=base, extra_env={"STUB_NOAUTH": "ctl_02"})
+        check(proc.returncode != 0 and "chưa sẵn sàng" in proc.stderr, f"unauthenticated controller not 'ready': {proc.stderr[-200:]}")
+        time.sleep(0.5)
+        rundir = env["VCTL_FLEET_DIR"]
+        check(not os.path.exists(os.path.join(rundir, "pairs.tsv")) and not os.path.exists(os.path.join(rundir, "psk")) and
+              not os.path.exists(os.path.join(rundir, "token")), "readiness failure removed pairs/psk/token")
+        for off in (0, 100, 300):
+            with socket.socket() as s:
+                check(s.connect_ex(("127.0.0.1", base + off)) != 0, f"readiness failure left nothing on port {base + off}")
 
 
 if __name__ == "__main__":

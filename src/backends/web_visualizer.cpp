@@ -22,7 +22,6 @@ namespace vctl::backends {
 
 namespace {
 constexpr int MAX_CLIENTS = 8;
-constexpr auto STOP_WAIT = std::chrono::milliseconds(2000);
 constexpr std::size_t MAX_HEAD_BYTES = 4096;
 constexpr std::size_t MAX_BODY_BYTES = 1024;
 
@@ -175,8 +174,7 @@ bool WebVisualizer::start() {
 void WebVisualizer::stop() noexcept {
     if (!running_.exchange(false)) return;
 
-    // shutdown() đánh thức accept() đang chờ; close() chỉ sau khi thread đã join
-    // để fd không bị tái sử dụng trong lúc thread còn dùng.
+    // 1) Đánh thức accept(): shutdown() trước, close() chỉ sau khi luồng accept đã join (tránh tái sử dụng fd).
     if (server_fd_ >= 0) ::shutdown(server_fd_, SHUT_RDWR);
     if (thread_ && thread_->joinable()) thread_->join();
     thread_.reset();
@@ -185,10 +183,36 @@ void WebVisualizer::stop() noexcept {
         server_fd_ = -1;
     }
 
-    // Các thread client (đã detach) thoát trong vòng ~50 ms vì vòng SSE kiểm tra running_.
-    const auto deadline = std::chrono::steady_clock::now() + STOP_WAIT;
-    while (active_clients_.load() > 0 && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    // 2) Luồng accept đã dừng nên clients_ không còn bị thêm/gỡ. Ngắt MỌI client đang chờ recv/send (kể cả client
+    //    treo không đọc) rồi join từng luồng. fd chỉ bị shutdown dưới mutex khi còn >= 0, nên không chạm fd đã đóng.
+    {
+        std::lock_guard<std::mutex> lock(clients_mutex_);
+        for (auto& c : clients_) if (c.fd >= 0) ::shutdown(c.fd, SHUT_RDWR);
+    }
+    for (auto& c : clients_) if (c.thread.joinable()) c.thread.join();
+    clients_.clear();
+}
+
+void WebVisualizer::run_client(ClientSlot* slot) noexcept {
+    const int fd = slot->fd;                 // fd không đổi cho đến khi chính luồng này đóng nó
+    try { handle_client(fd); } catch (...) { /* viewer là phụ: không bao giờ làm hỏng tiến trình */ }
+    {
+        std::lock_guard<std::mutex> lock(clients_mutex_);
+        ::close(fd);
+        slot->fd = -1;
+    }
+    slot->done.store(true, std::memory_order_release);
+}
+
+// Chỉ gọi từ luồng accept: join và gỡ các client đã xong.
+void WebVisualizer::reap_finished_clients() noexcept {
+    for (auto it = clients_.begin(); it != clients_.end();) {
+        if (it->done.load(std::memory_order_acquire)) {
+            if (it->thread.joinable()) it->thread.join();
+            it = clients_.erase(it);
+        } else {
+            ++it;
+        }
     }
 }
 
@@ -198,6 +222,8 @@ void WebVisualizer::update_state(const VehicleStateSnapshot& snapshot,
         std::lock_guard<std::mutex> lock(mutex_);
         state_.snap = snapshot;
         state_.safety_status = safety_status;
+        state_.valid = true;
+        state_.updated = std::chrono::steady_clock::now();
         seq_.fetch_add(1, std::memory_order_release);
     } catch (...) {
         // Visualizer là phụ: không bao giờ làm hỏng vòng lặp xe.
@@ -333,32 +359,40 @@ void WebVisualizer::stream_sse(int client_fd) {
 
     std::uint64_t last_seen_seq = 0;
     auto last_send = std::chrono::steady_clock::now();
-    char buffer[320];
+    char buffer[384];
 
     while (running_.load()) {
         const std::uint64_t current_seq = seq_.load(std::memory_order_acquire);
-        if (current_seq != last_seen_seq) {
+        const auto now = std::chrono::steady_clock::now();
+        const bool changed = current_seq != last_seen_seq;
+        // Có dữ liệu mới thì gửi ngay; không có thì gửi lại bản cũ mỗi 500 ms để `age_ms` tăng dần (viewer thấy
+        // dữ liệu cũ/đứng) thay vì im lặng. Chưa từng có dữ liệu thì chỉ gửi keepalive.
+        if (changed || now - last_send > std::chrono::milliseconds(500)) {
             last_seen_seq = current_seq;
             SharedState copy;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 copy = state_;
             }
-            const int len = std::snprintf(buffer, sizeof(buffer),
-                "data: {\"x\":%.3f,\"y\":%.3f,\"th\":%.3f,\"v\":%.3f,\"steer\":%.3f,"
-                "\"th_pct\":%d,\"st_pct\":%d,\"status\":%u,\"fault\":%d}\n\n",
-                copy.snap.x, copy.snap.y, copy.snap.theta, copy.snap.velocity,
-                copy.snap.steering_angle, copy.snap.applied_throttle, copy.snap.applied_steering,
-                static_cast<unsigned>(copy.safety_status), copy.snap.collision_fault ? 1 : 0);
-            if (len > 0 && static_cast<std::size_t>(len) < sizeof(buffer)) {
-                if (!send_all(client_fd, buffer, static_cast<std::size_t>(len))) return;
+            if (copy.valid) {
+                const long long age = std::chrono::duration_cast<std::chrono::milliseconds>(now - copy.updated).count();
+                const int len = std::snprintf(buffer, sizeof(buffer),
+                    "data: {\"x\":%.3f,\"y\":%.3f,\"th\":%.3f,\"v\":%.3f,\"steer\":%.3f,"
+                    "\"th_pct\":%d,\"st_pct\":%d,\"status\":%u,\"fault\":%d,"
+                    "\"valid\":1,\"age_ms\":%lld,\"seq\":%llu}\n\n",
+                    copy.snap.x, copy.snap.y, copy.snap.theta, copy.snap.velocity,
+                    copy.snap.steering_angle, copy.snap.applied_throttle, copy.snap.applied_steering,
+                    static_cast<unsigned>(copy.safety_status), copy.snap.collision_fault ? 1 : 0,
+                    age < 0 ? 0LL : age, static_cast<unsigned long long>(current_seq));
+                if (len > 0 && static_cast<std::size_t>(len) < sizeof(buffer)) {
+                    if (!send_all(client_fd, buffer, static_cast<std::size_t>(len))) return;
+                    last_send = std::chrono::steady_clock::now();
+                }
+            } else {
+                static const char ka[] = ": keepalive\n\n";
+                if (!send_all(client_fd, ka, sizeof(ka) - 1)) return;
                 last_send = std::chrono::steady_clock::now();
             }
-        } else if (std::chrono::steady_clock::now() - last_send > std::chrono::seconds(1)) {
-            // Keepalive để phát hiện trình duyệt đã đóng khi xe đứng yên.
-            static const char ka[] = ": keepalive\n\n";
-            if (!send_all(client_fd, ka, sizeof(ka) - 1)) return;
-            last_send = std::chrono::steady_clock::now();
         }
         // Kiểm tra dữ liệu mới theo chu kỳ 50 ms (20 Hz).
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -401,27 +435,37 @@ void WebVisualizer::handle_client(int client_fd) {
 void WebVisualizer::server_worker(int listen_fd) {
     while (running_.load()) {
         const int client_fd = ::accept(listen_fd, nullptr, nullptr);
+        reap_finished_clients();
         if (client_fd < 0) {
             if (!running_.load()) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             continue;
         }
 
-        if (active_clients_.load() >= MAX_CLIENTS) {
+        if (!running_.load() || clients_.size() >= static_cast<std::size_t>(MAX_CLIENTS)) {
             ::close(client_fd);
             continue;
         }
 
-        active_clients_.fetch_add(1);
         try {
-            std::thread([this, client_fd]() {
-                handle_client(client_fd);
-                ::close(client_fd);
-                active_clients_.fetch_sub(1);
-            }).detach();
+            clients_.emplace_back();
+            ClientSlot* slot = &clients_.back();     // std::list: địa chỉ ổn định
+            {
+                std::lock_guard<std::mutex> lock(clients_mutex_);
+                slot->fd = client_fd;
+            }
+            try {
+                slot->thread = std::thread(&WebVisualizer::run_client, this, slot);
+            } catch (...) {
+                {
+                    std::lock_guard<std::mutex> lock(clients_mutex_);
+                    ::close(client_fd);
+                    slot->fd = -1;
+                }
+                clients_.pop_back();
+            }
         } catch (...) {
-            ::close(client_fd);
-            active_clients_.fetch_sub(1);
+            ::close(client_fd);                      // emplace_back thất bại: chưa có slot nào giữ fd này
         }
     }
 }

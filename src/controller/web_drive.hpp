@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <initializer_list>
 #include <optional>
 #include <string>
 #include <utility>
@@ -166,6 +167,7 @@ struct ApplyResult {
     bool accepted = true;
     int http_status = 200;
     std::string code = "ok";     // định danh ngắn: "publishing", "not_armed", "offline", ...
+    std::uint32_t epoch = 0;     // epoch quyền lái SAU khi áp dụng (0 = không áp dụng/không biết)
 };
 
 struct HttpResponse {
@@ -240,32 +242,102 @@ inline bool valid_origin(const std::string& o) {
 
 namespace detail {
 
-inline bool json_int(const std::string& body, const char* key, int& out) {
-    const std::string needle = std::string("\"") + key + "\"";
-    std::size_t pos = body.find(needle);
-    if (pos == std::string::npos) return false;
-    pos = body.find(':', pos + needle.size());
-    if (pos == std::string::npos) return false;
-    ++pos;
-    while (pos < body.size() && body[pos] == ' ') ++pos;
-    char* stop = nullptr;
-    const long value = std::strtol(body.c_str() + pos, &stop, 10);
-    if (stop == body.c_str() + pos || value < -1000000 || value > 1000000) return false;
-    out = static_cast<int>(value);
+// Giá trị của một thành viên JSON phẳng: số nguyên hoặc chuỗi ngắn. Không có float/bool/null/lồng nhau.
+struct JsonValue {
+    bool is_string = false;
+    long long number = 0;
+    std::string text;
+};
+using JsonObject = std::vector<std::pair<std::string, JsonValue>>;
+
+inline constexpr std::size_t MAX_JSON_MEMBERS = 8;
+inline constexpr std::size_t MAX_JSON_TEXT = 16;
+
+// Parser JSON phẳng NGHIÊM NGẶT cho body của /api/drive. Từ chối (trả false) mọi thứ mơ hồ: khóa trùng,
+// số thực/mũ/dấu '+'/số 0 đứng đầu/số quá dài, chuỗi có escape hoặc ký tự điều khiển, giá trị lồng nhau,
+// dấu phẩy thừa, và bất kỳ ký tự nào sau '}'. Không cắt cụt, không đoán.
+inline bool parse_flat_json(const std::string& body, JsonObject& out) {
+    out.clear();
+    std::size_t i = 0;
+    const auto ws = [&] {
+        while (i < body.size() && (body[i] == ' ' || body[i] == '\t' || body[i] == '\r' || body[i] == '\n')) ++i;
+    };
+    const auto read_string = [&](std::string& dst) -> bool {
+        if (i >= body.size() || body[i] != '"') return false;
+        ++i;
+        dst.clear();
+        while (i < body.size() && body[i] != '"') {
+            const unsigned char c = static_cast<unsigned char>(body[i]);
+            if (c < 0x20 || c == '\\' || c >= 0x7f || dst.size() >= MAX_JSON_TEXT) return false;
+            dst.push_back(static_cast<char>(c));
+            ++i;
+        }
+        if (i >= body.size()) return false;
+        ++i;   // dấu " đóng
+        return true;
+    };
+    ws();
+    if (i >= body.size() || body[i] != '{') return false;
+    ++i;
+    ws();
+    if (i < body.size() && body[i] == '}') { ++i; ws(); return i == body.size(); }
+    for (;;) {
+        std::string key;
+        ws();
+        if (!read_string(key) || key.empty()) return false;
+        for (const auto& m : out) if (m.first == key) return false;      // khóa trùng
+        ws();
+        if (i >= body.size() || body[i] != ':') return false;
+        ++i;
+        ws();
+        JsonValue value;
+        if (i < body.size() && body[i] == '"') {
+            value.is_string = true;
+            if (!read_string(value.text)) return false;
+        } else {
+            const std::size_t begin = i;
+            if (i < body.size() && body[i] == '-') ++i;
+            const std::size_t digits_begin = i;
+            while (i < body.size() && body[i] >= '0' && body[i] <= '9') ++i;
+            const std::size_t digits = i - digits_begin;
+            if (digits == 0 || digits > 10) return false;
+            if (digits > 1 && body[digits_begin] == '0') return false;   // 007
+            if (i < body.size() && (body[i] == '.' || body[i] == 'e' || body[i] == 'E' ||
+                                     body[i] == '+' || body[i] == '-')) return false;
+            if (!parse_int_range(body.substr(begin, i - begin), -9999999999LL, 9999999999LL, value.number))
+                return false;
+        }
+        if (out.size() >= MAX_JSON_MEMBERS) return false;
+        out.emplace_back(std::move(key), std::move(value));
+        ws();
+        if (i >= body.size()) return false;
+        if (body[i] == ',') { ++i; continue; }
+        if (body[i] == '}') { ++i; break; }
+        return false;
+    }
+    ws();
+    return i == body.size();
+}
+
+inline const JsonValue* find_member(const JsonObject& obj, const char* key) {
+    for (const auto& m : obj) if (m.first == key) return &m.second;
+    return nullptr;
+}
+
+// Mọi khóa của object phải nằm trong danh sách cho phép (lược đồ đóng).
+inline bool only_keys(const JsonObject& obj, std::initializer_list<const char*> allowed) {
+    for (const auto& m : obj) {
+        bool ok = false;
+        for (const char* a : allowed) if (m.first == a) { ok = true; break; }
+        if (!ok) return false;
+    }
     return true;
 }
 
-inline bool json_string(const std::string& body, const char* key, std::string& out) {
-    const std::string needle = std::string("\"") + key + "\"";
-    std::size_t pos = body.find(needle);
-    if (pos == std::string::npos) return false;
-    pos = body.find(':', pos + needle.size());
-    if (pos == std::string::npos) return false;
-    pos = body.find('"', pos);
-    if (pos == std::string::npos) return false;
-    const std::size_t end = body.find('"', pos + 1);
-    if (end == std::string::npos) return false;
-    out = body.substr(pos + 1, end - pos - 1);
+inline bool int_member(const JsonObject& obj, const char* key, long long lo, long long hi, long long& out) {
+    const JsonValue* v = find_member(obj, key);
+    if (!v || v->is_string || v->number < lo || v->number > hi) return false;
+    out = v->number;
     return true;
 }
 
@@ -340,20 +412,39 @@ private:
         if (req.content_type.rfind("application/json", 0) != 0)
             return error_response(415, "content_type_must_be_json");
 
-        std::string action;
-        if (!detail::json_string(req.body, "action", action)) return error_response(400, "missing_action");
+        detail::JsonObject obj;
+        if (!detail::parse_flat_json(req.body, obj)) return error_response(400, "bad_json");
+        const detail::JsonValue* action = detail::find_member(obj, "action");
+        if (!action || !action->is_string) return error_response(400, "missing_action");
         Command cmd;
-        if (action == "stop") {
+        long long epoch = 0;
+        if (action->text == "stop") {
+            if (!detail::only_keys(obj, {"action"})) return error_response(400, "bad_schema");
             cmd = CmdStop{};
-        } else if (action == "unstop") {
-            cmd = CmdUnstop{};
-        } else if (action == "set") {
-            int throttle = 0, steering = 0;
-            if (!detail::json_int(req.body, "throttle", throttle) ||
-                !detail::json_int(req.body, "steering", steering) ||
-                throttle < -100 || throttle > 100 || steering < -100 || steering > 100)
+        } else if (action->text == "unstop") {
+            if (!detail::only_keys(obj, {"action", "epoch"}) ||
+                !detail::int_member(obj, "epoch", 1, 0xFFFFFFFFLL, epoch))
+                return error_response(400, "bad_schema");
+            CmdUnstop c;
+            c.epoch = static_cast<std::uint32_t>(epoch);
+            cmd = c;
+        } else if (action->text == "set") {
+            long long throttle = 0, steering = 0;
+            if (!detail::only_keys(obj, {"action", "throttle", "steering", "epoch", "source"}))
+                return error_response(400, "bad_schema");
+            if (!detail::int_member(obj, "throttle", -100, 100, throttle) ||
+                !detail::int_member(obj, "steering", -100, 100, steering))
                 return error_response(400, "throttle_steering_out_of_range");
-            cmd = CmdSet{throttle, steering};
+            const detail::JsonValue* source = detail::find_member(obj, "source");
+            if (!detail::int_member(obj, "epoch", 1, 0xFFFFFFFFLL, epoch) || !source || !source->is_string ||
+                (source->text != "manual" && source->text != "auto"))
+                return error_response(400, "bad_schema");
+            CmdSet c;
+            c.throttle = static_cast<int>(throttle);
+            c.steering = static_cast<int>(steering);
+            c.epoch = static_cast<std::uint32_t>(epoch);
+            c.source = source->text == "auto" ? InputSource::Auto : InputSource::Manual;
+            cmd = c;
         } else {
             return error_response(400, "unknown_action");
         }
@@ -361,9 +452,10 @@ private:
         const ApplyResult result = apply_(cmd);
         HttpResponse r;
         r.status = result.http_status;
+        const std::string tail = "\",\"epoch\":" + std::to_string(result.epoch) + "}";
         r.body = result.accepted
-            ? std::string("{\"ok\":true,\"result\":\"") + result.code + "\"}"
-            : std::string("{\"ok\":false,\"error\":\"") + result.code + "\"}";
+            ? std::string("{\"ok\":true,\"result\":\"") + result.code + tail
+            : std::string("{\"ok\":false,\"error\":\"") + result.code + tail;
         return r;
     }
 

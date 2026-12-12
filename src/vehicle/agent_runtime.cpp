@@ -38,7 +38,7 @@ bool parse_runtime_config(int argc, char** argv, RuntimeConfig& config) noexcept
             }
         }
         // Recognized selector is NOT a claim that its implementation exists.
-        return config.backend == "simulated" && valid_network_config(config.network);
+        return (config.backend == "simulated" || config.backend == "spatial") && valid_network_config(config.network);
     } catch (...) { return false; }
 }
 

@@ -35,7 +35,7 @@ def start_agent(viz_port, extra_env=None):
     if extra_env:
         env.update(extra_env)
     return subprocess.Popen(
-        [AGENT, "--id", "vehicle_01", "--backend", "simulated",
+        [AGENT, "--id", "vehicle_01", "--backend", "spatial",
          "--host", "127.0.0.1", "--port", str(free_port()), "--reconnect-ms", "200"],
         env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
@@ -194,12 +194,48 @@ def test_invalid_open_arena_env_refused():
         assert "open-arena" in err, (env, err)
 
 
+def test_viewer_requires_spatial_backend():
+    """F01: không có "shadow physics" cho backend logic — viewer/open-arena chỉ hợp lệ với --backend spatial."""
+    for extra in ({"VCTL_VISUALIZER_PORT": str(free_port())}, {"VCTL_OPEN_ARENA": "1"}):
+        env = {**os.environ, "VCTL_PSK_HEX": TEST_PSK, **extra}
+        proc = subprocess.Popen(
+            [AGENT, "--id", "vehicle_01", "--backend", "simulated", "--host", "127.0.0.1", "--port",
+             str(free_port())], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        out, err = proc.communicate(timeout=5)
+        assert proc.returncode == 2 and "--backend spatial" in err, (extra, proc.returncode, err)
+
+
+def test_agent_survives_viewer_stall_and_stays_stationary_when_safe():
+    """F01/F06: client xem treo (không đọc) không làm Agent dừng; SAFE ban đầu => pose đứng yên."""
+    port = free_port()
+    proc = start_agent(port)
+    stalled = []
+    try:
+        wait_http(port)
+        for _ in range(6):                         # < MAX_CLIENTS (8): vẫn còn chỗ cho client bình thường
+            c = socket.create_connection(("127.0.0.1", port), timeout=2)
+            c.sendall(b"GET /stream HTTP/1.1\r\nHost: x\r\n\r\n")
+            stalled.append(c)                      # không bao giờ đọc
+        a = first_stream_event(port)
+        time.sleep(0.6)
+        b = first_stream_event(port)
+        assert (a["x"], a["y"], a["th"]) == (b["x"], b["y"], b["th"]) and b["v"] == 0.0, (a, b)
+        assert a["valid"] == 1 and b["age_ms"] >= 0, (a, b)
+        assert proc.poll() is None
+    finally:
+        code = stop(proc)
+        for c in stalled:
+            c.close()
+    assert code == 0, code
+
+
 if __name__ == "__main__":
     for fn in (test_serves_page_obstacles_and_stream, test_invalid_port_refused,
                test_port_in_use_does_not_stop_agent, test_disabled_by_default,
                test_agent_visualizer_is_read_only_with_cors_and_arena,
                test_open_arena_env_selects_wide_arena_and_spawn_slot,
-               test_invalid_open_arena_env_refused):
+               test_invalid_open_arena_env_refused, test_viewer_requires_spatial_backend,
+               test_agent_survives_viewer_stall_and_stays_stationary_when_safe):
         fn()
         print(f"PASS {fn.__name__}")
-    print("test_vehicle_visualizer: ALL 7 TESTS PASSED")
+    print("test_vehicle_visualizer: ALL 9 TESTS PASSED")

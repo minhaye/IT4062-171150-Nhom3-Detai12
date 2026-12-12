@@ -1,6 +1,7 @@
 #include "vehicle/agent_runtime.hpp"
 #include "backends/simulated_backend.hpp"
 #include "backends/simulation_bridge.hpp"
+#include "backends/spatial_backend.hpp"
 #include "backends/web_visualizer.hpp"
 
 #include <charconv>
@@ -60,11 +61,6 @@ void report_state(const Output& output, const vctl::vehicle::AgentRuntime& runti
                 static_cast<unsigned long long>(snapshot.last_safe_request_id));
 }
 
-// Production-only construction; AgentRuntime takes exclusive ownership.
-std::unique_ptr<vctl::backend::VehicleHardwareInterface> production_backend(const std::string& selector) {
-    if (selector == "simulated") return std::make_unique<vctl::backend::SimulatedBackend>();
-    return nullptr;
-}
 // Optional read-only Visualizer port from VCTL_VISUALIZER_PORT (1..65535). Unset = disabled.
 // Returns false only for a set-but-invalid value, so a typo never silently disables it.
 bool visualizer_port_from_env(int& port) noexcept {
@@ -130,6 +126,29 @@ bool open_arena_from_env(OpenArenaEnv& out) noexcept {
     return true;
 }
 
+// Production-only construction; AgentRuntime takes exclusive ownership.
+//   simulated: backend logic thuần (HW01), không vật lý, không viewer.
+//   spatial  : SimulatedBackend + Physics2DModel trong MỘT backend do Agent sở hữu (F01). `spatial_view` là con
+//              trỏ mượn (chỉ hợp lệ khi runtime còn sở hữu đúng đối tượng đó) để đọc pose cho viewer tùy chọn.
+std::unique_ptr<vctl::backend::VehicleHardwareInterface> production_backend(
+        const std::string& selector, const OpenArenaEnv& arena,
+        const vctl::backend::SpatialBackend*& spatial_view) {
+    spatial_view = nullptr;
+    if (selector == "simulated") return std::make_unique<vctl::backend::SimulatedBackend>();
+    if (selector == "spatial") {
+        const vctl::backends::SimulationConfig config = arena.enabled
+            ? vctl::backends::SimulationConfig::open_arena_defaults(arena.width, arena.height)
+            : vctl::backends::SimulationConfig{};
+        auto scenario = arena.enabled
+            ? vctl::backends::SimulationScenario::open_arena(arena.spawn_index, arena.width, arena.height)
+            : vctl::backends::SimulationScenario::default_arena();
+        auto backend = std::make_unique<vctl::backend::SpatialBackend>(std::move(scenario), config);
+        spatial_view = backend.get();
+        return backend;
+    }
+    return nullptr;
+}
+
 int run(int argc, char** argv) {
     vctl::vehicle::RuntimeConfig config;
     if (!vctl::vehicle::parse_runtime_config(argc, argv, config)) {
@@ -148,7 +167,15 @@ int run(int argc, char** argv) {
                      "VCTL_ARENA_WIDTH/HEIGHT 40..1000 are accepted only with VCTL_OPEN_ARENA=1.\n";
         return 2;
     }
-    auto backend = production_backend(config.backend);
+    // Viewer và sân rộng chỉ có nghĩa với backend không gian: không bao giờ chạy một "shadow physics" riêng
+    // cho backend logic (viewer không được là nguồn sự thật về vị trí).
+    if (config.backend != "spatial" && (visualizer_port != 0 || arena.enabled)) {
+        std::cerr << "VCTL_VISUALIZER_PORT / VCTL_OPEN_ARENA require --backend spatial "
+                     "(the logical 'simulated' backend has no pose).\n";
+        return 2;
+    }
+    const vctl::backend::SpatialBackend* spatial = nullptr;
+    auto backend = production_backend(config.backend, arena, spatial);
     if (!backend) {
         std::cerr << "Vehicle startup refused: unsupported production backend.\n";
         return 1;
@@ -172,47 +199,32 @@ int run(int argc, char** argv) {
     auto previous = state();
     report_state(output, runtime, *view);
 
-    // Optional read-only Visualizer. It only OBSERVES the backend snapshot; a failure to
-    // start it never affects the Agent, VehicleSafety or the TCP session.
+    // Optional read-only Visualizer. It only OBSERVES the pose published by the spatial backend; a failure to
+    // start it, a stalled/restarted/closed client never affects the Agent, VehicleSafety, motion or the TCP session.
     std::unique_ptr<vctl::backends::WebVisualizer> visualizer;
-    std::unique_ptr<vctl::backends::SimulationBridge> bridge;
-    if (visualizer_port != 0) {
+    if (visualizer_port != 0 && spatial) {
         auto candidate = std::make_unique<vctl::backends::WebVisualizer>(
             static_cast<std::uint16_t>(visualizer_port));
-        const vctl::backends::SimulationConfig sim_config = arena.enabled
-            ? vctl::backends::SimulationConfig::open_arena_defaults(arena.width, arena.height)
-            : vctl::backends::SimulationConfig{};
-        auto scenario = arena.enabled
-            ? std::make_unique<vctl::backends::SimulationBridge>(
-                  vctl::backends::SimulationScenario::open_arena(arena.spawn_index, arena.width, arena.height),
-                  sim_config)
-            : std::make_unique<vctl::backends::SimulationBridge>();
-        candidate->set_arena(sim_config); // page đọc kích thước sân qua GET /arena
-        candidate->set_obstacles(scenario->obstacles());
+        candidate->set_arena(spatial->config());      // page đọc kích thước sân qua GET /arena (cùng thế giới với vật lý)
+        candidate->set_obstacles(spatial->obstacles());
         if (candidate->start()) {
             std::cerr << "Visualizer (read-only): http://127.0.0.1:" << candidate->port() << "/\n";
             visualizer = std::move(candidate);
-            bridge = std::move(scenario);
         } else {
             std::cerr << "Visualizer disabled: cannot listen on 127.0.0.1:" << visualizer_port << "\n";
         }
     }
-    auto last_tick = std::chrono::steady_clock::now();
 
     runtime.start();
     while (!runtime.finished()) {
         if (stopped) runtime.request_shutdown();
-        runtime.step(bridge ? 50 : 100); // 50 ms keeps the 20 Hz visual feed smooth; bounded wait
+        runtime.step(spatial ? 50 : 100); // 50 ms = one physics step / 20 Hz visual feed; bounded wait
         const auto current = state();
         if (current != previous) { report_state(output, runtime, *view); previous = current; }
-        if (bridge) {
-            const auto now = std::chrono::steady_clock::now();
-            const auto& snap = bridge->advance(
-                view->snapshot(), std::chrono::duration<double>(now - last_tick).count());
-            last_tick = now;
+        if (visualizer && spatial->pose().valid) {
             const auto& safety = runtime.application().safety();
             const std::uint8_t code = safety.status().control_mode == 1 ? 2 : (safety.armed() ? 1 : 0);
-            visualizer->update_state(snap, code);
+            visualizer->update_state(spatial->pose().state, code);   // sao chép ngắn, không I/O, không chặn Agent
         }
     }
     output.line("Vehicle shutdown: exit=%d\n", runtime.exit_code());
