@@ -1,6 +1,6 @@
 #pragma once
 
-// Controller-private scheduling; TxCursor itself has no event/STOP policy.
+// Bộ lập lịch gửi gói tin nội bộ của Controller; bản thân TxCursor không chứa chính sách sự kiện/STOP.
 #include <algorithm>
 #include <cerrno>
 #include <deque>
@@ -11,9 +11,9 @@
 
 namespace vctl::controller {
 
-// One monotonic nominal schedule per publishing episode, not a control FIFO.
-// Missed slots are skipped in O(1), including while required/partial TX blocks
-// sampling. A late pass may sample once; it never replays missed snapshots.
+// Mỗi phiên phát lệnh (Publishing) chỉ có một lịch trình đơn điệu chuẩn, không dùng hàng đợi FIFO cho ControlState.
+// Các nhịp bị lỡ sẽ được bỏ qua trong O(1), kể cả khi TX bắt buộc/gửi dở làm nghẽn việc lấy mẫu.
+// Lượt chạy trễ chỉ lấy mẫu một lần mới nhất; không bao giờ phát lại các snapshot cũ đã lỡ.
 class ControllerPublicationSchedule {
 public:
     using Clock = std::chrono::steady_clock;
@@ -34,9 +34,9 @@ public:
                         std::optional<Clock::time_point> other_deadline) const {
         auto deadline = other_deadline;
         if (deadline_ && (!deadline || *deadline_ < *deadline)) deadline = deadline_;
-        if (!deadline) return 25; // Keep the existing signal-service cap.
+        if (!deadline) return 25; // Giữ giới hạn tối đa 25ms để kịp xử lý tín hiệu.
         if (*deadline <= now) return 0;
-        // Round UP: sub-ms remaining time must not cause a zero-timeout spin.
+        // Làm tròn LÊN: thời gian còn lại dưới 1ms không được tạo timeout = 0 gây quay CPU.
         const auto wait = std::chrono::ceil<std::chrono::milliseconds>(*deadline - now).count();
         return static_cast<int>(std::min<decltype(wait)>(25, wait));
     }
@@ -47,7 +47,7 @@ private:
 
 class ControllerTx {
 public:
-    static constexpr std::size_t event_limit = 16; // Excludes current frame.
+    static constexpr std::size_t event_limit = 16; // Không tính frame hiện tại đang gửi.
 
     explicit ControllerTx(ControllerStateMachine& state) : state_(state) {}
 
@@ -55,9 +55,9 @@ public:
     bool failed() const noexcept { return failed_; }
     std::size_t queued_events() const noexcept { return events_.size(); }
 
-    // OFFLINE is a local stop and a TX retirement boundary, not a new
-    // Controller session. Never rewind the shared command sequence.
-    // False means terminal retirement: the owner MUST close the socket.
+    // OFFLINE là điểm dừng cục bộ và ranh giới kết thúc TX, không phải phiên Controller mới.
+    // Không bao giờ tua ngược bộ đếm sequence dùng chung.
+    // Trả về false nghĩa là lỗi kết thúc phiên: bên gọi BẮT BUỘC phải đóng socket.
     bool on_peer_offline() {
         state_.set_peer_readiness(PeerReadiness::Offline);
         if (failed_) return false;
@@ -66,23 +66,23 @@ public:
         };
         if (!cursor_.empty() && stale(current_kind_)) {
             if (cursor_.started()) {
-                // Completing old motion/UNSTOP could reach a replacement peer.
-                // Do not truncate and continue; retire the entire stream.
+                // Nếu gửi nốt lệnh lái/UNSTOP cũ có thể lọt sang xe mới thay thế.
+                // Không cắt ngang rồi chạy tiếp; đóng toàn bộ luồng.
                 fail();
                 return false;
             }
-            cursor_.clear(); // Exactly zero bytes entered the live stream.
+            cursor_.clear(); // Chính xác 0 byte đã đi vào luồng mạng.
         }
         events_.erase(std::remove_if(events_.begin(), events_.end(),
             [&](const Frame& pending) { return stale(pending.kind); }), events_.end());
-        // Previously accepted STOPs/other required events keep FIFO order,
-        // including any partial current STOP. OFFLINE creates no new STOP.
+        // Các lệnh STOP/sự kiện bắt buộc đã nhận trước đó vẫn giữ thứ tự FIFO,
+        // bao gồm cả STOP đang gửi dở. Trạng thái OFFLINE không tự sinh STOP mới.
         select_next();
         return true;
     }
 
-    // Ordinary controls have no FIFO or pending snapshot: sample again on the
-    // next publication tick once TX is empty. Never retain motion after STOP.
+    // Các lệnh lái thông thường không có hàng đợi FIFO hay snapshot chờ: lấy mẫu lại ở
+    // nhịp tiếp theo khi TX đã rỗng. Không bao giờ giữ lại lệnh chạy sau STOP.
     bool enqueue(const vctl::protocol::Message& message) {
         if (state_.sequence_exhausted()) fail();
         if (failed_) return false;
@@ -104,8 +104,8 @@ public:
             frame.unstop_seq = unstop->command_seq;
         }
         if (std::holds_alternative<vctl::protocol::Stop>(message)) {
-            // A STOP cancels zero-byte UNSTOP, but never an earlier STOP/event.
-            // A partial UNSTOP must finish; its canceled result cannot arm.
+            // Lệnh STOP hủy UNSTOP chưa gửi byte nào, nhưng không bao giờ hủy STOP/sự kiện trước đó.
+            // UNSTOP đã gửi dở phải gửi nốt; kết quả của nó sau khi bị hủy sẽ không thể mở khóa xe.
             if (!cursor_.started() && (current_kind_ == Kind::Control ||
                                       current_kind_ == Kind::Unstop)) {
                 cursor_.clear();
@@ -117,7 +117,7 @@ public:
             install(std::move(frame));
         } else {
             if (events_.size() == event_limit) {
-                fail(); // Required events are NOT silently dropped/coalesced.
+                fail(); // Các sự kiện bắt buộc KHÔNG được phép bỏ rơi/gộp trong im lặng.
                 return false;
             }
             events_.push_back(std::move(frame));
@@ -126,15 +126,15 @@ public:
         return true;
     }
 
-    // Exactly one nonblocking send attempt per loop. Tests supply controlled
-    // byte counts/errors; production supplies the unchanged shared send_some.
+    // Thực hiện đúng một lần gửi non-blocking mỗi vòng lặp. Test có thể truyền hàm giả lập
+    // số byte/lỗi; bản chạy thật dùng hàm send_some dùng chung.
     template <typename Send>
     vctl::net::IoResult send_one(Send&& send, std::chrono::steady_clock::time_point now) {
         return send_one(std::forward<Send>(send), [now] { return now; });
     }
 
-    // Production samples the clock AFTER the final successful send returns.
-    // The fixed-time overload above keeps deterministic syscall tests simple.
+    // Bản chạy thật lấy mốc thời gian SAU KHI lần gửi cuối cùng thành công trả về.
+    // Hàm overload nhận thời gian cố định ở trên giúp test syscall xác định dễ dàng.
     template <typename Send, typename Now>
     vctl::net::IoResult send_one(Send&& send, Now&& now) {
         if (state_.sequence_exhausted()) fail();
@@ -160,7 +160,7 @@ public:
         return io;
     }
 
-    // Teardown only: caller must close the socket, never continue this stream.
+    // Chỉ dùng khi đóng luồng: bên gọi phải đóng socket, không bao giờ dùng tiếp luồng này.
     void fail() {
         failed_ = true;
         state_.on_disconnected();

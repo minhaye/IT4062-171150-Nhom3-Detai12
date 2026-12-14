@@ -18,13 +18,17 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "command.hpp"
 #include "hmac_sha256.hpp"
+#include "input_authority.hpp"
 #include "state_machine.hpp"
 #include "tx_scheduler.hpp"
+#include "web_drive.hpp"
+#include "web_drive_server.hpp"
 #include "vctl/frame_parser.hpp"
 #include "vctl/protocol.hpp"
 #include "vctl/transport.hpp"
@@ -72,8 +76,61 @@ struct Config {
     uint16_t    port          = 9000;
     std::string client_id;
     uint32_t    idle_ms       = 2000;
+    uint32_t    input_lease_ms = vctl::controller::InputAuthority::DEFAULT_LEASE_MS;
     std::array<uint8_t, 32> psk{};
+    // Web Drive (tùy chọn). drive_port = 0: tắt hoàn toàn, hành vi y như trước.
+    uint16_t    drive_port    = 0;
+    std::string drive_allow_origin;   // origin dashboard được phép gọi cross-origin
+    std::string drive_token;          // từ biến môi trường VCTL_DRIVE_TOKEN, không nhận qua argv
 };
+
+const char* conn_name(vctl::controller::ConnectionState s) {
+    using vctl::controller::ConnectionState;
+    switch (s) {
+        case ConnectionState::Disconnected: return "disconnected";
+        case ConnectionState::Connecting: return "connecting";
+        case ConnectionState::Authenticating: return "authenticating";
+        case ConnectionState::Authenticated: return "authenticated";
+    }
+    return "unknown";
+}
+
+const char* op_name(vctl::controller::OperatorState s) {
+    using vctl::controller::OperatorState;
+    switch (s) {
+        case OperatorState::Stopped: return "stopped";
+        case OperatorState::WaitingUnstopResult: return "waiting_unstop_result";
+        case OperatorState::ArmedWaitInput: return "armed_wait_input";
+        case OperatorState::Publishing: return "publishing";
+    }
+    return "unknown";
+}
+
+using SteadyClock = std::chrono::steady_clock;
+
+// Telemetry thật gần nhất từ xe (chỉ để hiển thị qua GET /api/status, không dùng ra quyết định an toàn).
+// Xóa khi xe offline / đổi thế hệ phiên để không bao giờ hiển thị số liệu của phiên trước.
+struct LatestTelemetry {
+    bool valid = false;
+    long long telemetry_seq = 0;
+    long long applied_throttle = 0;
+    long long applied_steering = 0;
+    long long last_applied_control_seq = 0;
+    SteadyClock::time_point received{};
+};
+
+// VehicleStatus thật gần nhất (control_mode 0=SAFE 1=CONTROLLED; reason 0..6 theo PROTOCOL §8.9).
+struct LatestVehicleStatus {
+    bool valid = false;
+    unsigned control_mode = 0;
+    unsigned reason = 0;
+    SteadyClock::time_point received{};
+};
+
+long long age_ms(SteadyClock::time_point since, SteadyClock::time_point now) {
+    const auto d = std::chrono::duration_cast<std::chrono::milliseconds>(now - since).count();
+    return d < 0 ? 0 : static_cast<long long>(d);
+}
 
 static void print_usage(const char* prog) {
     std::cout
@@ -86,11 +143,15 @@ static void print_usage(const char* prog) {
         << "  --host <IP>                Địa chỉ IP Server    (mặc định: 127.0.0.1)\n"
         << "  --port <PORT>              Cổng Server          (mặc định: 9000)\n"
         << "  --operator-idle-ms <MS>    Tự phanh sau bao ms  (mặc định: 2000)\n"
+        << "  --input-lease-ms <MS>      Lease dau vao Web Drive 100..1000 (mac dinh: 300)\n"
+        << "  --drive-port <PORT>        Bật Web Drive (HTTP loopback) ở cổng này (mặc định: tắt)\n"
+        << "  --drive-allow-origin <URL> Origin dashboard được gọi cross-origin, vd http://127.0.0.1:8201\n"
         << "  --help                     Xem hướng dẫn này\n"
         << "\n"
         << "Biến môi trường:\n"
         << "  VCTL_PSK_HEX               Mật khẩu 64 ký tự hex (32 raw bytes)\n"
-        << "                             Ví dụ: export VCTL_PSK_HEX=aabbcc...\n";
+        << "                             Ví dụ: export VCTL_PSK_HEX=aabbcc...\n"
+        << "  VCTL_DRIVE_TOKEN           Token 16-128 ký tự, bắt buộc khi dùng --drive-port\n";
 }
 
 static bool is_valid_id(const std::string& id) {
@@ -157,14 +218,12 @@ static bool parse_args(int argc, char* argv[], Config& cfg) {
             cfg.host = argv[++i];
         } else if (arg == "--port") {
             if (!need_next()) return false;
-            try {
-                long p = std::stol(argv[++i]);
-                if (p < 1 || p > 65535) throw std::out_of_range("");
-                cfg.port = static_cast<uint16_t>(p);
-            } catch (...) {
+            long long p = 0;
+            if (!vctl::controller::parse_int_range(argv[++i], 1, 65535, p)) {
                 std::cerr << "[LỖI] --port phải là số từ 1 đến 65535.\n";
                 return false;
             }
+            cfg.port = static_cast<uint16_t>(p);
         } else if (arg == "--id") {
             if (!need_next()) return false;
             cfg.client_id = argv[++i];
@@ -175,12 +234,35 @@ static bool parse_args(int argc, char* argv[], Config& cfg) {
             }
         } else if (arg == "--operator-idle-ms") {
             if (!need_next()) return false;
-            try {
-                long ms = std::stol(argv[++i]);
-                if (ms <= 0) throw std::out_of_range("");
-                cfg.idle_ms = static_cast<uint32_t>(ms);
-            } catch (...) {
-                std::cerr << "[LỖI] --operator-idle-ms phải là số nguyên dương.\n";
+            long long ms = 0;
+            // Giới hạn trên 1 giờ: đủ rộng cho mọi cấu hình thật, không tràn uint32.
+            if (!vctl::controller::parse_int_range(argv[++i], 1, 3600000, ms)) {
+                std::cerr << "[LỖI] --operator-idle-ms phải là số nguyên trong [1, 3600000].\n";
+                return false;
+            }
+            cfg.idle_ms = static_cast<uint32_t>(ms);
+        } else if (arg == "--input-lease-ms") {
+            if (!need_next()) return false;
+            long long ms = 0;
+            if (!vctl::controller::parse_int_range(argv[++i], vctl::controller::InputAuthority::MIN_LEASE_MS,
+                                                   vctl::controller::InputAuthority::MAX_LEASE_MS, ms)) {
+                std::cerr << "[LỖI] --input-lease-ms phải là số nguyên trong [100, 1000].\n";
+                return false;
+            }
+            cfg.input_lease_ms = static_cast<uint32_t>(ms);
+        } else if (arg == "--drive-port") {
+            if (!need_next()) return false;
+            long long p = 0;
+            if (!vctl::controller::parse_int_range(argv[++i], 1, 65535, p)) {
+                std::cerr << "[LỖI] --drive-port phải là số từ 1 đến 65535.\n";
+                return false;
+            }
+            cfg.drive_port = static_cast<uint16_t>(p);
+        } else if (arg == "--drive-allow-origin") {
+            if (!need_next()) return false;
+            cfg.drive_allow_origin = argv[++i];
+            if (!vctl::controller::web::valid_origin(cfg.drive_allow_origin)) {
+                std::cerr << "[LỖI] --drive-allow-origin phải dạng http://host[:port], không có đường dẫn.\n";
                 return false;
             }
         } else {
@@ -193,6 +275,19 @@ static bool parse_args(int argc, char* argv[], Config& cfg) {
         std::cerr << "[LỖI] Bắt buộc phải có --id <CLIENT_ID>.\n";
         print_usage(argv[0]);
         return false;
+    }
+    if (cfg.drive_port == 0 && !cfg.drive_allow_origin.empty()) {
+        std::cerr << "[LỖI] --drive-allow-origin chỉ dùng cùng --drive-port.\n";
+        return false;
+    }
+    if (cfg.drive_port != 0) {
+        const char* token = std::getenv("VCTL_DRIVE_TOKEN");
+        if (!token || !vctl::controller::web::valid_token(token)) {
+            std::cerr << "[LỖI] --drive-port yêu cầu biến môi trường VCTL_DRIVE_TOKEN "
+                         "(16-128 ký tự in được, không khoảng trắng).\n";
+            return false;
+        }
+        cfg.drive_token = token;
     }
     return read_psk(cfg.psk);
 }
@@ -254,6 +349,15 @@ int main(int argc, char* argv[]) {
     vctl::protocol::FrameParser parser;
     vctl::controller::ControllerStateMachine state_machine(cfg.idle_ms);
     vctl::controller::ControllerTx tx(state_machine);
+    // Quyền đầu vào Web Drive tại phía nhận: epoch + lease + nguồn (DEV2-FINAL-01 F02/F03/F04).
+    vctl::controller::InputAuthority authority(cfg.input_lease_ms);
+    LatestTelemetry latest_telemetry;
+    LatestVehicleStatus latest_status;
+    // Đổi thế hệ phiên (xe offline/online, mất kết nối): không bao giờ giữ số liệu của phiên trước.
+    auto clear_vehicle_feedback = [&] {
+        latest_telemetry = LatestTelemetry{};
+        latest_status = LatestVehicleStatus{};
+    };
 
     std::string stdin_buffer;
     std::vector<std::uint8_t> rx_buffer(1024);
@@ -289,7 +393,15 @@ int main(int argc, char* argv[]) {
                   << "Vehicle actuation/STOP application is not confirmed.\n";
     };
     auto service_timeouts = [&](std::chrono::steady_clock::time_point now) {
+        // Lease hết hạn: đưa setpoint web về trung tính ngay tại Controller, kể cả khi trình duyệt đã treo.
+        // Không làm mới đồng hồ idle (không phải thao tác của người lái) và không gửi STOP thừa.
+        if (authority.lease_expired(now)) {
+            state_machine.neutralize_setpoint();
+            authority.clear_active();
+            std::cout << "[LEASE] Đầu vào Web Drive hết hạn; setpoint về trung tính (không phải STOP).\n";
+        }
         auto timeouts = state_machine.check_timeouts(now);
+        authority.observe(state_machine);
         if (!service_sequence_exhaustion()) return false;
         if (timeouts.auth_timed_out) {
             std::cerr << "\n[HẾT GIỜ] Quá thời gian xác thực (7s). Đóng kết nối.\n";
@@ -305,6 +417,167 @@ int main(int argc, char* argv[]) {
         }
         return running;
     };
+
+    // Cửa xử lý lệnh DUY NHẤT: dùng chung cho stdin và Web Drive, nên HTTP không thể vòng qua
+    // state machine (STOP / idle / UNSTOP) mà bàn phím đang tuân theo. Thông điệp in ra giữ
+    // nguyên như bản stdin cũ; kết quả có cấu trúc chỉ được dùng bởi Web Drive.
+    auto apply_command = [&](const vctl::controller::Command& cmd,
+                             std::chrono::steady_clock::time_point now) -> vctl::controller::web::ApplyResult {
+        vctl::controller::web::ApplyResult result;
+        std::visit([&](auto&& c) {
+            using T = std::decay_t<decltype(c)>;
+            if constexpr (std::is_same_v<T, vctl::controller::CmdHelp>) {
+                print_help_menu();
+            } else if constexpr (std::is_same_v<T, vctl::controller::CmdQuit>) {
+                std::cout << "Đang thoát chương trình...\n";
+                running = false;
+            } else if constexpr (std::is_same_v<T, vctl::controller::CmdStop>) {
+                // STOP thu hồi quyền NGAY tại thời điểm bắt lệnh: epoch tăng nên mọi `set`/`unstop` từ web
+                // đã gửi trước đó nhưng tới muộn đều bị từ chối (stale_epoch). Không chờ request đang bay.
+                authority.revoke();
+                auto stop_msg = state_machine.handle_user_stop(now);
+                std::cout << "[STOP] Local STOPPED, desired control neutral; Vehicle STOP delivery unconfirmed.\n";
+                if (stop_msg.has_value()) {
+                    queue_frame(*stop_msg);
+                }
+                result.code = "stopped";
+            } else if constexpr (std::is_same_v<T, vctl::controller::CmdUnstop>) {
+                if (c.epoch.has_value() && !authority.admit_unstop(*c.epoch)) {
+                    // UNSTOP của một quyền đã bị thu hồi (vd. tới sau STOP): tuyệt đối không arm.
+                    std::cout << "[!] UNSTOP bị từ chối: epoch quyền lái đã cũ.\n";
+                    result = {false, 409, "stale_epoch"};
+                } else if (!state_machine.can_unstop()) {
+                    if (state_machine.peer_readiness() != vctl::controller::PeerReadiness::Online) {
+                        std::cout << "[!] Không thể mở khóa: Xe đang OFFLINE.\n";
+                        result = {false, 409, "offline"};
+                    } else if (state_machine.operator_state() != vctl::controller::OperatorState::Stopped) {
+                        std::cout << "[!] Xe không ở trạng thái STOPPED.\n";
+                        result = {false, 409, "not_stopped"};
+                    } else {
+                        std::cout << "[!] Chưa xác thực xong với Server.\n";
+                        result = {false, 409, "not_authenticated"};
+                    }
+                } else {
+                    auto unstop_msg = state_machine.handle_user_unstop(now);
+                    if (unstop_msg.has_value()) {
+                        std::cout << "[UNSTOP] Đã gửi yêu cầu mở khóa (seq="
+                                  << unstop_msg->command_seq << "). Đang chờ phản hồi...\n";
+                        queue_frame(*unstop_msg);
+                        result = {true, 202, "unstop_sent"};
+                    } else {
+                        result = {false, 409, "sequence_exhausted"};
+                    }
+                }
+            } else if constexpr (std::is_same_v<T, vctl::controller::CmdSet>) {
+                const bool neutral = c.throttle == 0 && c.steering == 0;
+                auto admit = vctl::controller::InputAuthority::Admit::Accepted;
+                if (c.epoch.has_value()) {
+                    // Lệnh từ Web Drive: epoch + nguồn + lease do Controller quyết định, không phải JS.
+                    admit = authority.admit_set(c.source, *c.epoch, neutral, now);
+                } else {
+                    authority.clear_active();   // stdin ghi đè: lease web không được phép trung tính hóa nó
+                }
+                if (admit == vctl::controller::InputAuthority::Admit::StaleEpoch) {
+                    result = {false, 409, "stale_epoch"};
+                    return;
+                }
+                if (admit == vctl::controller::InputAuthority::Admit::SourceBusy) {
+                    result = {false, 409, "authority_busy"};
+                    return;
+                }
+                auto outcome = state_machine.handle_user_set(c.throttle, c.steering, now);
+                if (outcome == vctl::controller::ControllerStateMachine::SetResult::RejectedNotArmed) {
+                    authority.clear_active();
+                }
+                if (outcome == vctl::controller::ControllerStateMachine::SetResult::AcceptedNewPublishing) {
+                    std::cout << "[LÁI XE] Bắt đầu phát lệnh: Ga=" << c.throttle
+                              << "%, Lái=" << c.steering << "° (tần số 20Hz)\n";
+                    result.code = "publishing";
+                } else if (outcome == vctl::controller::ControllerStateMachine::SetResult::AcceptedUpdatedSetpoint) {
+                    std::cout << "[LÁI XE] Cập nhật: Ga=" << c.throttle
+                              << "%, Lái=" << c.steering << "°\n";
+                    result.code = "updated";
+                } else {
+                    std::cout << "[!] Xe đang bị khóa! Phải gõ 'unstop' và chờ xe xác nhận trước khi lái.\n";
+                    result = {false, 409, "not_armed"};
+                }
+            }
+        }, cmd);
+        authority.observe(state_machine);
+        result.epoch = authority.epoch();
+        return result;
+    };
+
+    // ----- Web Drive (tùy chọn, --drive-port) -----
+    vctl::controller::web::DriveServer drive;
+    std::optional<vctl::controller::web::Api> drive_api;
+    if (cfg.drive_port != 0) {
+        if (!drive.start(cfg.drive_port)) {
+            std::cerr << "[LỖI] Không mở được Web Drive trên 127.0.0.1:" << cfg.drive_port << ".\n";
+            return 1;
+        }
+        vctl::controller::web::Config web_cfg;
+        web_cfg.port = drive.port();
+        web_cfg.token = cfg.drive_token;
+        web_cfg.allow_origin = cfg.drive_allow_origin;
+        drive_api.emplace(
+            web_cfg,
+            [&](const vctl::controller::Command& cmd) -> vctl::controller::web::ApplyResult {
+                // Giống đường stdin: xử lý các mốc timeout đã đến hạn TRƯỚC khi áp dụng lệnh.
+                const auto now = std::chrono::steady_clock::now();
+                if (!service_timeouts(now)) return {false, 503, "session_closed"};
+                auto result = apply_command(cmd, now);
+                if (!service_sequence_exhaustion()) return {false, 503, "session_closed"};
+                return result;
+            },
+            [&]() -> std::string {
+                // Các nhóm tách bạch (F07/F09): `intent` = ý định cục bộ của Controller (CHƯA phải xe đã nhận),
+                // `vehicle_status` = VehicleStatus thật từ xe, `telemetry` = đo đạc thật từ xe. Mỗi nhóm có
+                // `valid` và `age_ms` (đồng hồ monotonic); không có nhóm nào là bằng chứng "đã chấp hành" của nhóm khác.
+                const auto now = SteadyClock::now();
+                std::string json = "{\"conn\":\"";
+                json += conn_name(state_machine.connection_state());
+                json += "\",\"peer\":\"";
+                json += state_machine.peer_readiness() == vctl::controller::PeerReadiness::Online ? "online" : "offline";
+                json += "\",\"op\":\"";
+                json += op_name(state_machine.operator_state());
+                json += "\",\"epoch\":" + std::to_string(authority.epoch());
+                json += ",\"source\":\"";
+                json += !authority.active() ? "none"
+                        : (authority.source() == vctl::controller::InputSource::Auto ? "auto" : "manual");
+                json += "\",\"lease_ms\":" + std::to_string(authority.lease_ms());
+                json += ",\"lease_remaining_ms\":" + std::to_string(authority.remaining_ms(now));
+                json += ",\"idle_ms\":" + std::to_string(cfg.idle_ms);
+                json += ",\"intent\":{\"throttle\":" + std::to_string(state_machine.desired_throttle()) +
+                        ",\"steering\":" + std::to_string(state_machine.desired_steering()) +
+                        ",\"publishing\":" + (state_machine.should_publish_control() ? "true" : "false") + "}";
+                // Tương thích ngược với dashboard/test cũ.
+                json += ",\"throttle\":" + std::to_string(state_machine.desired_throttle());
+                json += ",\"steering\":" + std::to_string(state_machine.desired_steering());
+                json += ",\"vehicle_status\":";
+                if (latest_status.valid) {
+                    json += "{\"valid\":true,\"control_mode\":" + std::to_string(latest_status.control_mode) +
+                            ",\"reason\":" + std::to_string(latest_status.reason) +
+                            ",\"age_ms\":" + std::to_string(age_ms(latest_status.received, now)) + "}";
+                } else {
+                    json += "{\"valid\":false}";
+                }
+                json += ",\"telemetry\":";
+                if (latest_telemetry.valid) {
+                    json += "{\"valid\":true,\"seq\":" + std::to_string(latest_telemetry.telemetry_seq) +
+                            ",\"applied_throttle\":" + std::to_string(latest_telemetry.applied_throttle) +
+                            ",\"applied_steering\":" + std::to_string(latest_telemetry.applied_steering) +
+                            ",\"last_applied_control_seq\":" + std::to_string(latest_telemetry.last_applied_control_seq) +
+                            ",\"age_ms\":" + std::to_string(age_ms(latest_telemetry.received, now)) + "}";
+                } else {
+                    json += "{\"valid\":false}";
+                }
+                json += "}";
+                return json;
+            });
+        std::cout << "[WEB DRIVE] http://127.0.0.1:" << drive.port()
+                  << "/  (API cần header X-VCTL-Token; không có token thì bị từ chối)\n";
+    }
 
     print_help_menu();
 
@@ -324,7 +597,8 @@ int main(int argc, char* argv[]) {
         if (tx.failed()) break;
 
         // 3. Chuẩn bị sự kiện poll
-        struct pollfd pfds[2];
+        // pfds[0] = stdin, pfds[1] = socket tới Server; Web Drive (nếu bật) nối thêm phía sau.
+        std::vector<struct pollfd> pfds(2);
         pfds[0].fd = stdin_active ? STDIN_FILENO : -1;
         pfds[0].events = stdin_active ? POLLIN : 0;
         pfds[0].revents = 0;
@@ -335,10 +609,16 @@ int main(int argc, char* argv[]) {
             pfds[1].events |= POLLOUT;
         }
         pfds[1].revents = 0;
+        if (drive.enabled()) drive.append_pollfds(pfds);
 
-        const int wait_ms = publication.poll_timeout_ms(std::chrono::steady_clock::now(),
-                                                       state_machine.next_timeout_deadline());
-        int poll_res = ::poll(pfds, 2, wait_ms);
+        // Hạn gần nhất giữa các mốc của state machine và hạn lease đầu vào Web Drive.
+        auto next_deadline = state_machine.next_timeout_deadline();
+        if (const auto lease_deadline = authority.deadline();
+            lease_deadline && (!next_deadline || *lease_deadline < *next_deadline)) {
+            next_deadline = lease_deadline;
+        }
+        const int wait_ms = publication.poll_timeout_ms(std::chrono::steady_clock::now(), next_deadline);
+        int poll_res = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), wait_ms);
         if (poll_res < 0) {
             if (errno == EINTR) continue;
             std::cerr << "Lỗi poll(): " << std::strerror(errno) << "\n";
@@ -346,7 +626,7 @@ int main(int argc, char* argv[]) {
         }
 
         const auto loop_now = std::chrono::steady_clock::now();
-        // poll readiness must never outrank an expired monotonic deadline.
+        // Độ sẵn sàng của poll không bao giờ được vượt qua hạn chót monotonic đã hết hạn.
         if (!service_timeouts(loop_now)) break;
 
         // 4. Đọc bàn phím người dùng (STDIN)
@@ -373,64 +653,34 @@ int main(int argc, char* argv[]) {
                     }
 
                     const auto& cmd = std::get<vctl::controller::Command>(*parsed);
-                    std::visit([&](auto&& c) {
-                        using T = std::decay_t<decltype(c)>;
-                        if constexpr (std::is_same_v<T, vctl::controller::CmdHelp>) {
-                            print_help_menu();
-                        } else if constexpr (std::is_same_v<T, vctl::controller::CmdQuit>) {
-                            std::cout << "Đang thoát chương trình...\n";
-                            running = false;
-                        } else if constexpr (std::is_same_v<T, vctl::controller::CmdStop>) {
-                            auto stop_msg = state_machine.handle_user_stop(loop_now);
-                            std::cout << "[STOP] Local STOPPED, desired control neutral; Vehicle STOP delivery unconfirmed.\n";
-                            if (stop_msg.has_value()) {
-                                queue_frame(*stop_msg);
-                            }
-                        } else if constexpr (std::is_same_v<T, vctl::controller::CmdUnstop>) {
-                            if (!state_machine.can_unstop()) {
-                                if (state_machine.peer_readiness() != vctl::controller::PeerReadiness::Online) {
-                                    std::cout << "[!] Không thể mở khóa: Xe đang OFFLINE.\n";
-                                } else if (state_machine.operator_state() != vctl::controller::OperatorState::Stopped) {
-                                    std::cout << "[!] Xe không ở trạng thái STOPPED.\n";
-                                } else {
-                                    std::cout << "[!] Chưa xác thực xong với Server.\n";
-                                }
-                            } else {
-                                auto unstop_msg = state_machine.handle_user_unstop(loop_now);
-                                if (unstop_msg.has_value()) {
-                                    std::cout << "[UNSTOP] Đã gửi yêu cầu mở khóa (seq="
-                                              << unstop_msg->command_seq << "). Đang chờ phản hồi...\n";
-                                    queue_frame(*unstop_msg);
-                                }
-                            }
-                        } else if constexpr (std::is_same_v<T, vctl::controller::CmdSet>) {
-                            auto outcome = state_machine.handle_user_set(c.throttle, c.steering, loop_now);
-                            if (outcome == vctl::controller::ControllerStateMachine::SetResult::AcceptedNewPublishing) {
-                                std::cout << "[LÁI XE] Bắt đầu phát lệnh: Ga=" << c.throttle
-                                          << "%, Lái=" << c.steering << "° (tần số 20Hz)\n";
-                            } else if (outcome == vctl::controller::ControllerStateMachine::SetResult::AcceptedUpdatedSetpoint) {
-                                std::cout << "[LÁI XE] Cập nhật: Ga=" << c.throttle
-                                          << "%, Lái=" << c.steering << "°\n";
-                            } else {
-                                std::cout << "[!] Xe đang bị khóa! Phải gõ 'unstop' và chờ xe xác nhận trước khi lái.\n";
-                            }
-                        }
-                    }, cmd);
+                    (void)apply_command(cmd, loop_now);
                     if (!service_sequence_exhaustion()) break;
                 }
             } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
                 // Nhận EOF (Ctrl+D hoặc đóng pipe) hoặc lỗi không hồi phục:
                 // Ngừng theo dõi STDIN ngay lập tức để tránh busy-loop 100% CPU.
                 stdin_active = false;
-                std::cout << "\n[STDIN] Đầu vào đã đóng (EOF). Dừng nhận lệnh và kết thúc phiên an toàn.\n";
-                auto stop_msg = state_machine.handle_user_stop(loop_now);
-                if (stop_msg.has_value()) {
-                    queue_frame(*stop_msg);
+                if (drive.enabled()) {
+                    // Web Drive đang điều khiển: stdin đóng (vd. chạy nền) không phải lý do kết thúc phiên.
+                    // Xe vẫn ở trạng thái an toàn hiện tại; STOP/idle do state machine quản lý như thường.
+                    std::cout << "\n[STDIN] Đầu vào đã đóng (EOF). Tiếp tục chạy với Web Drive.\n";
+                } else {
+                    std::cout << "\n[STDIN] Đầu vào đã đóng (EOF). Dừng nhận lệnh và kết thúc phiên an toàn.\n";
+                    auto stop_msg = state_machine.handle_user_stop(loop_now);
+                    if (stop_msg.has_value()) {
+                        queue_frame(*stop_msg);
+                    }
+                    running = false;
                 }
-                running = false;
             }
         }
         if (!running) break;
+
+        // 4b. Web Drive: nhận/ghi HTTP không chặn; lệnh đi qua apply_command như stdin.
+        if (drive.enabled() && drive_api) {
+            drive.service(pfds, std::chrono::steady_clock::now(), *drive_api);
+            if (!running) break;
+        }
 
         // 5. Kết nối TCP hoàn tất
         if (connecting && (pfds[1].revents & (POLLOUT | POLLERR | POLLHUP))) {
@@ -446,7 +696,7 @@ int main(int argc, char* argv[]) {
         }
 
         // 6. Nhận dữ liệu từ Socket (RX)
-        // Process readable lifecycle changes before this pass's writable work.
+        // Xử lý các thay đổi vòng đời khi đọc được trước khi thực hiện tác vụ ghi ở lượt này.
         if (!connecting && (pfds[1].revents & POLLIN)) {
             auto io = vctl::net::recv_some(sock.get(), rx_buffer.data(), rx_buffer.size());
             if (io.status == vctl::net::IoStatus::Closed) {
@@ -470,6 +720,35 @@ int main(int argc, char* argv[]) {
                         const auto& msg = std::get<vctl::protocol::Message>(decoded);
                         std::visit([&](auto&& m) {
                             using T = std::decay_t<decltype(m)>;
+                            // Hướng và pha hợp lệ (F07/F09): Server/Xe -> Controller chỉ gồm AuthChallenge/AuthResult
+                            // (khi đang xác thực) và PeerStatus/Telemetry/VehicleStatus/UnstopResult/Error (đã xác thực).
+                            const auto phase = state_machine.connection_state();
+                            const bool authenticating = phase == vctl::controller::ConnectionState::Authenticating;
+                            const bool authenticated = phase == vctl::controller::ConnectionState::Authenticated;
+                            constexpr bool pre_auth_msg = std::is_same_v<T, vctl::protocol::AuthChallenge> ||
+                                                          std::is_same_v<T, vctl::protocol::AuthResult>;
+                            constexpr bool app_msg = std::is_same_v<T, vctl::protocol::PeerStatus> ||
+                                                     std::is_same_v<T, vctl::protocol::Telemetry> ||
+                                                     std::is_same_v<T, vctl::protocol::VehicleStatus> ||
+                                                     std::is_same_v<T, vctl::protocol::UnstopResult> ||
+                                                     std::is_same_v<T, vctl::protocol::ErrorMessage>;
+                            if constexpr (!pre_auth_msg && !app_msg) {
+                                // Bản tin chỉ đi theo chiều Controller -> Server (CONTROL_STATE, STOP, UNSTOP, ...)
+                                // không bao giờ hợp lệ khi nhận: vi phạm giao thức, đóng phiên (fail-safe).
+                                std::cerr << "[GIAO THỨC] Bản tin sai chiều từ Server; đóng phiên an toàn.\n";
+                                tx.fail();
+                                sock.reset();
+                                running = false;
+                                return;
+                            } else if (pre_auth_msg && !authenticating) {
+                                std::cout << "[FRAME] Bỏ qua bản tin xác thực ngoài pha xác thực.\n";
+                                return;
+                            } else if (app_msg && !authenticated &&
+                                       !(std::is_same_v<T, vctl::protocol::ErrorMessage> && authenticating)) {
+                                // ERROR được phép cả trong pha xác thực (PROTOCOL §25.2: lỗi pre-auth rồi đóng).
+                                std::cout << "[FRAME] Bỏ qua bản tin ứng dụng trước khi xác thực xong.\n";
+                                return;
+                            }
 
                             if constexpr (std::is_same_v<T, vctl::protocol::AuthChallenge>) {
                                 std::cout << "[XÁC THỰC] Nhận nonce từ Server, đang tính HMAC...\n";
@@ -496,6 +775,7 @@ int main(int argc, char* argv[]) {
                             } else if constexpr (std::is_same_v<T, vctl::protocol::AuthResult>) {
                                 if (m.result_code == 0) {
                                     state_machine.on_authenticated(loop_now);
+                                    clear_vehicle_feedback();
                                     std::cout << "[XÁC THỰC THÀNH CÔNG] Đăng nhập với ID '"
                                               << cfg.client_id << "' thành công. Đang chờ xe...\n";
                                 } else {
@@ -504,6 +784,14 @@ int main(int argc, char* argv[]) {
                                     running = false;
                                 }
                             } else if constexpr (std::is_same_v<T, vctl::protocol::PeerStatus>) {
+                                if (m.peer_state > 1) {
+                                    std::cerr << "[GIAO THỨC] PEER_STATUS.peer_state ngoài {0,1}; đóng phiên an toàn.\n";
+                                    tx.fail();
+                                    sock.reset();
+                                    running = false;
+                                    return;
+                                }
+                                clear_vehicle_feedback();   // thế hệ phiên mới: không giữ telemetry/status cũ
                                 if (m.peer_state == 1) {
                                     state_machine.set_peer_readiness(vctl::controller::PeerReadiness::Online);
                                     std::cout << "\n[TRẠNG THÁI] Xe đã ONLINE! Gõ 'unstop' để mở khóa an toàn.\n";
@@ -518,10 +806,19 @@ int main(int argc, char* argv[]) {
                                     }
                                 }
                             } else if constexpr (std::is_same_v<T, vctl::protocol::Telemetry>) {
-                                std::cout << "[VIỄN TRẮC] seq=" << m.telemetry_seq
-                                          << " | ga thực tế=" << m.applied_throttle
-                                          << "% | lái thực tế=" << m.applied_steering
-                                          << "° | lệnh khớp=" << m.last_applied_control_seq << "\n";
+                                latest_telemetry.valid = true;
+                                latest_telemetry.received = SteadyClock::now();
+                                latest_telemetry.telemetry_seq = static_cast<long long>(m.telemetry_seq);
+                                latest_telemetry.applied_throttle = static_cast<long long>(m.applied_throttle);
+                                latest_telemetry.applied_steering = static_cast<long long>(m.applied_steering);
+                                latest_telemetry.last_applied_control_seq = static_cast<long long>(m.last_applied_control_seq);
+                                // Web Drive: 20 dòng/giây/xe sẽ làm ngập log; trạng thái xem qua GET /api/status.
+                                if (!drive.enabled()) {
+                                    std::cout << "[VIỄN TRẮC] seq=" << m.telemetry_seq
+                                              << " | ga thực tế=" << m.applied_throttle
+                                              << "% | lái thực tế=" << m.applied_steering
+                                              << "° | lệnh khớp=" << m.last_applied_control_seq << "\n";
+                                }
                             } else if constexpr (std::is_same_v<T, vctl::protocol::UnstopResult>) {
                                 auto outcome = state_machine.handle_unstop_result(m, std::chrono::steady_clock::now());
                                 if (outcome == vctl::controller::ControllerStateMachine::UnstopResultOutcome::TimedOut) {
@@ -537,8 +834,25 @@ int main(int argc, char* argv[]) {
                                               << "). Xe vẫn giữ khóa an toàn.\n";
                                 }
                             } else if constexpr (std::is_same_v<T, vctl::protocol::VehicleStatus>) {
-                                std::cout << "[TRẠNG THÁI XE] Chế độ: " << static_cast<unsigned>(m.control_mode)
-                                          << " | Lý do: " << static_cast<unsigned>(m.reason) << "\n";
+                                if (m.control_mode > 1 || m.reason > 6) {
+                                    std::cout << "[FRAME] VEHICLE_STATUS ngoài miền enum; bỏ qua.\n";
+                                    return;
+                                }
+                                latest_status.valid = true;
+                                latest_status.control_mode = m.control_mode;
+                                latest_status.reason = m.reason;
+                                latest_status.received = SteadyClock::now();
+                                // SAFE do dừng tường minh / quá hạn điều khiển / lỗi backend: ngừng phát điều khiển
+                                // thường ngay (không tự arm lại, không tự tạo ACK STOP). WAITING_FOR_CONTROL(2) sau arm là bình thường.
+                                if (m.control_mode == 0 && (m.reason == 4 || m.reason == 5 || m.reason == 6) &&
+                                    state_machine.retire_after_vehicle_safe()) {
+                                    std::cout << "[TRẠNG THÁI XE] Xe báo SAFE (lý do " << static_cast<unsigned>(m.reason)
+                                              << "): ngừng phát điều khiển, cần arm lại.\n";
+                                }
+                                if (!drive.enabled()) {
+                                    std::cout << "[TRẠNG THÁI XE] Chế độ: " << static_cast<unsigned>(m.control_mode)
+                                              << " | Lý do: " << static_cast<unsigned>(m.reason) << "\n";
+                                }
                             } else if constexpr (std::is_same_v<T, vctl::protocol::ErrorMessage>) {
                                 std::cout << "[LỖI SERVER] Mã lỗi: " << static_cast<unsigned>(m.error_code)
                                           << " | Bản tin liên quan: " << static_cast<unsigned>(m.related_message_type) << "\n";
@@ -546,6 +860,7 @@ int main(int argc, char* argv[]) {
                         }, msg);
                     });
 
+                authority.observe(state_machine);   // mọi chuyển trạng thái do RX gây ra đều thu hồi quyền cũ
                 if (parse_res.status != vctl::protocol::ParseStatus::Ok) {
                     std::cerr << "Lỗi cấu trúc framing: " << static_cast<int>(parse_res.status) << "\n";
                     break;
