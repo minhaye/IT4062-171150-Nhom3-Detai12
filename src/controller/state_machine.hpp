@@ -183,6 +183,14 @@ public:
         RejectedNotArmed
     };
 
+    // Only the local receiver may call this after admitting a fresh keys1 sample
+    // with a held key or the first all-up edge. CLI Enter admission is separate.
+    void apply_gui_key_activity(std::int16_t throttle, std::int16_t steering,
+                                std::chrono::steady_clock::time_point now) {
+        if (handle_user_set(throttle, steering, now, false) != SetResult::RejectedNotArmed)
+            last_activity_time_ = now;
+    }
+
     SetResult handle_user_set(std::int16_t throttle, std::int16_t steering,
                               std::chrono::steady_clock::time_point now, bool operator_activity = true) {
         if (op_state_ == OperatorState::ArmedWaitInput) {

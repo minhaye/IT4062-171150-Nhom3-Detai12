@@ -98,6 +98,7 @@ bool visualizer_port_from_env(int& port) noexcept {
 // (return false) so a typo never silently falls back to the default arena.
 struct OpenArenaEnv {
     bool enabled = false;
+    bool fleet_world = false;
     std::size_t spawn_index = 0;
     double width = 120.0;
     double height = 90.0;
@@ -137,6 +138,11 @@ bool open_arena_from_env(OpenArenaEnv& out) noexcept {
     if (!parse_env_double("VCTL_ARENA_WIDTH", min_size, 1000.0, out.width, has_w)) return false;
     if (!parse_env_double("VCTL_ARENA_HEIGHT", min_size, 1000.0, out.height, has_h)) return false;
     if (!out.enabled && (has_index || has_w || has_h)) return false;
+    if (const char* fleet = std::getenv("VCTL_FLEET_WORLD")) {
+        if (std::string_view(fleet) != "1" || !out.enabled || out.width != 120 || out.height != 90)
+            return false;
+        out.fleet_world = true;
+    }
     return true;
 }
 
@@ -156,6 +162,10 @@ std::unique_ptr<vctl::backend::VehicleHardwareInterface> production_backend(
         auto scenario = arena.enabled
             ? vctl::backends::SimulationScenario::open_arena(arena.spawn_index, arena.width, arena.height)
             : vctl::backends::SimulationScenario::default_arena();
+        if (arena.fleet_world) {
+            scenario.obstacles.push_back({94, 32, 97, 36});
+            scenario.obstacles.push_back({35, 55, 42, 60});
+        }
         auto backend = std::make_unique<vctl::backend::SpatialBackend>(std::move(scenario), config);
         spatial_view = backend.get();
         return backend;
@@ -200,6 +210,7 @@ int run(int argc, char** argv) {
     action.sa_handler = SIG_IGN; // a closed diagnostic pipe must not kill the safety owner
     if (::sigaction(SIGPIPE, &action, nullptr)) return 1;
     Output output;
+    const std::string observer_id = config.network.client_id;
     const auto* view = backend.get(); // borrowed only while runtime owns this exact instance
     vctl::vehicle::AgentRuntime runtime(std::move(config), output, std::move(backend));
     auto state = [&] {
@@ -221,6 +232,7 @@ int run(int argc, char** argv) {
             static_cast<std::uint16_t>(visualizer_port));
         candidate->set_arena(spatial->config());      // page đọc kích thước sân qua GET /arena (cùng thế giới với vật lý)
         candidate->set_obstacles(spatial->obstacles());
+        candidate->set_observer_identity(observer_id, arena.enabled ? static_cast<int>(arena.spawn_index) : 0);
         if (candidate->start()) {
             std::cerr << "Visualizer (read-only): http://127.0.0.1:" << candidate->port() << "/\n";
             visualizer = std::move(candidate);
@@ -239,7 +251,7 @@ int run(int argc, char** argv) {
             const auto pose = spatial->pose();
             const auto& safety = runtime.application().safety();
             const std::uint8_t code = safety.status().control_mode == 1 ? 2 : (safety.armed() ? 1 : 0);
-            if (pose.valid) visualizer->update_state(pose.state, code, pose.updated, pose.sequence);
+            visualizer->update_state(pose.state, code, pose.updated, pose.sequence, pose.valid);
         }
     }
     output.line("Vehicle shutdown: exit=%d\n", runtime.exit_code());

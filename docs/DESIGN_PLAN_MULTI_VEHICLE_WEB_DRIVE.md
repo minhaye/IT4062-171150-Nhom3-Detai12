@@ -1,5 +1,8 @@
 # Kế hoạch thiết kế lại: Điều khiển bàn phím, Vô lăng trực quan, Map siêu rộng & 16 cặp xe
 
+**Tài liệu lịch sử:** các đề xuất phím, lease và vị trí Server dưới đây không phải quy định.
+Xem [triển khai ứng viên INTEGRATION-02](INTEGRATION02_DEMO.md).
+
 **Trạng thái:** Bản đề xuất kế hoạch (Draft, đã bổ sung mục 3.6 sau review). Cây làm việc hiện đã có thay đổi chưa commit liên quan Giai đoạn 1–2 (`simulation_bridge.hpp`, `demo_visualizer.cpp`, `web_visualizer.*`, `web_assets.hpp`, `vehicle/main.cpp`); cần đối chiếu mức hoàn thành thực tế với kế hoạch trước khi tiếp tục. Chưa có `WebDrive`, dashboard 16 xe hay script chạy 16 cặp.  
 **Nhánh hiện tại:** `feature/dev2-physics-visualizer` (`9c92d34`)  
 **Phạm vi:** Phần việc của Thành viên 2 (`src/controller/`, `src/backends/`, `scripts/dev/`, `tests/` liên quan) và cấu hình khởi chạy tùy chọn trong `src/vehicle/main.cpp` (cần phối hợp Thành viên 1 khi ghép `main`).  

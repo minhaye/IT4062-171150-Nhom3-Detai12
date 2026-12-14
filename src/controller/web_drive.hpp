@@ -179,6 +179,7 @@ struct ApplyResult {
     int http_status = 200;
     std::string code = "ok";     // định danh ngắn: "publishing", "not_armed", "offline", ...
     std::uint32_t epoch = 0;     // epoch quyền lái SAU khi áp dụng (0 = không áp dụng/không biết)
+    std::uint32_t ticket = 0;
 };
 
 struct HttpResponse {
@@ -433,13 +434,30 @@ private:
         if (action->text == "stop") {
             if (!detail::only_keys(obj, {"action"})) return error_response(400, "bad_schema");
             cmd = CmdStop{};
-        } else if (action->text == "unstop") {
+        } else if (action->text == "unstop" || action->text == "arm-keys1" || action->text == "arm-auto1") {
             if (!detail::only_keys(obj, {"action", "epoch"}) ||
                 !detail::int_member(obj, "epoch", 1, 0xFFFFFFFFLL, epoch))
                 return error_response(400, "bad_schema");
             CmdUnstop c;
             c.epoch = static_cast<std::uint32_t>(epoch);
+            if (action->text == "arm-keys1") c.sampled_source = InputSource::Manual;
+            if (action->text == "arm-auto1") c.sampled_source = InputSource::Auto;
             cmd = c;
+        } else if (action->text == "keys-ticket1" || action->text == "keys1" || action->text == "auto1") {
+            long long ticket = 0, mask = 0;
+            if (!detail::int_member(obj, "epoch", 1, 0xFFFFFFFFLL, epoch))
+                return error_response(400, "bad_schema");
+            const bool is_auto = action->text == "auto1";
+            if (action->text != "keys-ticket1") {
+                if (!detail::only_keys(obj, {"action", "epoch", "ticket", "mask"}) ||
+                    !detail::int_member(obj, "ticket", 1, 0xFFFFFFFFLL, ticket) ||
+                    !detail::int_member(obj, "mask", 0, is_auto ? 3 : 7, mask))
+                    return error_response(400, "bad_schema");
+            } else if (!detail::only_keys(obj, {"action", "epoch"})) {
+                return error_response(400, "bad_schema");
+            }
+            cmd = CmdKeys{static_cast<std::uint32_t>(epoch), static_cast<std::uint32_t>(ticket),
+                          static_cast<std::uint8_t>(mask), is_auto ? InputSource::Auto : InputSource::Manual};
         } else if (action->text == "set" || action->text == "renew") {
             long long throttle = 0, steering = 0;
             if (!detail::only_keys(obj, {"action", "throttle", "steering", "epoch", "source"}))
@@ -465,7 +483,9 @@ private:
         const ApplyResult result = apply_(cmd);
         HttpResponse r;
         r.status = result.http_status;
-        const std::string tail = "\",\"epoch\":" + std::to_string(result.epoch) + "}";
+        std::string tail = "\",\"epoch\":" + std::to_string(result.epoch);
+        if (result.ticket) tail += ",\"ticket\":" + std::to_string(result.ticket);
+        tail += "}";
         r.body = result.accepted
             ? std::string("{\"ok\":true,\"result\":\"") + result.code + tail
             : std::string("{\"ok\":false,\"error\":\"") + result.code + tail;

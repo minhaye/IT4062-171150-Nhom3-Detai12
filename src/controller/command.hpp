@@ -24,7 +24,15 @@ enum class InputSource : std::uint8_t { Manual, Auto };
 struct CmdUnstop {
     // Chỉ Web Drive điền: epoch quyền lái mà trình duyệt nhìn thấy. stdin để trống.
     std::optional<std::uint32_t> epoch;
+    std::optional<InputSource> sampled_source = std::nullopt;
 }; // Lệnh yêu cầu mở khóa an toàn
+
+struct CmdKeys {
+    std::uint32_t epoch;
+    std::uint32_t ticket;  // zero requests a new capture ticket
+    std::uint8_t mask;
+    InputSource source = InputSource::Manual;
+};
 
 struct CmdSet {
     int throttle = 0;  // Ga trong khoảng: -100..100
@@ -40,7 +48,7 @@ struct ParseError {
     std::string message;
 };
 
-using Command = std::variant<CmdHelp, CmdStop, CmdUnstop, CmdQuit, CmdSet>;
+using Command = std::variant<CmdHelp, CmdStop, CmdUnstop, CmdQuit, CmdSet, CmdKeys>;
 using ParseResult = std::variant<Command, ParseError>;
 
 // ─── Các hàm bổ trợ xử lý chuỗi ─────────────────────────────────────────────

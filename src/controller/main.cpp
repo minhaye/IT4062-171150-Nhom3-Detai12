@@ -373,6 +373,7 @@ int main(int argc, char* argv[]) {
     bool running = true;
     bool stdin_active = true;
     bool auth_response_queued = false;
+    std::optional<vctl::controller::InputSource> sampled_arm_pending;
     constexpr auto tx_budget = std::chrono::milliseconds(1000);
     std::optional<SteadyClock::time_point> tx_deadline, stop_deadline, web_arm_deadline;
     auto queue_frame = [&](const vctl::protocol::Message& message) {
@@ -464,6 +465,7 @@ int main(int argc, char* argv[]) {
                 // STOP thu hồi quyền NGAY tại thời điểm bắt lệnh: epoch tăng nên mọi `set`/`unstop` từ web
                 // đã gửi trước đó nhưng tới muộn đều bị từ chối (stale_epoch). Không chờ request đang bay.
                 authority.revoke();
+                sampled_arm_pending.reset();
                 auto stop_msg = state_machine.handle_user_stop(now);
                 std::cout << "[STOP] Local STOPPED, desired control neutral; Vehicle STOP delivery unconfirmed.\n";
                 if (stop_msg.has_value()) {
@@ -494,10 +496,31 @@ int main(int argc, char* argv[]) {
                         std::cout << "[UNSTOP] Đã gửi yêu cầu mở khóa (seq="
                                   << unstop_msg->command_seq << "). Đang chờ phản hồi...\n";
                         queue_frame(*unstop_msg);
+                        sampled_arm_pending = c.sampled_source;
                         if (c.epoch.has_value()) web_arm_deadline = now + std::chrono::milliseconds(cfg.input_lease_ms);
                         result = {true, 202, "unstop_queued"};
                     } else {
                         result = {false, 409, "sequence_exhausted"};
+                    }
+                }
+            } else if constexpr (std::is_same_v<T, vctl::controller::CmdKeys>) {
+                using vctl::controller::InputAuthority;
+                if (!c.ticket) {
+                    result.ticket = authority.issue_ticket(c.epoch, now);
+                    if (!result.ticket) result = {false, 409, "keys_unavailable"};
+                } else {
+                    const auto admission = authority.admit_keys(c, now);
+                    if (admission == InputAuthority::Keys::Rejected) {
+                        result = {false, 409, "stale_keys"};
+                    } else if (admission == InputAuthority::Keys::Activity) {
+                        const bool automatic = c.source == vctl::controller::InputSource::Auto;
+                        const int throttle = automatic ? (c.mask == 3 ? 0 : 40) : (c.mask & 1 ? 40 : 0);
+                        const int steering = automatic ? (c.mask == 1 ? 35 : (c.mask == 2 ? -35 : 0))
+                                                       : (c.mask & 2 ? 35 : 0) - (c.mask & 4 ? 35 : 0);
+                        if (throttle != state_machine.desired_throttle() ||
+                            steering != state_machine.desired_steering()) tx.discard_unsent_control();
+                        if (automatic) state_machine.handle_user_set(throttle, steering, now, false);
+                        else state_machine.apply_gui_key_activity(throttle, steering, now);
                     }
                 }
             } else if constexpr (std::is_same_v<T, vctl::controller::CmdSet>) {
@@ -509,6 +532,10 @@ int main(int argc, char* argv[]) {
                     const auto op = state_machine.operator_state();
                     if (*c.epoch != authority.epoch()) {
                         result = {false, 409, "stale_epoch"};
+                        return;
+                    }
+                    if (authority.sampled_source()) {
+                        result = {false, 409, "authority_busy"};
                         return;
                     }
                     if ((op != OperatorState::ArmedWaitInput && op != OperatorState::Publishing) ||
@@ -536,8 +563,7 @@ int main(int argc, char* argv[]) {
                 } else {
                     authority.revoke();
                 }
-                auto outcome = state_machine.handle_user_set(c.throttle, c.steering, now,
-                    !c.epoch.has_value() || (c.source == vctl::controller::InputSource::Manual && !unchanged));
+                auto outcome = state_machine.handle_user_set(c.throttle, c.steering, now, !c.epoch.has_value());
                 if (!unchanged) tx.discard_unsent_control();
                 if (outcome == vctl::controller::ControllerStateMachine::SetResult::AcceptedNewPublishing) {
                     std::cout << "[LÁI XE] Bắt đầu phát lệnh: Ga=" << c.throttle
@@ -593,6 +619,8 @@ int main(int argc, char* argv[]) {
                 json += "\",\"op\":\"";
                 json += op_name(state_machine.operator_state());
                 json += "\",\"epoch\":" + std::to_string(authority.epoch());
+                json += std::string(",\"keys_armed\":") +
+                        (authority.sampled_source() == vctl::controller::InputSource::Manual ? "true" : "false");
                 json += std::string(",\"stop_pending\":") + (tx.stop_pending() ? "true" : "false");
                 json += ",\"source\":\"";
                 json += !authority.active() ? "none"
@@ -881,6 +909,9 @@ int main(int argc, char* argv[]) {
                                     return;
                                 }
                                 if (outcome == vctl::controller::ControllerStateMachine::UnstopResultOutcome::Armed) {
+                                    authority.observe(state_machine);
+                                    if (sampled_arm_pending) authority.arm_sampled(*sampled_arm_pending, SteadyClock::now());
+                                    sampled_arm_pending.reset();
                                     std::cout << "\n[MỞ KHÓA THÀNH CÔNG] Xe đã ARMED!\n"
                                               << "                     Gõ 'set <ga> <lái>' để bắt đầu lái!\n";
                                 } else if (outcome == vctl::controller::ControllerStateMachine::UnstopResultOutcome::Rejected) {

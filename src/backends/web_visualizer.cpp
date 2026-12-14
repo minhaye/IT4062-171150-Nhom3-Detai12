@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -45,15 +46,32 @@ std::string header_value(const std::string& head, const char* name) {
 bool read_request(int fd, std::string& head, std::string& body) {
     std::string data;
     char buf[1024];
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + std::chrono::seconds(2);
+    const auto receive = [&]() -> ssize_t {
+        for (;;) {
+            const auto now = Clock::now();
+            if (now >= deadline) return -1;
+            const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
+            pollfd input{fd, POLLIN, 0};
+            const int ready = ::poll(&input, 1, static_cast<int>(left.count()));
+            if (ready < 0 && errno == EINTR) continue;
+            if (ready <= 0 || Clock::now() >= deadline) return -1;
+            const auto n = ::recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+            if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+            return n;
+        }
+    };
     std::size_t end = std::string::npos;
     while ((end = data.find("\r\n\r\n")) == std::string::npos) {
         if (data.size() >= MAX_HEAD_BYTES) return false;
-        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-        if (n < 0 && errno == EINTR) continue;
+        const ssize_t n = receive();
         if (n <= 0) return false;
         data.append(buf, static_cast<std::size_t>(n));
     }
+    if (end + 4 > MAX_HEAD_BYTES) return false;
     head = data.substr(0, end + 4);
+    if (!header_value(head, "transfer-encoding").empty()) return false;
     body = data.substr(end + 4);
     const std::string length_text = header_value(head, "content-length");
     std::size_t length = 0;
@@ -64,13 +82,11 @@ bool read_request(int fd, std::string& head, std::string& body) {
         length = static_cast<std::size_t>(parsed);
     }
     while (body.size() < length) {
-        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-        if (n < 0 && errno == EINTR) continue;
+        const ssize_t n = receive();
         if (n <= 0) return false;
         body.append(buf, static_cast<std::size_t>(n));
     }
-    body.resize(length);
-    return true;
+    return body.size() == length;
 }
 
 // Lấy số nguyên của khóa JSON phẳng "key": <int>. false nếu thiếu hoặc không hợp lệ.
@@ -219,20 +235,26 @@ void WebVisualizer::reap_finished_clients() noexcept {
 void WebVisualizer::update_state(const VehicleStateSnapshot& snapshot,
                                  std::uint8_t safety_status,
                                  std::chrono::steady_clock::time_point source_time,
-                                 std::uint64_t source_sequence) noexcept {
+                                 std::uint64_t source_sequence, bool valid) noexcept {
     try {
         // Observation drops a snapshot on contention; it never waits on a viewer.
         std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
         if (!lock.owns_lock()) return;
         state_.snap = snapshot;
         state_.safety_status = safety_status;
-        state_.valid = true;
+        state_.valid = valid;
         state_.updated = source_time;
         state_.source_sequence = source_sequence ? source_sequence : state_.source_sequence + 1;
         seq_.fetch_add(1, std::memory_order_release);
     } catch (...) {
         // Visualizer là phụ: không bao giờ làm hỏng vòng lặp xe.
     }
+}
+
+void WebVisualizer::set_observer_identity(const std::string& vehicle_id, int spawn_slot) {
+    vehicle_id_ = vehicle_id;
+    spawn_slot_ = spawn_slot;
+    incarnation_ = std::chrono::steady_clock::now();
 }
 
 void WebVisualizer::set_obstacles(const std::vector<Obstacle>& obstacles) {
@@ -274,10 +296,37 @@ std::string WebVisualizer::arena_json() const {
     char out[320];
     const int n = std::snprintf(out, sizeof(out),
         "{\"width\":%.3f,\"height\":%.3f,\"vehicle_length\":%.3f,\"vehicle_width\":%.3f,"
-        "\"wheelbase\":%.3f,\"max_steering\":%.5f,\"drive\":%s}",
+        "\"wheelbase\":%.3f,\"max_steering\":%.5f,\"max_speed\":%.3f,\"max_accel\":%.3f,"
+        "\"friction\":%.3f,\"drive\":%s}",
         c.arena_width, c.arena_height, c.vehicle_length, c.vehicle_width,
-        c.wheelbase, c.max_steering_angle, drive ? "true" : "false");
+        c.wheelbase, c.max_steering_angle, c.max_speed, c.max_accel, c.friction_decel,
+        drive ? "true" : "false");
     return (n > 0 && static_cast<std::size_t>(n) < sizeof(out)) ? std::string(out) : std::string("{}");
+}
+
+std::string WebVisualizer::observation_json() const {
+    SharedState copy;
+    std::string obstacles;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        copy = state_;
+        obstacles = obstacles_json_;
+    }
+    const auto ns = [](auto time) {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch()).count();
+    };
+    // vehicle_id_ comes from the validated VCTL CLI identity (restricted ASCII).
+    std::string json = "{\"schema\":1,\"id\":\"" + vehicle_id_ + "\",\"slot\":" +
+        std::to_string(spawn_slot_) + ",\"incarnation_ns\":" + std::to_string(ns(incarnation_)) +
+        ",\"sample_ns\":" + std::to_string(ns(copy.updated)) +
+        ",\"seq\":" + std::to_string(copy.source_sequence) + ",\"arena\":" + arena_json() +
+        ",\"obstacles\":" + obstacles + ",\"pose\":";
+    if (!copy.valid) return json + "null}";
+    char pose[320];
+    const int n = std::snprintf(pose, sizeof(pose),
+        "{\"x\":%.6f,\"y\":%.6f,\"th\":%.6f,\"v\":%.6f,\"steer\":%.6f}",
+        copy.snap.x, copy.snap.y, copy.snap.theta, copy.snap.velocity, copy.snap.steering_angle);
+    return json + (n > 0 && static_cast<std::size_t>(n) < sizeof(pose) ? pose : "null") + "}";
 }
 
 void WebVisualizer::send_http_response(int client_fd, const char* status,
@@ -413,6 +462,12 @@ void WebVisualizer::handle_client(int client_fd) {
 
     if (std::strncmp(req, "GET /stream ", 12) == 0) {
         stream_sse(client_fd);
+    } else if (std::strncmp(req, "GET /observation-v1 ", 20) == 0 && !vehicle_id_.empty()) {
+        const auto host = "127.0.0.1:" + std::to_string(port_);
+        if (header_value(request, "host") != host || !header_value(request, "origin").empty() || !body.empty())
+            send_http_response(client_fd, "403 Forbidden", "text/plain", "Forbidden\n");
+        else
+            send_http_response(client_fd, "200 OK", "application/json", observation_json());
     } else if (std::strncmp(req, "GET /obstacles ", 15) == 0) {
         std::string json;
         {

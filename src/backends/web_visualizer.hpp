@@ -51,7 +51,10 @@ public:
     // safety_status: 0 = SAFE, 1 = ARMED, 2 = CONTROLLED.
     void update_state(const VehicleStateSnapshot& snapshot, std::uint8_t safety_status,
                       std::chrono::steady_clock::time_point source_time = std::chrono::steady_clock::now(),
-                      std::uint64_t source_sequence = 0) noexcept;
+                      std::uint64_t source_sequence = 0, bool valid = true) noexcept;
+
+    // Optional Agent-only metadata. Set once before start(); the sandbox never sets it.
+    void set_observer_identity(const std::string& vehicle_id, int spawn_slot);
 
     // Đặt danh sách chướng ngại vật phục vụ cho GET /obstacles (gọi trước hoặc sau start()).
     void set_obstacles(const std::vector<Obstacle>& obstacles);
@@ -90,6 +93,7 @@ private:
                             const std::string& body, bool cors = false);
     void handle_drive_post(int client_fd, const std::string& request, const std::string& body);
     std::string arena_json() const;
+    std::string observation_json() const;
     void stream_sse(int client_fd);
 
     std::uint16_t port_;
@@ -108,6 +112,9 @@ private:
     SimulationConfig arena_config_;
     DriveHandler drive_handler_;
     std::string obstacles_json_ = "[]";
+    std::string vehicle_id_;
+    int spawn_slot_ = -1;
+    std::chrono::steady_clock::time_point incarnation_{};
     std::atomic<std::uint64_t> seq_{0};
 };
 

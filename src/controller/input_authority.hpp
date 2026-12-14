@@ -13,8 +13,10 @@
 //
 // Lớp này KHÔNG tự arm và KHÔNG tạo UNSTOP: arm luôn là một lệnh `unstop` do người dùng bấm.
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <optional>
 
 #include "command.hpp"
@@ -46,6 +48,10 @@ public:
         epoch_ = epoch_ == 0xFFFFFFFFu ? 1u : epoch_ + 1u;
         active_ = false;
         source_.reset();
+        sampled_source_.reset();
+        auto_deadline_.reset();
+        keys_all_up_ = false;
+        ticket_live_ = false;
     }
 
     // Quan sát state machine sau mỗi bước làm đổi trạng thái. Mọi chuyển trạng thái đều thu hồi quyền,
@@ -79,8 +85,49 @@ public:
     // `unstop` từ web chỉ hợp lệ với epoch hiện tại (chặn UNSTOP đến muộn sau STOP).
     bool admit_unstop(std::uint32_t request_epoch) const noexcept { return request_epoch == epoch_; }
 
-    bool lease_expired(Clock::time_point now) const noexcept { return active_ && expired(now); }
+    void arm_sampled(InputSource source, Clock::time_point now) noexcept {
+        sampled_source_ = source;
+        if (source == InputSource::Auto) auto_deadline_ = now + std::chrono::milliseconds(2000);
+    }
+    std::optional<InputSource> sampled_source() const noexcept { return sampled_source_; }
+
+    std::uint32_t issue_ticket(std::uint32_t epoch, Clock::time_point now) noexcept {
+        if (!sampled_source_ || epoch != epoch_ || lease_expired(now) ||
+            ticket_ == std::numeric_limits<std::uint32_t>::max()) return 0;
+        ticket_live_ = true;
+        // Bound time spent anywhere between ticket issuance and sample admission.
+        ticket_deadline_ = now + std::min(lease_, std::chrono::milliseconds(150));
+        ticket_sample_deadline_ = now + lease_;
+        return ++ticket_;
+    }
+
+    enum class Keys { Rejected, AllUp, Activity };
+
+    Keys admit_keys(const CmdKeys& sample, Clock::time_point now) noexcept {
+        if (sampled_source_ != sample.source || sample.epoch != epoch_ || !ticket_live_ || sample.ticket != ticket_ ||
+            now >= ticket_deadline_ || lease_expired(now) || sample.mask > 7) return Keys::Rejected;
+        ticket_live_ = false;
+        if (sample.source == InputSource::Auto) {
+            if (sample.mask > 3) return Keys::Rejected;
+            active_ = true;
+            source_ = InputSource::Auto;
+            deadline_ = ticket_sample_deadline_;
+            return Keys::Activity;
+        }
+        if (sample.mask && !keys_all_up_) return Keys::Rejected;
+        const bool activity = sample.mask != 0 || active_;
+        keys_all_up_ = true;
+        active_ = sample.mask != 0;
+        source_ = InputSource::Manual;
+        deadline_ = ticket_sample_deadline_;
+        return activity ? Keys::Activity : Keys::AllUp;
+    }
+
+    bool lease_expired(Clock::time_point now) const noexcept {
+        return (active_ && expired(now)) || (auto_deadline_ && now >= *auto_deadline_);
+    }
     std::optional<Clock::time_point> deadline() const noexcept {
+        if (auto_deadline_ && (!active_ || *auto_deadline_ < deadline_)) return auto_deadline_;
         if (!active_) return std::nullopt;
         return deadline_;
     }
@@ -98,6 +145,13 @@ private:
     bool active_ = false;
     std::optional<InputSource> source_;
     Clock::time_point deadline_{};
+    std::optional<InputSource> sampled_source_;
+    std::optional<Clock::time_point> auto_deadline_;
+    bool keys_all_up_ = false;
+    bool ticket_live_ = false;
+    std::uint32_t ticket_ = 0;
+    Clock::time_point ticket_deadline_{};
+    Clock::time_point ticket_sample_deadline_{};
 
     bool seen_ = false;
     OperatorState op_ = OperatorState::Stopped;

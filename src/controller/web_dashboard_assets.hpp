@@ -28,6 +28,7 @@ inline constexpr const char* DASHBOARD_HTML = R"rawhtml(<!DOCTYPE html>
   .pill.ok { background:#14532d; } .pill.bad { background:#7f1d1d; } .pill.warn { background:#78350f; }
   main { flex:1; display:flex; gap:10px; padding:10px; min-height:0; }
   #stage { flex:1; position:relative; background:#050a14; border:1px solid var(--border); border-radius:8px; overflow:hidden; min-width:0; }
+  #stage:focus-visible, button:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
   #view { position:absolute; inset:0; width:100%; height:100%; display:block; }
   #mini { position:absolute; left:10px; bottom:10px; width:200px; height:150px; background:rgba(5,10,20,0.85); border:1px solid var(--border); border-radius:6px; cursor:pointer; }
   #toast { position:absolute; left:50%; top:10px; transform:translateX(-50%); padding:8px 16px; border-radius:8px; font-size:0.85rem; font-weight:600; display:none; max-width:80%; z-index:5; }
@@ -77,11 +78,10 @@ inline constexpr const char* DASHBOARD_HTML = R"rawhtml(<!DOCTYPE html>
   <h1>VCTL Web Drive Dashboard <span class="pill" id="p-mode">Follow</span></h1>
   <div style="display:flex;gap:8px">
     <span class="pill" id="p-fleet">0/0 xe</span>
-    <span class="pill" id="p-patrol">Patrol: tắt</span>
   </div>
 </header>
 <main>
-  <div id="stage">
+  <div id="stage" tabindex="0" aria-label="Vùng lái xe: Space tiến, mũi tên trái và phải để lái, U mở khóa, X dừng, Escape dừng tất cả">
     <canvas id="view"></canvas>
     <canvas id="mini" width="200" height="150"></canvas>
     <div id="toast"></div>
@@ -113,9 +113,8 @@ inline constexpr const char* DASHBOARD_HTML = R"rawhtml(<!DOCTYPE html>
       </div>
       <div class="bar"><div class="mid"></div><div class="fill" id="thr-fill"></div></div>
       <div class="keys">
-        <div class="key" id="k-w">W</div><div class="key" id="k-a">A</div>
-        <div class="key" id="k-s">S</div><div class="key" id="k-d">D</div>
-        <div class="key" id="k-shift">Shift</div><div class="key" id="k-space">Space</div>
+        <div class="key" id="k-left">←</div><div class="key" id="k-right">→</div>
+        <div class="key" id="k-space">Space</div><div class="key" id="k-stop">X</div>
         <div class="key" id="k-u">U</div><div class="key" id="k-esc">Esc</div>
       </div>
     </div>
@@ -123,16 +122,16 @@ inline constexpr const char* DASHBOARD_HTML = R"rawhtml(<!DOCTYPE html>
       <h2>Điều khiển</h2>
       <div class="btns">
         <button id="b-unstop">Mở khóa xe (U)</button>
-        <button id="b-stop" class="danger">Phanh xe (Space)</button>
+        <button id="b-stop" class="danger">STOP (X)</button>
         <button id="b-stopall" class="danger">STOP ALL (Esc)</button>
-        <button id="b-patrol">Auto-Patrol (P)</button>
         <button id="b-cam">Camera (V)</button>
-        <button id="b-next">Xe kế (Tab)</button>
+        <button id="b-next">Xe kế (N)</button>
       </div>
       <div class="hint" style="margin-top:8px">
-        W/S hoặc ↑/↓ tiến/lùi · A/D hoặc ←/→ trái/phải · Shift tăng ga · 1–9 hoặc click xe để chọn.<br>
+        Click hoặc Tab vào vùng lái. Giữ Space để tiến, nhả để thả ga; ←/→ để lái.
+        Hai mũi tên cùng lúc đi thẳng. 1–9 hoặc N để đổi xe; danh sách chọn được cả 16 xe.<br>
         Mở khóa (U) là thao tác cố ý cho TỪNG xe: không có đường tự mở khóa. Phải chờ ARMED, nhả hết phím rồi nhấn phím lái mới trong 2 giây, không thì xe tự phanh; phím đang giữ lúc mở khóa/chọn xe không có tác dụng.
-        Xe phụ: bấm U ở hàng xe để mở khóa, chờ ARMED rồi bật A. Xe bị phanh/lỗi/offline bị thu hồi AUTO.
+        Xe phụ: bật AUTO rồi bấm U ở hàng xe để mở khóa có chủ đích. AUTO có hạn, không tự mở khóa lại.
         Mất focus cửa sổ sẽ dừng xe đang chọn. Mỗi xe là một mô phỏng riêng: các xe không va chạm nhau.
       </div>
     </div>
@@ -155,11 +154,9 @@ const params = new URLSearchParams(location.hash.slice(1));
 const TOKEN = params.get('token') || '';
 const clampInt = (s, lo, hi, d) => { const n = parseInt(s, 10); return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : d; };
 const N = clampInt(params.get('n'), 1, 16, 16);
-const VIS_BASE = clampInt(params.get('vis'), 1, 65535, 8101);
+const VIS_BASE = clampInt(params.get('vis'), 0, 65535, 8101);
 const DRIVE_BASE = clampInt(params.get('drive'), 1, 65535, 8201);
 const HOST = '127.0.0.1';
-const THROTTLE_BASE = 50, THROTTLE_BOOST = 100, STEER_KEY = 75;
-const PATROL_THROTTLE = 55, PATROL_STEER = 35;
 
 const $ = (id) => document.getElementById(id);
 const nowMs = () => performance.now();
@@ -173,12 +170,13 @@ for (let i = 0; i < N; i++) {
     st: { x: 0, y: 0, th: 0, v: 0, steer: 0, th_pct: 0, st_pct: 0, status: 0, fault: 0 },
     has: false, lastSeen: 0, render: { x: 0, y: 0, th: 0 }, trail: [],
     ctl: null, ctlOk: false, polling: false,
-    // Hàng đợi CÓ GIỚI HẠN cho mỗi xe: tối đa 1 yêu cầu set/unstop đang bay + 1 set chờ + 1 unstop chờ.
+    // Mỗi xe có tối đa một lần lấy mẫu hoặc một UNSTOP đang bay.
     // STOP đi kênh riêng (không chờ yêu cầu đang bay) và tối đa 1 STOP bay + 1 STOP gộp.
-    busy: false, pendingSet: null, pendingUnstop: null, stopBusy: false, stopQueued: false,
+    busy: false, stopBusy: false, stopQueued: false,
     gen: 0, blocked: false, stopEpoch: 0,
     epoch: 0,      // epoch quyền lái do CONTROLLER báo gần nhất (nguồn chân lý nằm ở Controller)
-    autoOk: false  // AUTO được phép cho RIÊNG xe này (không bao giờ bao hàm quyền arm lại)
+    autoOk: false, autoEpoch: 0, autoTarget: null, autoNext: 0, armPending: false,
+    manualReady: false, sampling: false
   });
 }
 let selected = 0;
@@ -186,7 +184,6 @@ let transferring = false;
 let stoppingAll = false;
 let exiting = false;
 let focused = true;
-let patrolOn = false;
 let camMode = 'follow';
 const ARENA = { w: 120, h: 90, vl: 1.2, vw: 0.6 };
 let obstacles = [];
@@ -210,79 +207,71 @@ async function fetchJson(url, opts, ms) {
 const armedOp = (v) => !!(!v.blocked && v.ctlOk && v.ctl &&
   v.ctl.conn === 'authenticated' && v.ctl.peer === 'online' &&
   (v.ctl.op === 'armed_wait_input' || v.ctl.op === 'publishing'));
-const manualFocused = () => focused && !document.hidden && !transferring && !exiting;
+const viewActive = () => focused && document.hasFocus() && !document.hidden && !exiting;
+const manualFocused = () => viewActive() && !transferring && document.activeElement === $('stage');
+
+function clearAuto(v) {
+  v.autoOk = false; v.autoEpoch = 0; v.autoTarget = null;
+}
 
 // Epoch mới nhất Controller báo. Đổi epoch = quyền cũ bị thu hồi => mọi phím đang giữ trở thành "cũ".
 function noteEpoch(v, e) {
   if (!Number.isInteger(e) || e <= 0 || e === v.epoch) return;
   v.epoch = e;
-  clearPending(v);
-  v.autoOk = false;
+  if (!v.armPending) clearAuto(v);
+  v.manualReady = false;
   if (v.i === selected) staleKeys();
 }
 
-async function post(v, body, keepalive = false) {
+async function post(v, body, keepalive = false, timeout = 1000) {
   try {
     return await fetchJson(v.drive + '/api/drive', {
       method: 'POST', headers: { 'Content-Type': 'application/json', 'X-VCTL-Token': TOKEN },
-      body: JSON.stringify(body), cache: 'no-store', keepalive }, 1000);
+      body: JSON.stringify(body), cache: 'no-store', keepalive }, timeout);
   } catch (e) {
     return { ok: false, status: 0, data: null, error: 'network' };
   }
 }
 
-function clearPending(v) { v.pendingSet = null; v.pendingUnstop = null; }
-
-// Gửi tuần tự set/unstop: UNSTOP (do người dùng bấm) đi trước set; set chỉ giữ bản mới nhất.
-function pump(v) {
-  if (v.busy || v.blocked) return;
-  const item = v.pendingUnstop || v.pendingSet;
-  if (!item) return;
-  if (item === v.pendingUnstop) v.pendingUnstop = null; else v.pendingSet = null;
+function enqueueUnstop(v, manual, done) {
+  if (v.blocked || !v.ctlOk || v.ctl.op !== 'stopped' || v.epoch <= 0 || v.busy || v.sampling) return false;
+  v.armPending = true;
+  v.armRequestEpoch = v.epoch;
   const gen = v.gen;
   v.busy = true;
-  post(v, item.body).then((r) => {
+  post(v, { action: manual ? 'arm-keys1' : 'arm-auto1', epoch: v.epoch }).then((r) => {
     v.busy = false;
     if (gen === v.gen) {
       if (!r.status) sendStop(v);  // Uncertain local admission: invalidate before more work.
-      item.done(r);
+      done(r);
     }
-    pump(v);
   });
-}
-function enqueueSet(v, throttle, steering, source, renewal = false) {
-  if (!armedOp(v) || v.epoch <= 0 || (renewal && v.pendingSet)) return;
-  v.pendingSet = { body: { action: renewal ? 'renew' : 'set', throttle, steering, epoch: v.epoch, source },
-                   done: () => {} };
-  pump(v);
-}
-function enqueueUnstop(v, done) {
-  if (v.blocked || !v.ctlOk || v.ctl.op !== 'stopped' || v.epoch <= 0 || v.busy) return false;
-  v.pendingUnstop = { body: { action: 'unstop', epoch: v.epoch }, done };
-  pump(v);
   return true;
 }
 // STOP ưu tiên tuyệt đối: thu hồi NGAY khi bắt lệnh (xóa mọi UNSTOP/set chưa gửi, vô hiệu phản hồi muộn,
 // thu hồi AUTO), không chờ yêu cầu đang bay. Controller chặn thêm: epoch đổi nên UNSTOP tới muộn bị từ chối.
 function inhibit(v) {
-  v.gen++; v.blocked = true; v.stopEpoch = 0; clearPending(v); v.autoOk = false;
-  if (v.i === selected) { staleKeys(); stopHeartbeat(); }
+  v.gen++; v.blocked = true; v.stopEpoch = 0; clearAuto(v);
+  v.manualReady = false; v.armPending = false;
+  if (v.i === selected) staleKeys();
 }
 
-async function sendStop(v, keepalive = false) {
+function sendStop(v, keepalive = false) {
   inhibit(v);
-  if (v.stopBusy) { v.stopQueued = true; return { ok: false, coalesced: true }; }
+  if (v.stopBusy) { v.stopQueued = true; return v.stopTask; }
   v.stopBusy = true;
-  let r = null;
-  try {
-    do {
-      v.stopQueued = false;
-      r = await post(v, { action: 'stop' }, keepalive);
-    } while (v.stopQueued);
-    if (r.ok && r.data && r.data.ok) v.stopEpoch = r.data.epoch;
-  }
-  finally { v.stopBusy = false; }
-  return r;
+  v.stopTask = (async () => {
+    let r;
+    try {
+      do {
+        v.stopQueued = false;
+        r = await post(v, { action: 'stop' }, keepalive);
+      } while (v.stopQueued);
+      if (r.ok && r.data && r.data.ok) v.stopEpoch = r.data.epoch;
+      return r;
+    } finally { v.stopBusy = false; }
+  })();
+  return v.stopTask;
 }
 
 // ---------- Nhật ký / thông báo ----------
@@ -299,8 +288,10 @@ function toast(msg, good, ms) {
 }
 
 // ---------- Luồng dữ liệu (SSE) và trạng thái controller ----------
-for (const v of vehicles) {
+const poseStreams = [];
+for (const v of VIS_BASE ? vehicles : []) {
   const es = new EventSource(v.vis + '/stream');   // EventSource tự kết nối lại nếu Agent khởi động chậm
+  poseStreams.push(es);
   es.onmessage = (e) => {
     try {
       const pose = JSON.parse(e.data);
@@ -325,10 +316,23 @@ async function pollStatus(v) {
       v.ctl = c; v.ctlOk = true;
       noteEpoch(v, c.epoch);
       // Mất arm (STOP / idle / fault / xe offline / mất kết nối): thu hồi ý định AUTO và phím đang giữ.
-      if (!armedOp(v)) { v.autoOk = false; if (v.i === selected) { staleKeys(); stopHeartbeat(); } }
-    } else { v.ctlOk = false; v.autoOk = false; }
-  } catch (e) { if (gen === v.gen) { v.ctlOk = false; v.autoOk = false; } }
+      if (armedOp(v) && v.armPending) {
+        v.armPending = false;
+        if (v.autoOk && v !== sel()) { v.autoEpoch = v.epoch; v.autoNext = 0; }
+      } else if (!armedOp(v) && (!v.armPending || c.op === 'stopped' || c.peer !== 'online')) {
+        if (v.armPending && c.op === 'stopped' && c.epoch === v.armRequestEpoch) return;
+        if (v.armPending || v.autoEpoch || c.peer !== 'online') clearAuto(v);
+        v.armPending = false;
+        v.manualReady = false;
+        if (v.i === selected) staleKeys();
+      }
+    } else statusLost(v);
+  } catch (e) { if (gen === v.gen) statusLost(v); }
   finally { v.polling = false; }
+}
+function statusLost(v) {
+  if (v.armPending || armedOp(v)) sendStop(v);
+  v.ctlOk = false;
 }
 function readStatus(v) {
   return fetchJson(v.drive + '/api/status', { headers: { 'X-VCTL-Token': TOKEN }, cache: 'no-store' }, 800);
@@ -353,8 +357,10 @@ async function loadArena() {
   }
   loadingArena = false;
 }
-loadArena();
-setInterval(() => { if (!arenaLoaded) loadArena(); }, 2000);
+if (VIS_BASE) {
+  loadArena();
+  setInterval(() => { if (!arenaLoaded) loadArena(); }, 2000);
+}
 
 const isOnline = (v) => v.has && (nowMs() - v.lastSeen) < 2500;
 const sel = () => vehicles[selected];
@@ -379,55 +385,51 @@ function describe(v) {
 // muốn lái phải nhả hết rồi nhấn lại SAU khi xe báo ARMED. Controller kiểm lại epoch + lease một lần nữa.
 const keys = new Set();
 const keyEpoch = new Map();
-const KEY_MAP = { KeyW: 'w', ArrowUp: 'w', KeyS: 's', ArrowDown: 's', KeyA: 'a', ArrowLeft: 'a',
-                  KeyD: 'd', ArrowRight: 'd', ShiftLeft: 'shift', ShiftRight: 'shift' };
-const MOVE_KEYS = ['w', 's', 'a', 'd'];
-const INPUT_HEARTBEAT_MS = 80;     // < lease 300 ms của Controller; không kéo dài hạn idle/watchdog
-let heartbeat = null;
+const KEY_MAP = { Space: 'space', ArrowLeft: 'left', ArrowRight: 'right' };
 function staleKeys() { for (const k of keys) keyEpoch.set(k, -1); }
 const validKey = (v, k) => keys.has(k) && keyEpoch.get(k) === v.epoch && v.epoch > 0;
-const anyValidMove = (v) => MOVE_KEYS.some((k) => validKey(v, k));
-function currentCommand(v) {
-  const mag = validKey(v, 'shift') ? THROTTLE_BOOST : THROTTLE_BASE;
-  let throttle = 0, steering = 0;
-  if (validKey(v, 'w')) throttle += mag;
-  if (validKey(v, 's')) throttle -= mag;
-  if (validKey(v, 'a')) steering += STEER_KEY;   // +steering = rẽ trái
-  if (validKey(v, 'd')) steering -= STEER_KEY;   // -steering = rẽ phải
-  return { throttle, steering };
+async function sampleInput(v, action, eligible, capture) {
+  if (v.sampling || v.busy || !eligible()) return;
+  const gen = v.gen, epoch = v.epoch;
+  const current = () => gen === v.gen && epoch === v.epoch && eligible();
+  v.sampling = true;
+  try {
+    const t = await post(v, { action: 'keys-ticket1', epoch }, false, 150);
+    if (!current()) return;
+    if (!t.ok || !t.data || !Number.isInteger(t.data.ticket) || t.data.epoch !== epoch) {
+      sendStop(v);
+      return;
+    }
+    const mask = capture();
+    const r = await post(v, { action, epoch, ticket: t.data.ticket, mask }, false, 150);
+    if (!current()) return;
+    if (!r.ok) sendStop(v);
+    else if (action === 'keys1' && !mask && keys.size === 0) v.manualReady = true;
+  } finally { v.sampling = false; }
 }
-function sendManual(renewal = false) {
+function sampleManual() {
   const v = sel();
-  const c = currentCommand(v);
-  enqueueSet(v, c.throttle, c.steering, 'manual', renewal);
+  const eligible = () => v === sel() && manualFocused() && armedOp(v) && v.ctl.keys_armed &&
+                          ![...keys].some((k) => !validKey(v, k));
+  return sampleInput(v, 'keys1', eligible, () => (validKey(v, 'space') ? 1 : 0) |
+    (validKey(v, 'left') ? 2 : 0) | (validKey(v, 'right') ? 4 : 0));
 }
+setInterval(sampleManual, 50);
 let lastHint = 0;
 function hint(msg) {
   if (nowMs() - lastHint < 2500) return;
   lastHint = nowMs();
   toast(msg, false, 3000);
 }
-function stopHeartbeat() { if (heartbeat) { clearInterval(heartbeat); heartbeat = null; } }
-function startHeartbeat() {
-  if (heartbeat) return;
-  heartbeat = setInterval(() => {
-    if (manualFocused() && anyValidMove(sel())) sendManual(true); else stopHeartbeat();
-  }, INPUT_HEARTBEAT_MS);
-}
 function paintKeys() {
-  for (const k of ['w', 'a', 's', 'd', 'shift']) $('k-' + k).classList.toggle('on', keys.has(k));
-}
-// Nhả hết phím và thu hồi nguồn manual của xe `v` (trung tính — không phải STOP; luôn được Controller nhận).
-function releaseKeys() {
-  staleKeys(); stopHeartbeat();
+  for (const k of Object.values(KEY_MAP)) $('k-' + k).classList.toggle('on', validKey(sel(), k));
 }
 
-async function stopDrained(v) {
+async function stopDrained(v, end) {
   const r = await sendStop(v);
   if (!r || !r.ok || !r.data || !r.data.ok) return false;
   const gen = v.gen;
   const epoch = r.data.epoch;
-  const end = nowMs() + 1000;
   do {
     try {
       const status = await readStatus(v);
@@ -442,14 +444,16 @@ async function stopDrained(v) {
 
 async function selectVehicle(idx) {
   const n = ((idx % N) + N) % N;
-  if (n === selected || !manualFocused()) return;
+  if (n === selected || !viewActive() || transferring || stoppingAll) return;
   transferring = true;
   const old = sel(), next = vehicles[n];
+  const end = nowMs() + 1000;
   inhibit(next);
   const oldGeneration = old.gen + 1;
-  const oldDrained = await stopDrained(old);
-  const nextDrained = await stopDrained(next);
-  if (oldDrained && old.gen === oldGeneration && nextDrained && focused && !document.hidden && !exiting && !stoppingAll) {
+  const oldDrained = await stopDrained(old, end);
+  const nextGeneration = next.gen + 1;
+  const nextDrained = await stopDrained(next, end);
+  if (oldDrained && old.gen === oldGeneration && nextDrained && next.gen === nextGeneration && viewActive() && !stoppingAll) {
     selected = n;
     next.trail.length = 0;
     log('Chọn ' + next.name);
@@ -465,7 +469,10 @@ function unstopSelected() {
   armVehicle(sel());
 }
 function armVehicle(v) {
-  const queued = enqueueUnstop(v, (r) => {
+  const manual = v === sel();
+  if (transferring || stoppingAll || (!manual && !v.autoOk)) return;
+  const queued = enqueueUnstop(v, manual, (r) => {
+    if (r.status !== 202) { v.armPending = false; clearAuto(v); }
     if (r.status === 202) { log(v.name + ': Controller đã nhận yêu cầu mở khóa. Chờ ARMED.'); }
     else if (r.data && r.data.error) { toast(v.name + ': không mở khóa được (' + r.data.error + ')', false, 3500); log(v.name + ' unstop: ' + r.data.error); }
     else { toast(v.name + ': không kết nối được controller', false, 3500); }
@@ -474,10 +481,8 @@ function armVehicle(v) {
 }
 function stopSelected() {
   const v = sel();
-  releaseKeys();
-  $('k-space').classList.add('on'); setTimeout(() => $('k-space').classList.remove('on'), 150);
+  $('k-stop').classList.add('on'); setTimeout(() => $('k-stop').classList.remove('on'), 150);
   sendStop(v).then((r) => {
-    if (r && r.coalesced) return;
     log(v.name + ': STOP ' + (r && r.ok ? 'Controller đã nhận' : 'LỖI'));
     if (!r || !r.ok) toast(v.name + ': STOP KHÔNG được xác nhận!', false, 8000);
   });
@@ -486,8 +491,6 @@ function stopSelected() {
 async function stopAll() {
   if (stoppingAll) return;
   stoppingAll = true;
-  patrolOn = false; $('b-patrol').classList.remove('on'); $('p-patrol').textContent = 'Patrol: tắt'; $('p-patrol').className = 'pill';
-  releaseKeys();
   $('k-esc').classList.add('on'); setTimeout(() => $('k-esc').classList.remove('on'), 200);
   const results = await Promise.all(vehicles.map((v) => sendStop(v)));         // thu hồi mọi xe ngay, song song
   const failed = vehicles.filter((v, i) => !results[i].ok);
@@ -504,89 +507,92 @@ async function stopAll() {
 function failSafeStopAll() {
   if (exiting) return;
   exiting = true;
-  releaseKeys();
+  for (const stream of poseStreams) stream.close();
   for (const v of vehicles) sendStop(v, true);
 }
 
 // ---------- Auto-Patrol: chỉ cho các xe ĐÃ được người dùng arm VÀ được bật AUTO riêng ----------
-function autoEligible(v) { return !document.hidden && !transferring && !exiting && v !== sel() && armedOp(v); }
 function toggleAuto(v) {
-  if (v.autoOk) { v.autoOk = false; if (armedOp(v)) enqueueSet(v, 0, 0, 'auto'); log(v.name + ': AUTO tắt'); return; }
-  if (!autoEligible(v)) { toast(v.name + ': chỉ bật AUTO cho xe đã mở khóa (không phải xe đang lái)', false, 3000); return; }
-  v.autoOk = true; patrolOn = true; syncPatrolUi(); log(v.name + ': AUTO bật');
-}
-function syncPatrolUi() {
-  $('b-patrol').classList.toggle('on', patrolOn);
-  $('p-patrol').textContent = 'Patrol: ' + (patrolOn ? 'bật' : 'tắt');
-  $('p-patrol').className = 'pill' + (patrolOn ? ' ok' : '');
-}
-function setPatrol(on, silent) {
-  if (patrolOn === on) return;
-  patrolOn = on;
-  syncPatrolUi();
-  if (!silent) log('Auto-Patrol ' + (on ? 'BẬT' : 'TẮT'));
-  if (!on) {
-    for (const v of vehicles) {
-      const had = v.autoOk; v.autoOk = false;
-      if (had && !silent && v !== sel() && armedOp(v)) sendStop(v);   // tắt: phanh các xe phụ cho gọn
-    }
-  }
+  if (v.autoOk) { sendStop(v); return; }
+  if (!viewActive() || transferring || stoppingAll || v === sel() || v.blocked ||
+      !v.ctlOk || v.ctl.peer !== 'online' || v.ctl.op !== 'stopped') return;
+  v.autoOk = true;
+  log(v.name + ': AUTO đã bật, bấm U ở hàng xe để mở khóa.');
 }
 setInterval(() => {
-  if (!patrolOn || document.hidden || exiting) return;
+  if (document.hidden || exiting || stoppingAll) return;
   for (const v of vehicles) {
-    if (!v.autoOk) continue;
-    if (v === sel() || !armedOp(v)) { v.autoOk = false; continue; }
-    enqueueSet(v, PATROL_THROTTLE, PATROL_STEER, 'auto');           // setpoint mới, có epoch; không bao giờ unstop
+    const eligible = () => !document.hidden && !exiting && !stoppingAll && v !== sel() &&
+                            v.autoOk && v.autoEpoch === v.epoch && armedOp(v);
+    sampleInput(v, 'auto1', eligible, () => {
+      if (nowMs() >= v.autoNext) {
+        v.autoTarget = Math.floor(Math.random() * 4);
+        v.autoNext = nowMs() + 500;
+      }
+      return v.autoTarget;
+    });
   }
-}, 100);
+}, 50);
 
 // ---------- Sự kiện bàn phím ----------
 window.addEventListener('keydown', (e) => {
-  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (!e.isTrusted) return;
   const code = e.code;
-  if (code === 'Tab') { e.preventDefault(); if (!e.repeat) selectVehicle(selected + (e.shiftKey ? -1 : 1)); return; }
+  const k = KEY_MAP[code];
+  if (e.ctrlKey || e.metaKey || e.altKey) {
+    if (manualFocused() && keys.size && armedOp(sel())) sendStop(sel());
+    if (k && !keys.has(k)) { keys.add(k); keyEpoch.set(k, -1); }
+    return;
+  }
+  if (!manualFocused()) {
+    if (k && !keys.has(k)) { keys.add(k); keyEpoch.set(k, -1); }
+    return;
+  }
   if (/^Digit[1-9]$/.test(code) || /^Numpad[1-9]$/.test(code)) {
     e.preventDefault(); const k = parseInt(code.slice(-1), 10) - 1; if (!e.repeat && k < N) selectVehicle(k); return;
   }
-  if (code === 'Space') { e.preventDefault(); if (!e.repeat) stopSelected(); return; }
+  if (code === 'KeyN') { if (!e.repeat) selectVehicle(selected + (e.shiftKey ? -1 : 1)); return; }
+  if (code === 'KeyX') { if (!e.repeat) stopSelected(); return; }
   if (code === 'Escape') { e.preventDefault(); if (!e.repeat) stopAll(); return; }
   if (code === 'KeyU') { if (!e.repeat) unstopSelected(); return; }
   if (code === 'KeyV') { if (!e.repeat) toggleCamera(); return; }
-  if (code === 'KeyP') { if (!e.repeat) setPatrol(!patrolOn); return; }
-  const k = KEY_MAP[code];
   if (!k) return;
   e.preventDefault();
   if (e.repeat || keys.has(k)) return;
   const v = sel();
-  const live = manualFocused() && armedOp(v) && v.epoch > 0 &&
+  const live = armedOp(v) && v.manualReady && v.epoch > 0 &&
                ![...keys].some((held) => !validKey(v, held));
   keys.add(k); keyEpoch.set(k, live ? v.epoch : -1); paintKeys();
-  if (k !== 'shift' && !live) {
+  if (!live) {
     hint(v.ctlOk && v.ctl.op === 'waiting_unstop_result' ? v.name + ': đang mở khóa, chờ ARMED rồi nhấn lại.'
                                                          : v.name + ' đang khóa: bấm U để mở khóa, chờ ARMED rồi nhấn phím lái.');
   }
-  if (anyValidMove(v)) { sendManual(); startHeartbeat(); }
+  if (live) sampleManual();
 });
 window.addEventListener('keyup', (e) => {
   const k = KEY_MAP[e.code];
-  if (!k || !keys.has(k)) return;
+  if (!e.isTrusted || !k || !keys.has(k)) return;
+  if (manualFocused()) e.preventDefault();
   keys.delete(k); keyEpoch.delete(k); paintKeys();
-  const v = sel();
-  if (anyValidMove(v)) sendManual();
-  else { stopHeartbeat(); if (armedOp(v)) enqueueSet(v, 0, 0, 'manual'); }   // nhả phím = trung tính, không phải STOP
+  sampleManual();
 });
 // Chống kẹt phím: mất focus hoặc tab bị ẩn thì thu hồi quyền manual + nhả hết phím (neutral).
 window.addEventListener('blur', () => { focused = false; sendStop(sel()); });
 window.addEventListener('focus', () => { focused = true; });
+$('stage').addEventListener('blur', () => {
+  if (!sel().blocked && (sel().armPending || armedOp(sel()))) sendStop(sel());
+});
 document.addEventListener('visibilitychange', () => { if (document.hidden) stopAll(); });
 window.addEventListener('pagehide', failSafeStopAll);
 window.addEventListener('beforeunload', failSafeStopAll);
 
 for (const [id, fn] of [['b-unstop', unstopSelected], ['b-stop', stopSelected], ['b-stopall', stopAll],
-                        ['b-patrol', () => setPatrol(!patrolOn)], ['b-cam', () => toggleCamera()],
-                        ['b-next', () => selectVehicle(selected + 1)]]) {
-  $(id).addEventListener('click', (ev) => { fn(); ev.currentTarget.blur(); });
+                        ['b-cam', toggleCamera], ['b-next', () => selectVehicle(selected + 1)]]) {
+  $(id).addEventListener('click', (ev) => {
+    if (!ev.isTrusted) return;
+    if (id === 'b-unstop') $('stage').focus();
+    fn();
+  });
 }
 
 // ---------- Danh sách xe ----------
@@ -594,15 +600,15 @@ const rowsEl = $('rows');
 for (const v of vehicles) {
   const row = document.createElement('div');
   row.className = 'row';
-  row.innerHTML = '<span class="dot" style="background:' + v.color + '"></span><span class="nm">' + v.name +
-                  '</span><span class="badge off">OFFLINE</span><button type="button" class="arm" title="Mở khóa xe phụ">U</button>' +
-                  '<span class="auto" title="Bật/tắt AUTO cho riêng xe này (chỉ xe đã mở khóa)">A</span><span class="sp">—</span>';
-  row.addEventListener('click', () => selectVehicle(v.i));
+  row.innerHTML = '<span class="dot" style="background:' + v.color + '"></span><button type="button" class="nm">' + v.name +
+                  '</button><span class="badge off">OFFLINE</span><button type="button" class="arm" title="Mở khóa xe phụ">U</button>' +
+                  '<button type="button" class="auto" title="Bật/tắt AUTO cho xe phụ">AUTO</button><span class="sp">—</span>';
+  row.querySelector('.nm').addEventListener('click', (ev) => { if (ev.isTrusted) selectVehicle(v.i); });
   row.querySelector('.arm').addEventListener('click', (ev) => {
     ev.stopPropagation();
-    if (manualFocused() && v !== sel()) armVehicle(v);
+    if (ev.isTrusted && viewActive() && v !== sel()) armVehicle(v);
   });
-  row.querySelector('.auto').addEventListener('click', (ev) => { ev.stopPropagation(); toggleAuto(v); });
+  row.querySelector('.auto').addEventListener('click', (ev) => { if (ev.isTrusted) toggleAuto(v); });
   rowsEl.appendChild(row);
   v.row = row; v.badge = row.querySelector('.badge'); v.speed = row.querySelector('.sp'); v.autoEl = row.querySelector('.auto');
 }

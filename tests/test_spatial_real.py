@@ -10,6 +10,7 @@ Run: python3 tests/test_spatial_real.py build/bin/vctl-server build/bin/vctl-veh
 """
 import json
 import os
+from pathlib import Path
 import secrets
 import socket
 import subprocess
@@ -66,6 +67,7 @@ class Stack:
                 p.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 p.kill()
+                p.wait(timeout=2)
 
     # ---- operator API ----
     def api(self, path, body=None):
@@ -113,10 +115,19 @@ class Stack:
                                     "epoch": epoch, "source": source})
             time.sleep(0.08)
 
+    def sample_keys(self, epoch, mask):
+        code, ticket = self.api("/api/drive", {"action": "keys-ticket1", "epoch": epoch})
+        if code == 409:
+            return False  # The Controller has already retired on reported SAFE.
+        assert code == 200, (code, ticket)
+        code, result = self.api("/api/drive", {"action": "keys1", "epoch": epoch, "ticket": ticket["ticket"], "mask": mask})
+        assert code in (200, 409), (code, result)
+        return code == 200
 
-def arm(st):
+
+def arm(st, action="unstop"):
     st.wait(lambda s: s.get("conn") == "authenticated" and s.get("peer") == "online", "authenticated + peer online")
-    code, body = st.api("/api/drive", {"action": "unstop", "epoch": st.status()["epoch"]})
+    code, body = st.api("/api/drive", {"action": action, "epoch": st.status()["epoch"]})
     assert code in (200, 202), (code, body)
     st.wait(lambda s: s.get("op") in ("armed_wait_input", "publishing"), "armed")
 
@@ -168,20 +179,34 @@ def test_arm_move_stop_is_stationary(d):
 def test_collision_goes_through_fault_path_and_does_not_rearm(d):
     st = Stack(d)
     try:
-        arm(st)
+        map_port = free_port()
+        roster = Path(d) / "map-roster.tsv"
+        roster.write_text(f"map-roster-v1\nveh_01\t{st.vis_port}\t0\n")
+        st.spawn("map", [sys.executable, "scripts/dev/vctl-map.py", "--port", str(map_port),
+                         "--roster", str(roster), "--world", "default"], {})
+
+        def map_pose():
+            with urllib.request.urlopen(f"http://127.0.0.1:{map_port}/poses", timeout=1) as response:
+                data = json.load(response)
+            assert len(data["obstacles"]) == 2
+            slot = data["vehicles"]["veh_01"]
+            assert slot["state"] == "fresh", slot
+            return slot["pose"]
+
+        arm(st, "arm-keys1")
+        epoch = st.status()["epoch"]
+        assert st.sample_keys(epoch, 0)
         deadline = time.time() + 25
         max_x = 0.0
         fault_seen = False
         while time.time() < deadline and not fault_seen:
             status = st.status()
-            # Distinct operator edges keep the test driving until collision;
-            # repeating the identical target would not extend operator idle.
-            throttle = 99 if int(time.monotonic() * 5) % 2 else 100
-            st.api("/api/drive", {"action": "set", "throttle": throttle, "steering": 0, "epoch": status["epoch"], "source": "manual"})
-            p = st.pose()
-            max_x = max(max_x, p["x"])
             vs = status.get("vehicle_status", {})
             fault_seen = bool(vs.get("valid")) and vs["control_mode"] == 0 and vs["reason"] == 6
+            if not fault_seen:
+                st.sample_keys(epoch, 1)
+            p = st.pose()
+            max_x = max(max_x, p["x"])
             time.sleep(0.06)
         # Va chạm => Agent vào đường lỗi (SAFE, BACKEND_FAULT); xe đã chạy đến sát vật cản (x in [12,13]) rồi dừng.
         assert fault_seen, "không thấy SAFE reason BACKEND_FAULT sau khi lái vào vật cản"
@@ -190,12 +215,16 @@ def test_collision_goes_through_fault_path_and_does_not_rearm(d):
         time.sleep(1.0)
         after = st.pose()
         assert after["v"] == 0.0 and abs(after["x"] - max_x) < 0.15, (after, max_x)
+        mapped = map_pose()
+        assert abs(mapped["x"] - after["x"]) < 0.001 and mapped["v"] == 0, mapped
         # Không tự mở khóa: setpoint với epoch hiện hành vẫn bị từ chối vì chưa UNSTOP có chủ đích.
         status = st.status()
         code, _ = st.api("/api/drive", {"action": "set", "throttle": 60, "steering": 0, "epoch": status["epoch"], "source": "manual"})
         assert code == 409 and status["op"] == "stopped", (code, status)
         time.sleep(0.6)
         assert st.pose()["v"] == 0.0
+        assert map_pose() == mapped
+        print(f"aggregate map: static collision, SAFE/BACKEND_FAULT, stationary actual pose {mapped}")
     finally:
         st.close()
 

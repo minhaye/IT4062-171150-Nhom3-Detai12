@@ -2,6 +2,8 @@
 
 **Căn cứ:** `docs/DEV2_FINAL_01.md` (trên `origin/main`). **Nhánh làm việc:** `feature/dev2-physics-visualizer` (PR #26), baseline `727b52a`.
 **Trạng thái:** kế hoạch kỹ thuật + nhật ký thực hiện; không phải chấp thuận đổi hợp đồng chung.
+**Ghi chú INTEGRATION-02:** các mục phím, lease, map và runbook A/B dưới đây phản ánh kế hoạch cũ.
+Xem [runbook của bản ứng viên](INTEGRATION02_DEMO.md) và [các quyết định đang chờ duyệt](INTEGRATION02_DECISIONS.md).
 **Ràng buộc:** không sửa `src/server/`, `src/common/`, `include/vctl/`, wire VCTL v0.4. Không commit/push/merge khi chưa được owner cho phép.
 
 ## 1. Thứ tự thực hiện

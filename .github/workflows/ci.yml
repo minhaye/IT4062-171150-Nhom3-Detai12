@@ -21,7 +21,10 @@ jobs:
       - name: Install C++ dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++ make python3 libssl-dev
+          sudo apt-get install -y g++ make python3 libssl-dev iproute2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - name: API declaration check
         run: make CXXFLAGS='-std=c++17 -Wall -Wextra -Wpedantic -Werror -O0 -g' check-toolchain api-check
       - name: Build with warnings as errors
@@ -29,7 +32,9 @@ jobs:
       - name: Stable unit and TCP regression tests
         run: |
           mkdir -p /tmp/opencode
-          make CXXFLAGS='-std=c++17 -Wall -Wextra -Wpedantic -Werror -O0 -g' test
+          make -j2 CXXFLAGS='-std=c++17 -Wall -Wextra -Wpedantic -Werror -O0 -g' test
+      - name: Required dashboard and fleet map JS regression
+        run: make test-dashboard-js
       - name: Note on exploratory checks
         run: echo 'Scheduling-sensitive backpressure stress test is NOT a required CI gate.'
 
@@ -45,3 +50,14 @@ jobs:
           sudo apt-get install -y g++ make python3 libssl-dev
       - name: Run observational TCP stress test
         run: make test-routing-backpressure
+
+  spatial-sixteen:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ make python3 libssl-dev iproute2
+          make -j2 CXXFLAGS='-std=c++17 -Wall -Wextra -Wpedantic -Werror -O0 -g' qualify-spatial-sixteen

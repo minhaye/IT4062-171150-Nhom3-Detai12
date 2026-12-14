@@ -2,6 +2,7 @@
 .DEFAULT_GOAL := help
 
 CXX ?= g++
+NODE ?= node
 CPPFLAGS ?= -Iinclude
 CXXFLAGS ?= -std=c++17 -Wall -Wextra -Wpedantic -O2 -g
 LDFLAGS ?=
@@ -35,6 +36,8 @@ CONTROLLER_TEST_BINS := build/tests/test_controller
 .PHONY: test-b02
 .PHONY: test-backend-compatibility
 .PHONY: test-hw01-async
+.PHONY: test-spatial-backend test-spatial-real test-dashboard-js test-fleet-map
+.PHONY: test-production-endpoints qualify-spatial-sixteen
 
 help:
 	@printf '%s\n' 'IT4062 Topic 12 - M1/M2 core and M3 routing prototype' \
@@ -69,6 +72,8 @@ help:
 	  'make test-routing-backpressure Run slow-client/TX backpressure TCP tests' \
 	  'make demo-mocks    Print 5-step, no-hardware Server demo' \
 	  'make test           Run all implemented tests' \
+	  'make test-dashboard-js Run required CI browser logic tests (Node.js; fake DOM/fetch)' \
+	  'make qualify-spatial-sixteen Run separate 16-pair production spatial/map qualification' \
 	  'make api-check      Compile shared header declarations only' \
 	  'make clean          Remove build/ outputs'
 
@@ -92,6 +97,7 @@ all: controller $(CONTROLLER_TEST_BINS) build/tests/test_web_drive
 all: build/tests/test_b02_boundaries build/tests/test_b02_conformance
 all: build/tests/test_backend_compatibility
 all: build/tests/test_hw01_async
+all: build/tests/test_spatial_backend
 
 controller: build/bin/vctl-controller
 
@@ -151,6 +157,34 @@ build/tests/test_web_visualizer: tests/test_web_visualizer.cpp $(VIS_SOURCES) $(
 
 test-web-visualizer: build/tests/test_web_visualizer
 	@./build/tests/test_web_visualizer
+
+build/tests/test_spatial_backend: tests/test_spatial_backend.cpp src/backends/spatial_backend.hpp \
+		src/backends/physics_2d_model.cpp src/backends/physics_2d_model.hpp src/backends/simulation_bridge.hpp \
+		$(SIMULATED_BACKEND) src/backends/simulated_backend.hpp src/backends/vehicle_hardware_interface.hpp
+	@mkdir -p build/tests
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_spatial_backend.cpp src/backends/physics_2d_model.cpp $(SIMULATED_BACKEND) -o $@ $(LDLIBS)
+
+test-spatial-backend: build/tests/test_spatial_backend
+	@./build/tests/test_spatial_backend
+
+test-spatial-real: server vehicle controller
+	@timeout 45s python3 tests/test_spatial_real.py build/bin/vctl-server build/bin/vctl-vehicle-agent build/bin/vctl-controller
+
+test-fleet-map:
+	@timeout 15s python3 tests/test_fleet_map.py
+
+test-dashboard-js:
+	@timeout 30s $(NODE) tests/test_dashboard_logic.js
+	@timeout 15s $(NODE) tests/test_map_logic.js
+
+# Serialize the production scenarios within this recipe; all listeners use per-fixture ports.
+test-production-endpoints: server vehicle controller
+	@set -e; for scenario in logical headless keys three; do \
+	  timeout 45s python3 tests/test_production_integration.py "$$scenario"; \
+	done
+
+qualify-spatial-sixteen: server vehicle controller
+	@timeout 60s python3 tests/test_production_integration.py sixteen
 
 # Real Agent process with VCTL_VISUALIZER_PORT: HTTP/SSE reachable, no Server/Controller needed.
 test-vehicle-visualizer: vehicle
@@ -376,6 +410,7 @@ test: test-physics-2d test-simulation-bridge test-web-visualizer test-vehicle-vi
 test: test-b02
 test: test-backend-compatibility
 test: test-hw01-async
+test: test-spatial-backend test-spatial-real test-fleet-map test-production-endpoints
 
 clean:
 	@rm -rf build/

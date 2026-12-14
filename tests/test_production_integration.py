@@ -3,7 +3,7 @@
 
 HTTP/SSE are the operator and read-only observer, respectively. No mock VCTL
 peer, desktop/browser, LAN, or hardware is involved. Run from the repo root:
-  python3 tests/test_production_integration.py logical|headless|three|sixteen
+  python3 tests/test_production_integration.py logical|headless|keys|three|sixteen
 """
 import contextlib
 import http.client
@@ -42,10 +42,11 @@ def reserve_ports(count):
 
 
 class Fleet:
-    def __init__(self, directory, count, backend, viewer):
+    def __init__(self, directory, count, backend, viewer, fleet_world=False):
         ports = iter(reserve_ports(1 + 2 * count))
         self.port = next(ports)
         self.token = secrets.token_urlsafe(24)
+        self.fleet_world = fleet_world
         self.children = []
         self.pairs = [Pair(self, i, next(ports), next(ports) if viewer else None, backend)
                       for i in range(count)]
@@ -133,6 +134,8 @@ class Pair:
         env = {"VCTL_PSK_HEX": self.keys[1]}
         if self.backend == "spatial":
             env.update(VCTL_OPEN_ARENA="1", VCTL_SPAWN_INDEX=str(self.i))
+            if self.fleet.fleet_world:
+                env["VCTL_FLEET_WORLD"] = "1"
         if self.visualizer is not None:
             env["VCTL_VISUALIZER_PORT"] = str(self.visualizer)
         self.agent = self.fleet.spawn("vctl-vehicle-agent", [
@@ -175,11 +178,11 @@ class Pair:
             return s if (s.get("conn"), s.get("peer")) == ("authenticated", "online") else None
         return wait(probe, f"authenticated/online pair {self.i}", 8)
 
-    def arm(self):
+    def arm(self, action="unstop"):
         status = self.ready()
         assert status["op"] == "stopped" and not status["stop_pending"], status
         before = time.monotonic()
-        code, _ = self.request("unstop", epoch=status["epoch"])
+        code, _ = self.request(action, epoch=status["epoch"])
         assert code == 202, (self.i, code)
         armed = wait(lambda: (s := self.status()).get("op") == "armed_wait_input" and s,
                      f"arm result pair {self.i}")
@@ -189,6 +192,38 @@ class Pair:
     def setting(self, epoch, throttle, source="manual"):
         code, result = self.request("set", throttle=throttle, steering=0, epoch=epoch, source=source)
         assert code == 200, (self.i, code, result)
+
+    def ticket(self, epoch):
+        code, result = self.request("keys-ticket1", epoch=epoch)
+        assert code == 200, (self.i, code, result)
+        return result["ticket"]
+
+    def sample(self, epoch, mask, action="keys1"):
+        code, result = self.request(action, epoch=epoch, ticket=self.ticket(epoch), mask=mask)
+        assert code == 200, (self.i, code, result)
+
+    def buffered_old_keys(self, epoch):
+        # Place the complete authenticated HTTP request in the socket while
+        # the receiver is suspended, then let its ticket expire before dispatch.
+        ticket = self.ticket(epoch)
+        conn = http.client.HTTPConnection(LOOPBACK, self.drive, timeout=1.5)
+        conn.connect()
+        self.controller.send_signal(signal.SIGSTOP)
+        try:
+            proc_status = Path(f"/proc/{self.controller.pid}/status")
+            wait(lambda: any(line.startswith("State:\tT") for line in proc_status.read_text().splitlines()),
+                 "Controller stopped before buffered HTTP request", 1)
+            conn.request("POST", "/api/drive",
+                         json.dumps(dict(action="keys1", epoch=epoch, ticket=ticket, mask=1)),
+                         {"X-VCTL-Token": self.fleet.token, "Content-Type": "application/json"})
+            time.sleep(0.165)
+        finally:
+            self.controller.send_signal(signal.SIGCONT)
+        try:
+            response = conn.getresponse()
+            assert response.status == 409 and json.loads(response.read())["error"] == "stale_keys"
+        finally:
+            conn.close()
 
     def controlled(self):
         status = self.status()
@@ -240,21 +275,88 @@ class Pair:
         return b
 
 
-def drive_fleet(fleet, duration):
+class Aggregate:
+    def __init__(self, directory, pairs, world="fleet"):
+        self.port = reserve_ports(1)[0]
+        self.roster = Path(directory) / "map-roster.tsv"
+        self.ids = {f"v{p.i}" for p in pairs}
+        self.roster.write_text("map-roster-v1\n" + "".join(
+            f"v{p.i}\t{p.visualizer}\t{p.i}\n" for p in pairs))
+        self.world = world
+        self.process = None
+
+    def start(self):
+        self.process = subprocess.Popen([sys.executable, "scripts/dev/vctl-map.py", "--port", str(self.port),
+                                         "--roster", self.roster, "--world", self.world],
+                                        stdout=subprocess.DEVNULL)
+
+    def request(self, method="GET", path="/poses", headers=None):
+        conn = http.client.HTTPConnection(LOOPBACK, self.port, timeout=0.5)
+        try:
+            conn.request(method, path, headers=headers or {})
+            response = conn.getresponse()
+            return response.status, response.read()
+        finally:
+            conn.close()
+
+    def fresh(self):
+        def probe():
+            assert self.process.poll() is None, "map exited"
+            try:
+                status, body = self.request()
+                assert status == 200
+            except OSError:
+                return None
+            snapshot = json.loads(body)
+            assert set(snapshot["vehicles"]) == self.ids and len(snapshot["obstacles"]) == 2
+            if all(v["state"] == "fresh" for v in snapshot["vehicles"].values()):
+                return snapshot["vehicles"]
+            return None
+        return wait(probe, "fresh map pose for every configured Vehicle ID")
+
+    def stop(self):
+        if self.process is None:
+            return
+        self.process.terminate()
+        try:
+            self.process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait(timeout=2)
+        with socket.socket() as check:
+            check.settimeout(0.2)
+            assert check.connect_ex((LOOPBACK, self.port)) != 0
+
+
+def drive_fleet(fleet, duration, aggregate=None):
     pairs = fleet.pairs
     origin = [pair.pose() for pair in pairs] if pairs[0].visualizer else None
-    arms = [p.arm() for p in pairs]
+    arms = [p.arm("arm-keys1" if duration > 2 else "unstop") for p in pairs]
+    if duration > 2:
+        for pair, (epoch, _) in zip(pairs, arms):
+            pair.sample(epoch, 0)
     ticks = 0
     start = time.monotonic()
     while time.monotonic() - start < duration:
         for pair, (epoch, _) in zip(pairs, arms):
-            pair.setting(epoch, 30 + 3 * pair.i + ticks % 2)
+            if duration > 2:
+                pair.sample(epoch, 1)
+            else:
+                pair.setting(epoch, 30 + 3 * pair.i + ticks % 2)
         ticks += 1
+        if aggregate and ticks % 15 == 0:
+            assert all(v["pose"]["v"] > 0 for v in aggregate.fresh().values())
         time.sleep(0.085)
     elapsed = time.monotonic() - start
     accepted = [p.controlled() for p in pairs]
     assert all(accepted), accepted
-    assert all(t["applied_throttle"] in (30 + 3 * i, 31 + 3 * i) for i, t in enumerate(accepted)), accepted
+    assert all(t["applied_throttle"] == 40 if duration > 2 else
+               t["applied_throttle"] in (30 + 3 * i, 31 + 3 * i) for i, t in enumerate(accepted)), accepted
+    if aggregate:
+        mapped = aggregate.fresh()
+        assert all(mapped[f"v{i}"]["pose"]["x"] > start["x"] + 0.1 and mapped[f"v{i}"]["pose"]["v"] > 0
+                   for i, start in enumerate(origin))
+        print(f"aggregate moving by Vehicle ID: {', '.join(mapped)}", flush=True)
     for pair, tele in zip(pairs, accepted):
         if origin:
             pose = pair.pose()
@@ -272,7 +374,88 @@ def drive_fleet(fleet, duration):
     return arms
 
 
-def three_fault_paths(fleet):
+def held_keys(fleet, baseline=False):
+    pair = fleet.pairs[0]
+    origin = pair.pose()
+    epoch, _ = pair.arm("unstop" if baseline else "arm-keys1")
+    if baseline:
+        pair.setting(epoch, 40)
+    else:
+        assert pair.request("keys1", epoch=epoch, ticket=pair.ticket(epoch), mask=1)[0] == 409
+        ticket = pair.ticket(epoch)
+        assert pair.request("auto1", epoch=epoch, ticket=ticket, mask=0)[0] == 409
+        assert pair.request("keys1", epoch=epoch, ticket=ticket, mask=8)[0] == 400
+        assert pair.request("keys1", epoch=epoch, ticket=ticket, mask=0)[0] == 200
+        assert pair.request("keys1", epoch=epoch, ticket=ticket, mask=1)[0] == 409
+        superseded = pair.ticket(epoch)
+        delayed = pair.ticket(epoch)
+        assert pair.request("keys1", epoch=epoch, ticket=superseded, mask=1)[0] == 409
+        time.sleep(0.165)
+        assert pair.request("keys1", epoch=epoch, ticket=delayed, mask=1)[0] == 409
+        pair.buffered_old_keys(epoch)
+        assert pair.status()["op"] == "armed_wait_input"
+        assert pair.pose()["v"] == 0
+        print("ticket replay: wrong source, duplicate, superseded, delayed arrival and delayed dispatch rejected")
+    start = time.monotonic()
+    while time.monotonic() - start < 3.4:
+        if baseline:
+            code, result = pair.request("renew", epoch=epoch, throttle=40, steering=0, source="manual")
+            assert code == 200, (round(time.monotonic() - start, 3), code, result, pair.status())
+        else:
+            pair.sample(epoch, 1)
+        time.sleep(0.065)
+    drive = pair.controlled()
+    pose = pair.pose()
+    assert drive["applied_throttle"] == 40 and drive["applied_steering"] == 0 and pose["x"] > origin["x"] + 0.1
+    print(f"held 3.4s: actual applied {drive}, pose moved from {origin['x']} to {pose['x']}", flush=True)
+    if baseline:
+        return
+    assert pair.request("renew", epoch=epoch, throttle=40, steering=0, source="manual")[0] == 409
+    for mask, axes in [(3, (40, 35)), (7, (40, 0)), (5, (40, -35)), (4, (0, -35)), (0, (0, 0))]:
+        pair.sample(epoch, mask)
+        state = pair.status()
+        assert (state["throttle"], state["steering"]) == axes and state["op"] == "publishing"
+    assert pair.pose()["v"] > 0, "release must coast"
+    start = time.monotonic()
+    while time.monotonic() - start < 1.75:
+        pair.sample(epoch, 0)
+        time.sleep(0.065)
+    assert pair.status()["op"] == "publishing"
+    pair.safe(4)
+    pair.stationary()
+    assert 1.85 < time.monotonic() - start < 2.7
+    assert pair.request("keys1", epoch=epoch, ticket=1, mask=1)[0] == 409
+    print("release: zero throttle retained right steering, then neutral/coast and quiet idle despite all-up samples")
+
+    epoch, _ = pair.arm("arm-keys1")
+    pair.sample(epoch, 0)
+    pair.sample(epoch, 1)
+    assert wait(pair.controlled, "initial held sample")
+    start = time.monotonic()
+    pair.safe(4)
+    assert time.monotonic() - start < 0.65
+    pair.stationary()
+    print("loss of key samples: receiver lease stopped and authoritative pose stationary")
+
+    epoch, _ = pair.arm("arm-auto1")
+    start = time.monotonic()
+    while time.monotonic() - start < 1.75:
+        pair.sample(epoch, int((time.monotonic() - start) * 2) % 4, "auto1")
+        assert pair.status()["source"] == "auto"
+        time.sleep(0.065)
+    code = 200
+    while code == 200 and time.monotonic() - start < 2.7:
+        code, payload = pair.request("keys-ticket1", epoch=epoch)
+        if code == 200:
+            code, _ = pair.request("auto1", epoch=epoch, ticket=payload["ticket"], mask=0)
+        time.sleep(0.05)
+    assert code == 409 and 1.8 < time.monotonic() - start < 2.7
+    pair.safe(4)
+    pair.stationary()
+    print("explicit AUTO arm: finite expiry during a continuous stream of current generated targets")
+
+
+def three_fault_paths(fleet, aggregate):
     a, b, c = fleet.pairs
     epochs = [p.arm()[0] for p in (a, b, c)]
     sockets = []
@@ -289,6 +472,12 @@ def three_fault_paths(fleet):
             c.setting(epochs[2], 55)
             time.sleep(0.075)
         assert all(p.controlled() and p.pose()["v"] > 0 for p in (a, b, c))
+        aggregate.stop()
+        for p, epoch in zip((a, b, c), epochs):
+            p.setting(epoch, 40, source="auto" if p is b else "manual")
+        assert all(p.controlled() and p.pose()["v"] > 0 for p in (a, b, c))
+        aggregate.start()
+        assert all(v["pose"]["v"] > 0 for v in aggregate.fresh().values())
         start = time.monotonic()
         a.controller.send_signal(signal.SIGSTOP)
         try:
@@ -333,6 +522,8 @@ def three_fault_paths(fleet):
     a.agent.wait(timeout=2)
     offline = wait(lambda: (s := a.status()).get("peer") == "offline" and s, "Agent loss")
     assert not offline["telemetry"]["valid"] and not offline["vehicle_status"]["valid"], offline
+    wait(lambda: json.loads(aggregate.request()[1])["vehicles"]["v0"]["state"] == "stale",
+         "map expires missing Agent")
     a.start_agent()
     assert a.ready()["op"] == "stopped"
     assert a.stationary()["v"] == 0
@@ -341,19 +532,36 @@ def three_fault_paths(fleet):
     assert wait(a.controlled, "fresh acceptance after Agent replacement")
     assert a.request("stop")[0] == 200
     a.safe(4)
+    wait(lambda: aggregate.fresh()["v0"]["pose"]["v"] == 0, "map observes replacement stationary after STOP")
     print("Agent replacement cleared feedback; fresh deliberate arm and input accepted", flush=True)
 
 
 def run(scenario):
-    count = {"logical": 1, "headless": 1, "three": 3, "sixteen": 16}[scenario]
+    count = {"logical": 1, "headless": 1, "keys": 1, "baseline-keys": 1, "three": 3, "sixteen": 16}[scenario]
     backend = "simulated" if scenario == "logical" else "spatial"
     with tempfile.TemporaryDirectory(prefix="vctl-integration-") as directory:
-        fleet = Fleet(directory, count, backend, scenario in ("three", "sixteen"))
+        mapped = scenario in ("three", "sixteen")
+        fleet = Fleet(directory, count, backend, mapped or scenario.endswith("keys"), fleet_world=mapped)
+        aggregate = Aggregate(directory, fleet.pairs) if mapped else None
         try:
             fleet.start()
             fleet.sample_resources()
-            duration = 6 if scenario == "sixteen" else 0.65
-            arms = drive_fleet(fleet, duration)
+            if scenario.endswith("keys"):
+                held_keys(fleet, baseline=scenario == "baseline-keys")
+                return
+            if aggregate:
+                aggregate.start()
+                observed = aggregate.fresh()
+                assert len({(v["pose"]["x"], v["pose"]["y"]) for v in observed.values()}) == count
+                for i in range(count):
+                    pose = observed[f"v{i}"]["pose"]
+                    assert (pose["x"], pose["y"], pose["v"]) == (48 + (i % 4) * 8, 33 + (i // 4) * 8, 0)
+                assert aggregate.request("POST", "/api/drive")[0] == 405
+                assert aggregate.request(headers={"Origin": "http://invalid.local"})[0] == 403
+                assert aggregate.request(path="/")[0] == 200
+                assert aggregate.request(path="/map.js")[0] == 200
+            duration = 10 if scenario == "sixteen" else 0.65
+            arms = drive_fleet(fleet, duration, aggregate)
             # Same parallel independent STOP actions as the dashboard's STOP_ALL.
             from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(max_workers=count) as workers:
@@ -367,10 +575,19 @@ def run(scenario):
                     assert float(pose["v"]) == 0 and int(pose["reason"]) == 4, pose
                     print(f"SAFE without an HTTP observer: {pose}", flush=True)
                 assert pair.request("set", throttle=99, steering=0, source="manual", epoch=epoch)[0] == 409
+            if aggregate:
+                poses = aggregate.fresh()
+                time.sleep(0.2)
+                assert all(v["pose"]["v"] == 0 for v in poses.values())
+                assert all(v["pose"] == poses[k]["pose"] for k, v in aggregate.fresh().items())
             if scenario == "three":
-                three_fault_paths(fleet)
+                three_fault_paths(fleet, aggregate)
         finally:
-            fleet.close()
+            try:
+                if aggregate:
+                    aggregate.stop()
+            finally:
+                fleet.close()
     print(f"PASS {scenario}: {count} actual {backend} pairs on loopback", flush=True)
 
 
