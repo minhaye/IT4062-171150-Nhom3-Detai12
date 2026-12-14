@@ -19,6 +19,7 @@
 #include <initializer_list>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -61,7 +62,8 @@ public:
             body_offset_ = end + 4;
             head_done_ = true;
         }
-        if (buffer_.size() - body_offset_ >= content_length_) {
+        if (buffer_.size() - body_offset_ > content_length_) return fail(400);
+        if (buffer_.size() - body_offset_ == content_length_) {
             request_.body = buffer_.substr(body_offset_, content_length_);
             state_ = State::Complete;
         }
@@ -85,6 +87,9 @@ private:
     }
 
     static bool valid_token_char(unsigned char c) { return c >= 0x21 && c <= 0x7e; }
+    static bool header_name_char(unsigned char c) {
+        return std::isalnum(c) || std::string_view("!#$%&'*+-.^_`|~").find(c) != std::string_view::npos;
+    }
 
     // head = request line + header lines, mỗi dòng kết thúc "\r\n".
     bool parse_head(const std::string& head) {
@@ -115,6 +120,12 @@ private:
             if (header.empty()) break;
             const std::size_t colon = header.find(':');
             if (colon == std::string::npos || colon == 0) { fail(400); return false; }
+            if (!std::all_of(header.begin(), header.begin() + colon, header_name_char) ||
+                !std::all_of(header.begin() + colon + 1, header.end(),
+                             [](unsigned char c) { return c == '\t' || (c >= 0x20 && c != 0x7f); })) {
+                fail(400);
+                return false;
+            }
             const std::string name = lower(header.substr(0, colon));
             std::string value = header.substr(colon + 1);
             const std::size_t first = value.find_first_not_of(" \t");
@@ -373,6 +384,7 @@ public:
 
 private:
     HttpResponse route(const HttpRequest& req, bool has_origin) const {
+        if (req.method != "POST" && !req.body.empty()) return error_response(400, "unexpected_body");
         if (req.path == "/" || req.path == "/index.html") {
             if (req.method != "GET") return error_response(405, "method_not_allowed");
             HttpResponse r;
@@ -409,7 +421,7 @@ private:
             return r;
         }
         if (req.method != "POST") return error_response(405, "method_not_allowed");
-        if (req.content_type.rfind("application/json", 0) != 0)
+        if (req.content_type != "application/json" && req.content_type != "application/json; charset=utf-8")
             return error_response(415, "content_type_must_be_json");
 
         detail::JsonObject obj;
@@ -428,7 +440,7 @@ private:
             CmdUnstop c;
             c.epoch = static_cast<std::uint32_t>(epoch);
             cmd = c;
-        } else if (action->text == "set") {
+        } else if (action->text == "set" || action->text == "renew") {
             long long throttle = 0, steering = 0;
             if (!detail::only_keys(obj, {"action", "throttle", "steering", "epoch", "source"}))
                 return error_response(400, "bad_schema");
@@ -444,6 +456,7 @@ private:
             c.steering = static_cast<int>(steering);
             c.epoch = static_cast<std::uint32_t>(epoch);
             c.source = source->text == "auto" ? InputSource::Auto : InputSource::Manual;
+            c.renewal = action->text == "renew";
             cmd = c;
         } else {
             return error_response(400, "unknown_action");

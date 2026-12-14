@@ -49,7 +49,9 @@ public:
 
     // Cập nhật snapshot mới nhất. Khóa mutex rất ngắn, không I/O, không chặn xe.
     // safety_status: 0 = SAFE, 1 = ARMED, 2 = CONTROLLED.
-    void update_state(const VehicleStateSnapshot& snapshot, std::uint8_t safety_status) noexcept;
+    void update_state(const VehicleStateSnapshot& snapshot, std::uint8_t safety_status,
+                      std::chrono::steady_clock::time_point source_time = std::chrono::steady_clock::now(),
+                      std::uint64_t source_sequence = 0) noexcept;
 
     // Đặt danh sách chướng ngại vật phục vụ cho GET /obstacles (gọi trước hoặc sau start()).
     void set_obstacles(const std::vector<Obstacle>& obstacles);
@@ -71,6 +73,7 @@ private:
         std::uint8_t safety_status = 0;
         bool valid = false;                                  // false cho đến lần update_state đầu tiên
         std::chrono::steady_clock::time_point updated{};     // để SSE báo tuổi của dữ liệu
+        std::uint64_t source_sequence = 0;
     };
 
     // Mỗi client có luồng riêng được THEO DÕI (không detach): stop() shutdown socket rồi join, nên không có luồng

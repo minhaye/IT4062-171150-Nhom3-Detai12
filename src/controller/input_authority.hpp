@@ -8,9 +8,8 @@
 //              kết quả UNSTOP, xe offline/online, mất kết nối, Publishing -> Stopped). Lệnh `set` khác 0 và
 //              `unstop` từ HTTP phải mang đúng epoch hiện tại, nên: phím đang giữ khi arm, kết quả arm đến
 //              muộn, UNSTOP đến sau STOP đều bị từ chối (stale_epoch).
-//   * lease  — hạn hữu hạn (đo bằng đồng hồ monotonic) của setpoint khác 0 do web đặt. Hết hạn thì
-//              Controller tự đưa về trung tính; không cần trình duyệt còn sống để dừng.
-//   * source — manual / auto: nguồn khác chỉ giành được quyền khi setpoint đang trung tính hoặc lease hết hạn.
+//   * lease  — hạn hữu hạn (đo bằng đồng hồ monotonic) của setpoint khác 0 do web đặt.
+//   * source — manual / auto: không được thay nguồn khi nguồn cũ vẫn giữ quyền.
 //
 // Lớp này KHÔNG tự arm và KHÔNG tạo UNSTOP: arm luôn là một lệnh `unstop` do người dùng bấm.
 
@@ -31,21 +30,22 @@ public:
     static constexpr std::uint32_t MIN_LEASE_MS = 100;
     static constexpr std::uint32_t MAX_LEASE_MS = 1000;
 
-    explicit InputAuthority(std::uint32_t lease_ms = DEFAULT_LEASE_MS) noexcept
-        : lease_(std::chrono::milliseconds(lease_ms)) {}
+    explicit InputAuthority(std::uint32_t lease_ms = DEFAULT_LEASE_MS, std::uint32_t initial_epoch = 1) noexcept
+        : lease_(std::chrono::milliseconds(lease_ms)), epoch_(initial_epoch) {}
 
     enum class Admit { Accepted, StaleEpoch, SourceBusy };
 
     std::uint32_t epoch() const noexcept { return epoch_; }
     std::uint32_t lease_ms() const noexcept { return static_cast<std::uint32_t>(lease_.count()); }
     // Chỉ có nghĩa khi active(): nguồn đang giữ setpoint web khác 0.
-    InputSource source() const noexcept { return source_; }
+    InputSource source() const noexcept { return source_.value_or(InputSource::Manual); }
     bool active() const noexcept { return active_; }
 
     // Thu hồi mọi quyền: tăng epoch (không bao giờ về 0 để 0 luôn là "chưa biết") và xóa setpoint web.
     void revoke() noexcept {
         epoch_ = epoch_ == 0xFFFFFFFFu ? 1u : epoch_ + 1u;
         active_ = false;
+        source_.reset();
     }
 
     // Quan sát state machine sau mỗi bước làm đổi trạng thái. Mọi chuyển trạng thái đều thu hồi quyền,
@@ -65,19 +65,13 @@ public:
         peer_ = peer;
     }
 
-    // Quyết định cho một `set` từ web. Trung tính (0,0) luôn được nhận: đó là hướng an toàn và là cách
-    // nhả quyền. Khác 0 phải đúng epoch và không giành quyền của nguồn khác còn hiệu lực.
+    // A stale release cannot take over a new authority or refresh its idle timer.
     Admit admit_set(InputSource source, std::uint32_t request_epoch, bool neutral,
                     Clock::time_point now) noexcept {
-        if (neutral) {
-            (void)source;
-            active_ = false;   // trung tính thật sự được áp vào state machine, nên không còn setpoint web nào
-            return Admit::Accepted;
-        }
-        if (request_epoch != epoch_) return Admit::StaleEpoch;
-        if (active_ && source_ != source && !expired(now)) return Admit::SourceBusy;
-        active_ = true;
-        source_ = source;
+        if (request_epoch != epoch_ || lease_expired(now)) return Admit::StaleEpoch;
+        if (source_ && *source_ != source) return Admit::SourceBusy;
+        active_ = !neutral;
+        if (active_) source_ = source;
         deadline_ = now + lease_;
         return Admit::Accepted;
     }
@@ -96,16 +90,13 @@ public:
             std::chrono::duration_cast<std::chrono::milliseconds>(deadline_ - now).count());
     }
 
-    // Sau khi Controller đã đưa setpoint về trung tính (hết lease) hoặc stdin ghi đè.
-    void clear_active() noexcept { active_ = false; }
-
 private:
     bool expired(Clock::time_point now) const noexcept { return now >= deadline_; }
 
     std::chrono::milliseconds lease_;
-    std::uint32_t epoch_ = 1;
+    std::uint32_t epoch_;
     bool active_ = false;
-    InputSource source_ = InputSource::Manual;
+    std::optional<InputSource> source_;
     Clock::time_point deadline_{};
 
     bool seen_ = false;

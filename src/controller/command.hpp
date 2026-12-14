@@ -31,6 +31,7 @@ struct CmdSet {
     int steering = 0;  // Lái trong khoảng: -100..100
     std::optional<std::uint32_t> epoch;     // chỉ Web Drive điền (xem input_authority.hpp)
     InputSource source = InputSource::Manual;
+    bool renewal = false;                // Web heartbeat; cannot refresh operator idle.
 };
 
 // ParseError được trả về khi người dùng nhập có nội dung nhưng sai cú pháp/tham số.

@@ -74,6 +74,9 @@ static void test_accepted_setpoint_is_the_applied_motion() {
     Rig r; r.boot();
     const double x0 = r.backend.pose().state.x;
     r.command(1, 50, 0);
+    r.tick(0);
+    CHECK(r.backend.pose().state.applied_throttle == 50);
+    CHECK(r.backend.pose().state.x == x0);
     r.run(20);
     const auto snap = r.backend.snapshot();
     const auto pose = r.backend.pose();
@@ -119,6 +122,10 @@ static void test_stale_work_cleared_on_safe_no_stale_replay() {
     // Lệnh mới sau SAFE được chấp nhận bình thường và là lệnh DUY NHẤT.
     r.command(3, 30, 0, 2);
     r.run(10);
+    const auto moving = r.backend.pose();
+    r.backend.request_safe(SafeRequest{r.next_fence - 1, SafeCause::Stop}, r.at());
+    CHECK(r.backend.pose().state.velocity == moving.state.velocity && moving.state.velocity > 0.0);
+    CHECK(!r.backend.snapshot().safe_pending);
     CHECK(r.count<Accepted>() == 1 && r.backend.snapshot().active_control->sequence == 3);
 }
 
@@ -140,20 +147,35 @@ static void test_collision_goes_through_backend_fault_and_latches() {
     CHECK(same_pose(r.backend.pose(), pose) && r.count<Accepted>() == 1);
     CHECK(r.backend.pose().state.collision_fault);
     CHECK(r.backend.submit_control(Command{3, 50, 0, 1}, r.at()) == SubmitResult::Faulted);
-    // Agent phản ứng bằng SAFE fence MỚI (BackendFault): chỉ lúc đó va chạm chốt mới được xóa, pose về điểm xuất phát.
+    // Phục hồi về trạng thái trung tính tại vị trí cuối hợp lệ, không đổi pose.
     const int fences = r.count<SafeApplied>();
     r.safe(SafeCause::BackendFault);
     CHECK(r.backend.pose().state.velocity == 0.0);              // đứng yên ngay cả trước khi fence được xác nhận
-    CHECK(r.backend.pose().state.x == 3.0 && r.backend.pose().state.y == 7.5 && !r.backend.pose().state.collision_fault);
+    CHECK(same_pose(r.backend.pose(), pose) && !r.backend.pose().state.collision_fault);
     r.run(10);
     CHECK(r.count<SafeApplied>() == fences + 1);
     CHECK(r.backend.snapshot().ready && !r.backend.snapshot().faulted);
     CHECK(r.backend.snapshot().throttle == 0 && !r.backend.snapshot().active_control);   // không tự thả công việc cũ
     CHECK(r.backend.pose().state.velocity == 0.0 && r.count<Accepted>() == 1);
     // Sau fence mới có thể lái lại bình thường.
-    r.command(4, 40, 0, 2);
+    r.command(4, -40, 0, 2);
     r.run(10);
-    CHECK(r.count<Accepted>() == 2 && r.backend.pose().state.x > 3.0);
+    CHECK(r.count<Accepted>() == 2 && r.backend.pose().state.x < pose.state.x);
+}
+
+static void test_collision_precedes_new_acceptance() {
+    vctl::backends::SimulationScenario scenario;
+    const vctl::backends::SimulationConfig config;
+    scenario.start_x = config.arena_width - config.vehicle_length / 2.0 - 0.002;
+    scenario.start_y = 7.5;
+    Rig r(scenario, config);
+    r.boot();
+    r.command(1, 100, 0);
+    r.tick(0);
+    r.command(2, -100, 0);
+    r.tick(50);  // The prior positive setpoint hits the wall before seq 2 can apply.
+    CHECK(r.count<Fault>() == 1 && r.count<Accepted>() == 1);
+    CHECK(!r.backend.snapshot().active_control && r.backend.pose().state.velocity == 0.0);
 }
 
 static void test_wall_collision_and_open_arena_spawn() {
@@ -210,11 +232,12 @@ int main() {
     test_safe_stops_immediately_and_pose_is_stationary_after_confirmation();
     test_stale_work_cleared_on_safe_no_stale_replay();
     test_collision_goes_through_backend_fault_and_latches();
+    test_collision_precedes_new_acceptance();
     test_wall_collision_and_open_arena_spawn();
     test_elapsed_time_is_bounded();
     test_no_observer_needed_and_pose_updates_monotonic();
     test_shutdown_is_stationary();
     if (failures) { std::fprintf(stderr, "test_spatial_backend: %d failure(s)\n", failures); return 1; }
-    std::puts("test_spatial_backend: ALL 9 TESTS PASSED (deterministic fake clock; no network/viewer/hardware)");
+    std::puts("test_spatial_backend: ALL 10 TESTS PASSED (deterministic fake clock; no network/viewer/hardware)");
     return 0;
 }

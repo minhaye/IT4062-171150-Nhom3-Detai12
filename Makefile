@@ -166,7 +166,7 @@ build/bin/vctl-demo-visualizer: src/backends/demo_visualizer.cpp src/controller/
 vehicle: build/bin/vctl-vehicle-agent
 vehicle-runtime-harness: build/tests/vehicle-runtime-harness
 
-build/bin/vctl-vehicle-agent: src/vehicle/main.cpp $(SIMULATED_BACKEND) src/backends/simulated_backend.hpp $(AGENT_RUNTIME) $(AGENT_HEADERS) $(VIS_SOURCES) $(VIS_HEADERS) $(COMMON) $(wildcard include/vctl/*.hpp)
+build/bin/vctl-vehicle-agent: src/vehicle/main.cpp $(SIMULATED_BACKEND) src/backends/simulated_backend.hpp src/backends/spatial_backend.hpp $(AGENT_RUNTIME) $(AGENT_HEADERS) $(VIS_SOURCES) $(VIS_HEADERS) $(COMMON) $(wildcard include/vctl/*.hpp)
 	@mkdir -p build/bin
 	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) src/vehicle/main.cpp $(SIMULATED_BACKEND) $(VIS_SOURCES) $(AGENT_RUNTIME) $(COMMON) -o $@ -pthread -lcrypto
 

@@ -141,8 +141,13 @@ def scenario_start_stop(n):
         try:
             check(proc.returncode == 0, f"start {n} exit 0 (got {proc.returncode}): {proc.stderr[-300:]}")
             rundir = env["VCTL_FLEET_DIR"]
-            m = re.search(r"http://127\.0\.0\.1:(\d+)/#token=([0-9a-f]{48})&n=(\d+)&vis=(\d+)&drive=(\d+)", proc.stdout)
-            check(m is not None, "dashboard URL printed with token/n/vis/drive")
+            urlfile = os.path.join(rundir, "dashboard_url.txt")
+            if proc.returncode != 0:
+                return
+            with open(urlfile) as f:
+                url = f.read().strip()
+            m = re.fullmatch(r"http://127\.0\.0\.1:(\d+)/#token=([0-9a-f]{48})&n=(\d+)&vis=(\d+)&drive=(\d+)", url)
+            check(m is not None, "private dashboard URL contains token/n/vis/drive")
             if not m:
                 return
             drive, token = int(m.group(1)), m.group(2)
@@ -176,8 +181,8 @@ def scenario_start_stop(n):
                       f"car {tag}: ids match pairs.tsv")
                 flat = " ".join(ctl["argv"] + veh["argv"])
                 check(r[2] not in flat and r[4] not in flat and token not in flat, f"car {tag}: no secret in argv")
-            check(token not in proc.stdout.replace(m.group(0), "") and not any(s in proc.stdout + proc.stderr for s in secrets),
-                  "PSKs never printed; token only inside the URL")
+            check(token not in proc.stdout + proc.stderr and not any(s in proc.stdout + proc.stderr for s in secrets),
+                  "PSKs and token never printed")
 
             st = subprocess.run(["bash", SCRIPT, "status"], env=env, capture_output=True, text=True, timeout=30)
             check(st.returncode == 0 and f"{2 * n + 1}/{2 * n + 1}" in st.stdout, "status reports all processes alive")
@@ -199,7 +204,7 @@ def scenario_start_stop(n):
 def scenario_validation():
     with tempfile.TemporaryDirectory() as tmp:
         bindir, logdir = setup(tmp)
-        for bad in ("0", "17", "-1", "abc", "1.5", ""):
+        for bad in ("0", "17", "-1", "abc", "1.5", "", "08", "18446744073709551617"):
             proc, env, _ = run(tmp, bindir, logdir, ["start", bad])
             check(proc.returncode != 0 and "N phải từ 1 đến 16" in proc.stderr, f"N={bad!r} rejected")
             check(not os.path.exists(os.path.join(env["VCTL_FLEET_DIR"], "pairs.tsv")), f"N={bad!r} created no secrets")

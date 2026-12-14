@@ -49,7 +49,8 @@ struct Output : vctl::vehicle::NetworkObserver {
 // Read-only, change-driven diagnostics at the composition root. No backend
 // callback, telemetry publisher, wire counter or second event loop lives here.
 void report_state(const Output& output, const vctl::vehicle::AgentRuntime& runtime,
-                  const vctl::backend::VehicleHardwareInterface& backend) noexcept {
+                  const vctl::backend::VehicleHardwareInterface& backend,
+                  const vctl::backend::SpatialBackend* spatial) noexcept {
     const auto& safety = runtime.application().safety();
     const auto status = safety.status();
     const auto snapshot = backend.snapshot();
@@ -59,6 +60,19 @@ void report_state(const Output& output, const vctl::vehicle::AgentRuntime& runti
                 unsigned(status.reason), int(snapshot.ready), int(snapshot.faulted), int(snapshot.applied_known),
                 int(snapshot.safe_pending), int(snapshot.throttle), int(snapshot.steering),
                 static_cast<unsigned long long>(snapshot.last_safe_request_id));
+    if (spatial) {
+        const auto pose = spatial->pose();
+        if (pose.valid) {
+            const auto source_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                pose.updated.time_since_epoch()).count();
+            output.line("Spatial pose: seq=%llu source_ms=%lld fence=%llu mode=%u reason=%u "
+                        "x=%.6f y=%.6f heading=%.6f v=%.6f\n",
+                        static_cast<unsigned long long>(pose.sequence), static_cast<long long>(source_ms),
+                        static_cast<unsigned long long>(snapshot.last_safe_request_id),
+                        unsigned(status.control_mode), unsigned(status.reason), pose.state.x, pose.state.y,
+                        pose.state.theta, pose.state.velocity);
+        }
+    }
 }
 
 // Optional read-only Visualizer port from VCTL_VISUALIZER_PORT (1..65535). Unset = disabled.
@@ -197,7 +211,7 @@ int run(int argc, char** argv) {
             s.throttle, s.steering, s.last_safe_request_id);
     };
     auto previous = state();
-    report_state(output, runtime, *view);
+    report_state(output, runtime, *view, spatial);
 
     // Optional read-only Visualizer. It only OBSERVES the pose published by the spatial backend; a failure to
     // start it, a stalled/restarted/closed client never affects the Agent, VehicleSafety, motion or the TCP session.
@@ -220,11 +234,12 @@ int run(int argc, char** argv) {
         if (stopped) runtime.request_shutdown();
         runtime.step(spatial ? 50 : 100); // 50 ms = one physics step / 20 Hz visual feed; bounded wait
         const auto current = state();
-        if (current != previous) { report_state(output, runtime, *view); previous = current; }
-        if (visualizer && spatial->pose().valid) {
+        if (current != previous) { report_state(output, runtime, *view, spatial); previous = current; }
+        if (visualizer) {
+            const auto pose = spatial->pose();
             const auto& safety = runtime.application().safety();
             const std::uint8_t code = safety.status().control_mode == 1 ? 2 : (safety.armed() ? 1 : 0);
-            visualizer->update_state(spatial->pose().state, code);   // sao chép ngắn, không I/O, không chặn Agent
+            if (pose.valid) visualizer->update_state(pose.state, code, pose.updated, pose.sequence);
         }
     }
     output.line("Vehicle shutdown: exit=%d\n", runtime.exit_code());

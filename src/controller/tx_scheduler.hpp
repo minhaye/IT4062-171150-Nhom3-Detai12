@@ -54,6 +54,31 @@ public:
     bool empty() const noexcept { return cursor_.empty() && events_.empty(); }
     bool failed() const noexcept { return failed_; }
     std::size_t queued_events() const noexcept { return events_.size(); }
+    bool stop_pending() const noexcept {
+        return (!cursor_.empty() && current_kind_ == Kind::Stop) ||
+               std::any_of(events_.begin(), events_.end(),
+                           [](const Frame& frame) { return frame.kind == Kind::Stop; });
+    }
+
+    void discard_unsent_control() noexcept {
+        if (current_kind_ == Kind::Control && !cursor_.started()) cursor_.clear();
+    }
+
+    // A fresh relevant SAFE event invalidates ordinary work and a canceled arm.
+    // If an obsolete frame is already started, retire the entire stream.
+    bool retire_ordinary() {
+        if (!cursor_.empty() && (current_kind_ == Kind::Control || current_kind_ == Kind::Unstop)) {
+            if (cursor_.started()) {
+                fail();
+                return false;
+            }
+            cursor_.clear();
+        }
+        events_.erase(std::remove_if(events_.begin(), events_.end(),
+            [](const Frame& frame) { return frame.kind == Kind::Unstop; }), events_.end());
+        select_next();
+        return true;
+    }
 
     // OFFLINE là điểm dừng cục bộ và ranh giới kết thúc TX, không phải phiên Controller mới.
     // Không bao giờ tua ngược bộ đếm sequence dùng chung.
@@ -104,6 +129,7 @@ public:
             frame.unstop_seq = unstop->command_seq;
         }
         if (std::holds_alternative<vctl::protocol::Stop>(message)) {
+            frame.kind = Kind::Stop;
             // Lệnh STOP hủy UNSTOP chưa gửi byte nào, nhưng không bao giờ hủy STOP/sự kiện trước đó.
             // UNSTOP đã gửi dở phải gửi nốt; kết quả của nó sau khi bị hủy sẽ không thể mở khóa xe.
             if (!cursor_.started() && (current_kind_ == Kind::Control ||
@@ -169,7 +195,7 @@ public:
     }
 
 private:
-    enum class Kind { Event, Control, Unstop };
+    enum class Kind { Event, Control, Unstop, Stop };
     struct Frame {
         std::vector<std::uint8_t> bytes;
         Kind kind;

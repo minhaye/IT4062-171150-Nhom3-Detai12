@@ -186,17 +186,19 @@ void test_input_authority_epoch_lease_source() {
     auth.observe(sm);                          // ArmedWaitInput -> Publishing KHÔNG thu hồi
     assert(auth.epoch() == e_armed && auth.active());
 
-    // Nguồn khác không giành được quyền khi lease còn hiệu lực; sau khi hết hạn thì được.
+    // Nguồn khác không giành được quyền; hết hạn yêu cầu thu hồi epoch.
     assert(auth.admit_set(InputSource::Auto, e_armed, false, t0 + ms(100)) == Admit::SourceBusy);
     assert(!auth.lease_expired(t0 + ms(299)) && auth.lease_expired(t0 + ms(300)));
-    assert(auth.admit_set(InputSource::Auto, e_armed, false, t0 + ms(300)) == Admit::Accepted);
-    assert(auth.source() == InputSource::Auto);
+    assert(auth.admit_set(InputSource::Auto, e_armed, false, t0 + ms(300)) == Admit::StaleEpoch);
     // Heartbeat cùng nguồn gia hạn lease.
-    assert(auth.admit_set(InputSource::Auto, e_armed, false, t0 + ms(400)) == Admit::Accepted);
-    assert(auth.deadline().value() == t0 + ms(700));
-    // Trung tính luôn được nhận (kể cả epoch cũ / nguồn khác) và nhả quyền.
-    assert(auth.admit_set(InputSource::Manual, 1, true, t0 + ms(410)) == Admit::Accepted);
+    assert(auth.admit_set(InputSource::Manual, e_armed, false, t0 + ms(200)) == Admit::Accepted);
+    assert(auth.deadline().value() == t0 + ms(500));
+    assert(auth.admit_set(InputSource::Manual, 1, true, t0 + ms(410)) == Admit::StaleEpoch);
+    assert(auth.admit_set(InputSource::Auto, e_armed, true, t0 + ms(410)) == Admit::SourceBusy);
+    assert(auth.active());
+    assert(auth.admit_set(InputSource::Manual, e_armed, true, t0 + ms(410)) == Admit::Accepted);
     assert(!auth.active() && !auth.deadline().has_value());
+    assert(auth.admit_set(InputSource::Auto, e_armed, false, t0 + ms(410)) == Admit::SourceBusy);
 
     // STOP / peer offline / idle => epoch tăng, UNSTOP và set muộn đều stale.
     const auto before_stop = auth.epoch();
@@ -210,31 +212,29 @@ void test_input_authority_epoch_lease_source() {
     assert(auth.epoch() != e_online);
 
     // epoch không bao giờ về 0 (0 = "chưa biết") kể cả khi tràn.
-    InputAuthority wrap(300);
+    InputAuthority wrap(300, UINT32_MAX);
     for (int i = 0; i < 3; ++i) wrap.revoke();
     assert(wrap.epoch() != 0);
     std::cout << "  -> InputAuthority: PASS" << std::endl;
 }
 
-void test_lease_expiry_neutralizes_without_extending_idle() {
-    std::cout << "[TEST] F03: lease expiry neutralizes without refreshing idle..." << std::endl;
+void test_automatic_input_does_not_refresh_idle() {
+    std::cout << "[TEST] F03: automatic input does not refresh operator idle..." << std::endl;
     const auto t0 = std::chrono::steady_clock::now();
     auto ms = [](int v) { return std::chrono::milliseconds(v); };
     auto sm = make_online_sm(t0);
     arm(sm, t0);
     assert(sm.handle_user_set(60, 20, t0 + ms(10)) == ControllerStateMachine::SetResult::AcceptedNewPublishing);
-    // Controller tự trung tính hóa khi lease hết hạn; đồng hồ idle vẫn tính từ lệnh hợp lệ cuối (t0+10ms).
-    sm.neutralize_setpoint();
-    assert(sm.desired_throttle() == 0 && sm.desired_steering() == 0);
+    assert(sm.handle_user_set(55, 10, t0 + ms(1900), false) ==
+           ControllerStateMachine::SetResult::AcceptedUpdatedSetpoint);
+    assert(sm.desired_throttle() == 55 && sm.desired_steering() == 10);
     assert(sm.operator_state() == OperatorState::Publishing);
     auto none = sm.check_timeouts(t0 + ms(1999));
     assert(!none.idle_stop.has_value());
     auto idle = sm.check_timeouts(t0 + ms(2010));
     assert(idle.idle_stop.has_value() && idle.idle_stop->reason == 3);   // OPERATOR_IDLE, không bị kéo dài
     assert(sm.operator_state() == OperatorState::Stopped);
-    // Khi Stopped, neutralize_setpoint không làm gì.
-    sm.neutralize_setpoint();
-    assert(sm.operator_state() == OperatorState::Stopped);
+    assert(sm.desired_throttle() == 0 && sm.desired_steering() == 0);
     std::cout << "  -> lease/idle: PASS" << std::endl;
 }
 
@@ -1698,7 +1698,7 @@ int main() {
     test_command_parser();
     test_f05_integer_boundaries();
     test_input_authority_epoch_lease_source();
-    test_lease_expiry_neutralizes_without_extending_idle();
+    test_automatic_input_does_not_refresh_idle();
     test_retire_after_vehicle_safe();
     test_c03_set_while_stopped_or_waiting();
     test_c05_unstop_negative_result();

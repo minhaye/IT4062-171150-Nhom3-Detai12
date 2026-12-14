@@ -217,13 +217,18 @@ void WebVisualizer::reap_finished_clients() noexcept {
 }
 
 void WebVisualizer::update_state(const VehicleStateSnapshot& snapshot,
-                                 std::uint8_t safety_status) noexcept {
+                                 std::uint8_t safety_status,
+                                 std::chrono::steady_clock::time_point source_time,
+                                 std::uint64_t source_sequence) noexcept {
     try {
-        std::lock_guard<std::mutex> lock(mutex_);
+        // Observation drops a snapshot on contention; it never waits on a viewer.
+        std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+        if (!lock.owns_lock()) return;
         state_.snap = snapshot;
         state_.safety_status = safety_status;
         state_.valid = true;
-        state_.updated = std::chrono::steady_clock::now();
+        state_.updated = source_time;
+        state_.source_sequence = source_sequence ? source_sequence : state_.source_sequence + 1;
         seq_.fetch_add(1, std::memory_order_release);
     } catch (...) {
         // Visualizer là phụ: không bao giờ làm hỏng vòng lặp xe.
@@ -383,7 +388,7 @@ void WebVisualizer::stream_sse(int client_fd) {
                     copy.snap.x, copy.snap.y, copy.snap.theta, copy.snap.velocity,
                     copy.snap.steering_angle, copy.snap.applied_throttle, copy.snap.applied_steering,
                     static_cast<unsigned>(copy.safety_status), copy.snap.collision_fault ? 1 : 0,
-                    age < 0 ? 0LL : age, static_cast<unsigned long long>(current_seq));
+                    age < 0 ? 0LL : age, static_cast<unsigned long long>(copy.source_sequence));
                 if (len > 0 && static_cast<std::size_t>(len) < sizeof(buffer)) {
                     if (!send_all(client_fd, buffer, static_cast<std::size_t>(len))) return;
                     last_send = std::chrono::steady_clock::now();

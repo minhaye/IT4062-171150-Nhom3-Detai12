@@ -184,36 +184,28 @@ public:
     };
 
     SetResult handle_user_set(std::int16_t throttle, std::int16_t steering,
-                              std::chrono::steady_clock::time_point now) {
+                              std::chrono::steady_clock::time_point now, bool operator_activity = true) {
         if (op_state_ == OperatorState::ArmedWaitInput) {
             desired_throttle_ = throttle;
             desired_steering_ = steering;
             op_state_ = OperatorState::Publishing;
-            last_activity_time_ = now; // Đã ghi nhận lệnh hợp lệ
+            if (operator_activity) last_activity_time_ = now;
             return SetResult::AcceptedNewPublishing;
         } else if (op_state_ == OperatorState::Publishing) {
             desired_throttle_ = throttle;
             desired_steering_ = steering;
-            last_activity_time_ = now; // Đã ghi nhận lệnh hợp lệ
+            if (operator_activity) last_activity_time_ = now;
             return SetResult::AcceptedUpdatedSetpoint;
         }
         // Từ chối nếu đang STOPPED hoặc WAITING_UNSTOP_RESULT: KHÔNG đổi trạng thái, KHÔNG làm mới đồng hồ idle
         return SetResult::RejectedNotArmed;
     }
 
-    // Đưa setpoint đang phát về trung tính MÀ KHÔNG làm mới đồng hồ idle: dùng khi lease đầu vào của
-    // Web Drive hết hạn. Đây không phải thao tác của người lái nên không được kéo dài hạn 2000 ms.
-    void neutralize_setpoint() noexcept {
-        if (op_state_ == OperatorState::Publishing) {
-            desired_throttle_ = 0;
-            desired_steering_ = 0;
-        }
-    }
-
     // Xe báo SAFE vì dừng tường minh / quá hạn điều khiển / lỗi backend: ngừng phát điều khiển thường.
     // Chỉ chuyển cục bộ về STOPPED (không tạo frame, không tự tạo ACK STOP): người dùng phải arm lại.
-    bool retire_after_vehicle_safe() noexcept {
-        if (op_state_ != OperatorState::Publishing && op_state_ != OperatorState::ArmedWaitInput) return false;
+    bool retire_after_vehicle_safe(bool fault = false) noexcept {
+        if (op_state_ == OperatorState::Stopped ||
+            (op_state_ == OperatorState::WaitingUnstopResult && !fault)) return false;
         op_state_ = OperatorState::Stopped;
         desired_throttle_ = 0;
         desired_steering_ = 0;

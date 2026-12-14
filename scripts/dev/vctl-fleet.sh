@@ -8,8 +8,7 @@
 # Biến môi trường tùy chọn: VCTL_BIN_DIR (build/bin), VCTL_FLEET_DIR (thư mục chạy),
 #   VCTL_SERVER_PORT (9000), VCTL_VIS_BASE (8101), VCTL_DRIVE_BASE (8201).
 # Mọi cổng HTTP chỉ bind 127.0.0.1. PSK và token sinh ngẫu nhiên mỗi lần start, nằm trong
-# thư mục chạy (chmod 700/600, ngoài git), không bao giờ in ra màn hình trừ URL dashboard (chứa token
-# trong phần #fragment) in một lần và lưu ở dashboard_url.txt (chmod 600).
+# thư mục chạy (chmod 700/600, ngoài git). URL có token chỉ ghi vào dashboard_url.txt.
 # Backend mô phỏng không gian (--backend spatial): KHÔNG phải xe/hardware thật; mỗi Agent chỉ mô phỏng xe của mình
 # nên xe không va chạm nhau. Chạy bằng bash (không phải sh): `bash scripts/dev/vctl-fleet.sh start 4`.
 # Sẵn sàng = Controller của từng cặp báo conn=authenticated VÀ peer=online qua /api/status có token (không chỉ cổng mở).
@@ -28,7 +27,7 @@ die() { echo "[vctl-fleet] LỖI: $*" >&2; exit 1; }
 
 rand_hex() { head -c "$1" /dev/urandom | od -An -tx1 | tr -d ' \n'; }
 
-is_port() { [[ "$1" =~ ^[0-9]+$ ]] && (( $1 >= 1 && $1 <= 65535 )); }
+is_port() { [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 )); }
 
 port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 
@@ -40,39 +39,89 @@ http_status() {
     timeout 2 cat <&3 ) 2>/dev/null
 }
 
-# Chỉ kill tiến trình mà cmdline thật sự là binary của dự án (tránh kill nhầm khi PID bị tái sử dụng).
+proc_start() {
+  local line
+  local -a fields
+  { IFS= read -r line < "/proc/$1/stat"; } 2>/dev/null || return 1
+  read -r -a fields <<< "${line##*) }"
+  [[ ${fields[0]} != Z && ${fields[0]} != X && -n ${fields[19]:-} ]] || return 1
+  printf '%s\n' "${fields[19]}"
+}
+
 is_ours() {
-  local pid="$1" cmd
-  [[ -r "/proc/$pid/cmdline" ]] || return 1
-  cmd="$(tr '\0' ' ' < "/proc/$pid/cmdline")"
-  [[ "$cmd" == *"/vctl-server "* || "$cmd" == *"/vctl-vehicle-agent "* || "$cmd" == *"/vctl-controller "* ]]
+  [[ "$1" =~ ^[1-9][0-9]*$ && -n "$2" && "$(proc_start "$1")" == "$2" ]]
+}
+
+record_child() {
+  local stamp
+  stamp="$(proc_start "$1")" || die "$2 đã thoát sớm (xem log trong $RUN)"
+  printf '%s %s %s\n' "$1" "$2" "$stamp" >> "$RUN/pids"
+  (( ! interrupted )) || exit 130
 }
 
 stop_all() {
   [[ -f "$RUN/pids" ]] || { echo "[vctl-fleet] không có phiên nào đang chạy"; return 0; }
-  local pid
-  while read -r pid _; do
-    [[ -n "$pid" ]] && is_ours "$pid" && kill "$pid" 2>/dev/null || true
-  done < "$RUN/pids"
-  local i
-  for i in 1 2 3 4 5 6 7 8 9 10; do
-    local alive=0
-    while read -r pid _; do [[ -n "$pid" ]] && is_ours "$pid" && alive=1; done < "$RUN/pids"
-    (( alive == 0 )) && break
-    sleep 0.3
-  done
-  while read -r pid _; do [[ -n "$pid" ]] && is_ours "$pid" && kill -9 "$pid" 2>/dev/null || true; done < "$RUN/pids"
-  rm -rf "$RUN/psk"
-  rm -f "$RUN/pairs.tsv" "$RUN/pids" "$RUN/dashboard_url.txt" "$RUN/token"
+  [[ -f "$RUN/boot-id" ]] || die "phiên cũ không có định danh khởi động; dùng launcher đã tạo phiên để dừng"
+  # Pin each process before inspecting its start time, then signal by pidfd.
+  # Checking /proc and later calling kill(pid) would race PID reuse.
+  python3 - "$RUN" <<'PY' || return 1
+from pathlib import Path
+import os
+import select
+import signal
+import sys
+import time
+
+run = Path(sys.argv[1])
+if (run / "boot-id").read_text() != Path("/proc/sys/kernel/random/boot_id").read_text():
+    sys.exit(0)
+
+with (run / "pids").open() as records:
+    children = []
+    for line in records:
+        pid, _, stamp = line.split()
+        fd = None
+        try:
+            fd = os.pidfd_open(int(pid))
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+            if fields[19] == stamp and Path(f"/proc/{pid}").stat().st_uid == os.getuid():
+                signal.pidfd_send_signal(fd, signal.SIGTERM)
+                children.append(fd)
+                fd = None
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+        finally:
+            if fd is not None:
+                os.close(fd)
+    deadline = time.monotonic() + 3
+    for fd in children:
+        poll = select.poll()
+        poll.register(fd, select.POLLIN)
+        if not poll.poll(max(0, int((deadline - time.monotonic()) * 1000))):
+            try:
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+                if not poll.poll(1000):
+                    sys.exit(1)
+            except ProcessLookupError:
+                pass
+        os.close(fd)
+PY
+  rm -f "$RUN/pairs.tsv" "$RUN/pids" "$RUN/boot-id" "$RUN/dashboard_url.txt" "$RUN/token"
   echo "[vctl-fleet] đã dừng và xóa PSK/token tạm"
 }
 
 status() {
   [[ -f "$RUN/pids" ]] || { echo "[vctl-fleet] không chạy"; return 0; }
-  local pid role total=0 live=0
-  while read -r pid role; do
+  [[ -f "$RUN/boot-id" ]] || die "phiên cũ không có định danh khởi động"
+  local boot saved_boot
+  boot="$(</proc/sys/kernel/random/boot_id)"
+  saved_boot="$(<"$RUN/boot-id")"
+  local pid role stamp total=0 live=0
+  while read -r pid role stamp; do
     total=$((total + 1))
-    if is_ours "$pid"; then live=$((live + 1)); else echo "  ĐÃ THOÁT: $role (pid $pid)"; fi
+    if [[ "$boot" == "$saved_boot" ]] && is_ours "$pid" "$stamp"; then
+      live=$((live + 1))
+    else echo "  ĐÃ THOÁT: $role (pid $pid)"; fi
   done < "$RUN/pids"
   echo "[vctl-fleet] $live/$total tiến trình đang chạy (thư mục: $RUN)"
   [[ -f "$RUN/dashboard_url.txt" ]] && echo "[vctl-fleet] URL dashboard: $RUN/dashboard_url.txt"
@@ -81,77 +130,74 @@ status() {
 
 start() {
   local n="${1-4}"                               # vắng mặt => 4; chuỗi rỗng là lỗi, không đoán
-  [[ "$n" =~ ^[0-9]+$ ]] && (( n >= 1 && n <= MAX_N )) || die "N phải từ 1 đến $MAX_N (nhận '$n')"
+  [[ "$n" =~ ^[1-9][0-9]?$ ]] && (( n <= MAX_N )) || die "N phải từ 1 đến $MAX_N (nhận '$n')"
   is_port "$SERVER_PORT" && is_port "$VIS_BASE" && is_port "$DRIVE_BASE" || die "cổng cấu hình không hợp lệ"
   (( VIS_BASE + n - 1 <= 65535 && DRIVE_BASE + n - 1 <= 65535 )) || die "dải cổng vượt 65535"
   (( VIS_BASE + n - 1 < DRIVE_BASE || DRIVE_BASE + n - 1 < VIS_BASE )) || die "dải cổng visualizer và drive bị chồng nhau"
+  (( (SERVER_PORT < VIS_BASE || SERVER_PORT >= VIS_BASE + n) &&
+     (SERVER_PORT < DRIVE_BASE || SERVER_PORT >= DRIVE_BASE + n) )) || die "cổng server bị chồng nhau"
   for b in vctl-server vctl-vehicle-agent vctl-controller; do
     [[ -x "$BIN/$b" ]] || die "thiếu $BIN/$b — chạy 'make all' (cần libssl-dev) trước"
   done
   if [[ -f "$RUN/pids" ]]; then
-    local pid alive=0
-    while read -r pid _; do is_ours "$pid" && alive=1; done < "$RUN/pids"
-    (( alive )) && die "đã có phiên đang chạy ($RUN); chạy 'stop' trước"
-    rm -f "$RUN/pids"
+    die "đã có phiên ($RUN); chạy 'stop' trước"
   fi
+  python3 -c 'import os, signal; signal.pidfd_send_signal(os.pidfd_open(os.getpid()), 0)' ||
+    die "cần Python 3/Linux hỗ trợ pidfd để dọn đúng tiến trình"
   # Cổng phải trống: nếu không, một tiến trình lạ có thể trả lời thay (hoặc start lỗi khó hiểu).
   local p
   for p in "$SERVER_PORT" $(seq "$VIS_BASE" $((VIS_BASE + n - 1))) $(seq "$DRIVE_BASE" $((DRIVE_BASE + n - 1))); do
     ! port_open "$p" || die "cổng $p đang bị chiếm"
   done
 
-  umask 077
-  mkdir -p "$RUN"; chmod 700 "$RUN"
+  cat /proc/sys/kernel/random/boot_id > "$RUN/boot-id"
   : > "$RUN/pids"
   # Mọi đường thoát lỗi (die, lệnh lỗi) sau điểm này đều dừng tiến trình đã chạy và xóa PSK/token.
   trap 'echo "[vctl-fleet] start thất bại, dọn dẹp..." >&2; stop_all >/dev/null 2>&1 || true' EXIT
-  trap 'exit 130' INT TERM HUP                   # Ctrl-C/kill giữa chừng cũng đi qua trap EXIT ở trên
+  local interrupted=0
+  trap 'interrupted=1' INT TERM HUP
 
   local token; token="$(rand_hex 24)"            # 48 ký tự hex
   printf '%s' "$token" > "$RUN/token"
   : > "$RUN/pairs.tsv"; chmod 600 "$RUN/pairs.tsv"
-  local i id psk_c psk_v
-  mkdir -p "$RUN/psk"; chmod 700 "$RUN/psk"
+  local i id
+  local -a psk_c psk_v
   for ((i = 0; i < n; i++)); do
     id="$(printf '%02d' $((i + 1)))"
-    psk_c="$(rand_hex 32)"; psk_v="$(rand_hex 32)"
-    printf 'pair_%s\tctl_%s\t%s\tveh_%s\t%s\n' "$id" "$id" "$psk_c" "$id" "$psk_v" >> "$RUN/pairs.tsv"
-    printf '%s' "$psk_c" > "$RUN/psk/ctl_$id"; printf '%s' "$psk_v" > "$RUN/psk/veh_$id"
+    psk_c[i]="$(rand_hex 32)"; psk_v[i]="$(rand_hex 32)"
+    printf 'pair_%s\tctl_%s\t%s\tveh_%s\t%s\n' "$id" "$id" "${psk_c[i]}" "$id" "${psk_v[i]}" >> "$RUN/pairs.tsv"
   done
 
   "$BIN/vctl-server" --listen 127.0.0.1 --port "$SERVER_PORT" --pairs-file "$RUN/pairs.tsv" \
-      > "$RUN/server.log" 2>&1 < /dev/null &
-  echo "$! server" >> "$RUN/pids"
+      > "$RUN/server.log" 2>&1 < /dev/null 9>&- &
+  record_child "$!" server
   local t
   for t in $(seq 1 50); do port_open "$SERVER_PORT" && break; sleep 0.1; done
   port_open "$SERVER_PORT" || die "server không lắng nghe trên cổng $SERVER_PORT (xem $RUN/server.log)"
 
   for ((i = 0; i < n; i++)); do
     id="$(printf '%02d' $((i + 1)))"
-    psk_v="$(cat "$RUN/psk/veh_$id")"   # đọc TRƯỚC khi chạy nền: "A=$(...) cmd &" chạy cả phần mở rộng trong tiến trình con
-    VCTL_PSK_HEX="$psk_v" VCTL_OPEN_ARENA=1 VCTL_SPAWN_INDEX="$i" \
+    VCTL_PSK_HEX="${psk_v[i]}" VCTL_OPEN_ARENA=1 VCTL_SPAWN_INDEX="$i" \
       VCTL_VISUALIZER_PORT=$((VIS_BASE + i)) \
       "$BIN/vctl-vehicle-agent" --host 127.0.0.1 --port "$SERVER_PORT" --id "veh_$id" --backend spatial \
-      > "$RUN/agent_$id.log" 2>&1 < /dev/null &
-    echo "$! agent_$id" >> "$RUN/pids"
+      > "$RUN/agent_$id.log" 2>&1 < /dev/null 9>&- &
+    record_child "$!" "agent_$id"
   done
   for ((i = 0; i < n; i++)); do
     id="$(printf '%02d' $((i + 1)))"
-    psk_c="$(cat "$RUN/psk/ctl_$id")"
-    VCTL_PSK_HEX="$psk_c" VCTL_DRIVE_TOKEN="$token" \
+    VCTL_PSK_HEX="${psk_c[i]}" VCTL_DRIVE_TOKEN="$token" \
       "$BIN/vctl-controller" --host 127.0.0.1 --port "$SERVER_PORT" --id "ctl_$id" \
       --drive-port $((DRIVE_BASE + i)) --drive-allow-origin "http://127.0.0.1:$DRIVE_BASE" \
-      > "$RUN/controller_$id.log" 2>&1 < /dev/null &
-    echo "$! controller_$id" >> "$RUN/pids"
+      > "$RUN/controller_$id.log" 2>&1 < /dev/null 9>&- &
+    record_child "$!" "controller_$id"
   done
-  rm -rf "$RUN/psk"                              # PSK đã nằm trong pairs.tsv/tiến trình; không giữ bản thừa
-
   # Chờ mọi cổng HTTP mở; nếu tiến trình chết sớm thì báo ngay thay vì treo.
-  local deadline=$((SECONDS + 15)) pid role
+  local deadline=$((SECONDS + 15)) pid role stamp
   for p in $(seq "$VIS_BASE" $((VIS_BASE + n - 1))) $(seq "$DRIVE_BASE" $((DRIVE_BASE + n - 1))); do
     until port_open "$p"; do
       (( SECONDS < deadline )) || die "cổng $p không mở sau 15 giây (xem log trong $RUN)"
-      while read -r pid role; do is_ours "$pid" || die "$role đã thoát sớm (xem $RUN/${role}.log)"; done < "$RUN/pids"
+      (( ! interrupted )) || exit 130
+      while read -r pid role stamp; do is_ours "$pid" "$stamp" || die "$role đã thoát sớm (xem $RUN/${role}.log)"; done < "$RUN/pids"
       sleep 0.2
     done
   done
@@ -159,20 +205,38 @@ start() {
   local resp
   for ((i = 0; i < n; i++)); do
     until resp="$(http_status $((DRIVE_BASE + i)) "$token")" &&
-          [[ "$resp" == *'"conn":"authenticated"'* && "$resp" == *'"peer":"online"'* ]]; do
+          python3 -c 'import json, sys
+head, _, body = sys.stdin.read().partition("\r\n\r\n")
+try:
+    status = json.loads(body)
+    ready = head.startswith("HTTP/1.1 200 ") and status.get("conn") == "authenticated" and status.get("peer") == "online"
+except (ValueError, AttributeError):
+    ready = False
+sys.exit(not ready)' <<< "$resp"; do
       (( SECONDS < deadline + 15 )) || die "cặp $((i + 1)) chưa sẵn sàng (xác thực/peer online) sau 30 giây (xem $RUN/controller_$(printf '%02d' $((i + 1))).log)"
-      while read -r pid role; do is_ours "$pid" || die "$role đã thoát sớm (xem $RUN/${role}.log)"; done < "$RUN/pids"
+      (( ! interrupted )) || exit 130
+      while read -r pid role stamp; do is_ours "$pid" "$stamp" || die "$role đã thoát sớm (xem $RUN/${role}.log)"; done < "$RUN/pids"
       sleep 0.3
     done
   done
-  trap - EXIT
-
   local url="http://127.0.0.1:$DRIVE_BASE/#token=$token&n=$n&vis=$VIS_BASE&drive=$DRIVE_BASE"
   printf '%s\n' "$url" > "$RUN/dashboard_url.txt"; chmod 600 "$RUN/dashboard_url.txt"
-  echo "[vctl-fleet] đã chạy $n xe (backend mô phỏng). Mở URL sau trong trình duyệt:"
-  echo "  $url"
-  echo "[vctl-fleet] URL chứa token điều khiển — không chia sẻ/chụp màn hình. Dừng: $0 stop"
+  (( ! interrupted )) || exit 130
+  trap - EXIT INT TERM HUP
+  echo "[vctl-fleet] đã chạy $n xe (backend mô phỏng). URL riêng: $RUN/dashboard_url.txt"
+  echo "[vctl-fleet] Dừng: bash $0 stop"
 }
+
+case "${1:-}" in
+  start|stop|status)
+    umask 077
+    [[ ! -L "$RUN" ]] || die "không dùng symlink làm thư mục chạy"
+    mkdir -p -m 700 -- "$RUN"
+    [[ -O "$RUN" && "$(stat -c %a -- "$RUN")" == 700 ]] || die "thư mục chạy phải thuộc người dùng và có mode 700"
+    exec 9>"$RUN/lock"
+    flock -n 9 || die "đang có thao tác khác với phiên này"
+    ;;
+esac
 
 case "${1:-}" in
   start)  start "${2-4}" ;;

@@ -159,10 +159,10 @@ def do_unstop(port, epoch=None):
     return code, json.loads(raw)
 
 
-def do_set(port, throttle, steering, epoch=None, source="manual"):
+def do_set(port, throttle, steering, epoch=None, source="manual", action="set"):
     if epoch is None:
         epoch = status_json(port)["epoch"]
-    code, _, raw = post(port, {"action": "set", "throttle": throttle, "steering": steering,
+    code, _, raw = post(port, {"action": action, "throttle": throttle, "steering": steering,
                                "epoch": epoch, "source": source})
     return code, json.loads(raw)
 
@@ -185,7 +185,7 @@ def no_frame(peer, seconds=0.4):
 def arm_vehicle(drive_port, peer):
     """Deliberate arm: HTTP unstop with the current epoch, then a matching UNSTOP_RESULT(OK) from the mock vehicle."""
     code, body = do_unstop(drive_port)
-    assert code == 202 and body["result"] == "unstop_sent", (code, body)
+    assert code == 202 and body["result"] == "unstop_queued", (code, body)
     payload, _ = receive_until(peer, 11)
     seq = struct.unpack("!I", payload)[0]
     peer.sendall(frame(12, struct.pack("!IB", seq, 0)))
@@ -261,7 +261,7 @@ def scenario_drive(binary):
 
                 # --- UNSTOP -> exact wire frame, then ARMED after a matching result ---
                 code, body = do_unstop(drive_port, epoch=e0)
-                assert code == 202 and body["result"] == "unstop_sent" and body["epoch"] != e0, (code, body)
+                assert code == 202 and body["result"] == "unstop_queued" and body["epoch"] != e0, (code, body)
                 kind, payload = receive(peer)
                 assert (kind, payload) == (11, struct.pack("!I", 1)), (kind, payload)
                 wait_status(drive_port, lambda s: s["op"] == "waiting_unstop_result", "waiting_unstop_result")
@@ -306,31 +306,48 @@ def scenario_drive(binary):
                 code, body = do_set(drive_port, 10, 0, epoch=e_armed, source="auto")
                 assert code == 409 and body["error"] == "authority_busy", (code, body)
 
-                # --- F03: lease expiry (browser "froze"): controller neutralizes by itself, no STOP, idle not extended ---
+                code, body = do_set(drive_port, 0, 0, epoch=e_waiting)
+                assert code == 409 and body["error"] == "stale_epoch", (code, body)
+                code, body = do_set(drive_port, 0, 0, epoch=e_armed, source="auto")
+                assert code == 409 and body["error"] == "authority_busy", (code, body)
+                code, body = do_set(drive_port, 0, 0, epoch=e_armed)
+                assert code == 200, (code, body)
+                for _ in range(8):
+                    payload, _ = receive_until(peer, 5)
+                    if struct.unpack("!Ihh", payload)[1:] == (0, 0):
+                        break
+                else:
+                    raise AssertionError("normal release did not publish neutral")
+                assert status_json(drive_port)["op"] == "publishing"
+                assert do_set(drive_port, 70, 20, e_armed)[0] == 200
+
+                # --- F03: frozen browser loses the grant; a delayed same-epoch renewal cannot revive it. ---
                 t_last_valid = time.monotonic()
-                st = wait_status(drive_port, lambda s: s["throttle"] == 0 and s["steering"] == 0 and s["op"] == "publishing",
-                                 "lease expiry neutralization", timeout=2.0)
-                assert st["source"] == "none" and st["epoch"] == e_armed, st
-                deadline = time.monotonic() + 1.0
-                saw_neutral = False
-                while time.monotonic() < deadline:
-                    got_kind, got_payload = receive(peer)
-                    assert got_kind != 7, "lease expiry must not send STOP"
-                    if got_kind == 5:
-                        _, t_, s_ = struct.unpack("!Ihh", got_payload)
-                        if (t_, s_) == (0, 0):
-                            saw_neutral = True
-                            break
-                assert saw_neutral, "neutral CONTROL_STATE did not follow lease expiry"
-                # Idle timer was NOT refreshed by the neutralization: STOP(OPERATOR_IDLE) arrives ~2 s after the last valid set.
-                peer.settimeout(IDLE_MS / 1000 + 2)
                 payload, _ = receive_until(peer, 7)
-                peer.settimeout(5)
-                idle_after = time.monotonic() - t_last_valid
                 assert struct.unpack("!IB", payload)[1] == 3, payload
-                assert idle_after < IDLE_MS / 1000 + 0.6, f"lease neutralization extended idle: {idle_after:.2f}s"
-                st = wait_status(drive_port, lambda s: s["op"] == "stopped", "stopped after idle")
-                assert st["epoch"] != e_armed, "idle STOP must revoke the authority epoch"
+                assert time.monotonic() - t_last_valid < 0.9, "STOP arrived at long idle, not lease expiry"
+                st = status_json(drive_port)
+                assert st["op"] == "stopped" and st["epoch"] != e_armed and not st["stop_pending"], st
+                assert do_set(drive_port, 70, 20, e_armed, action="renew")[0] == 409
+
+                # A healthy browser's unchanged heartbeat cannot extend operator idle.
+                st = arm_vehicle(drive_port, peer)
+                epoch = st["epoch"]
+                assert do_set(drive_port, 70, 20, epoch, action="renew")[0] == 409
+                assert do_set(drive_port, 70, 20, epoch)[0] == 200
+                started = time.monotonic()
+                while time.monotonic() - started < 2.5:
+                    code, body = do_set(drive_port, 70, 20, epoch, action="renew")
+                    if code == 409:
+                        assert body["error"] == "stale_epoch", body
+                        break
+                    assert code == 200 and body["result"] == "renewed", body
+                    time.sleep(0.08)
+                else:
+                    raise AssertionError("heartbeats prevented idle STOP")
+                assert 1.6 < time.monotonic() - started < 2.5
+                payload, _ = receive_until(peer, 7)
+                assert struct.unpack("!IB", payload)[1] == 3
 
                 # --- re-arm (deliberate), then telemetry/status are exposed separately with ages ---
                 st = arm_vehicle(drive_port, peer)
@@ -384,6 +401,24 @@ def scenario_drive(binary):
                 peer.sendall(frame(12, struct.pack("!IB", cancelled_unstop_seq, 0)))
                 time.sleep(0.2)
                 assert status_json(drive_port)["op"] == "stopped"
+
+                # A Web arm outliving the source lease cannot use an otherwise
+                # correlated result that arrives within the longer wire wait.
+                code, body = do_unstop(drive_port)
+                assert code == 202, (code, body)
+                old_arm, _ = receive_until(peer, 11)
+                stopped, _ = receive_until(peer, 7)
+                assert struct.unpack("!IB", stopped)[1] == 3
+                peer.sendall(frame(12, old_arm + b"\0"))
+                assert do_set(drive_port, 40, 0)[0] == 409
+                assert status_json(drive_port)["op"] == "stopped"
+
+                code, body = do_unstop(drive_port)
+                assert code == 202, (code, body)
+                pending, _ = receive_until(peer, 11)
+                peer.sendall(frame(9, bytes((0, 6))) + frame(12, pending + b"\0"))
+                wait_status(drive_port, lambda s: s["vehicle_status"].get("reason") == 6, "fault during arm")
+                assert status_json(drive_port)["op"] == "stopped", "fault allowed canceled UNSTOP OK"
 
                 # --- vehicle goes OFFLINE: feedback cleared, unstop refused with a clear reason ---
                 peer.sendall(frame(8, struct.pack("!IIhh", 9, 4, 10, 10)))

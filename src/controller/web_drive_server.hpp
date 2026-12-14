@@ -159,7 +159,7 @@ private:
     }
 
     void write_response(Client& c) {
-        while (c.out_offset < c.out.size()) {
+        for (int attempt = 0; attempt < 4 && c.out_offset < c.out.size(); ++attempt) {
             const ssize_t n = ::send(c.fd, c.out.data() + c.out_offset, c.out.size() - c.out_offset,
                                      MSG_NOSIGNAL);
             if (n < 0) {
@@ -168,9 +168,10 @@ private:
                 c.dead = true;
                 return;
             }
+            if (n == 0) { c.dead = true; return; }
             c.out_offset += static_cast<std::size_t>(n);
         }
-        c.dead = true;                                         // Connection: close — xong thì đóng
+        c.dead = c.out_offset == c.out.size();                  // Connection: close — xong thì đóng
     }
 
     int listen_fd_ = -1;

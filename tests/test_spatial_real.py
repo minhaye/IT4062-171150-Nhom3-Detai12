@@ -135,7 +135,7 @@ def test_arm_move_stop_is_stationary(d):
         assert code == 409 and st.pose()["x"] == p0["x"], code
 
         arm(st)
-        assert st.status()["vehicle_status"].get("valid") is True or True  # trạng thái xe có thể chưa tới ngay
+        st.wait(lambda s: s["vehicle_status"].get("valid"), "first current VehicleStatus")
         st.drive_for(1.5, 60)
         moved = st.pose()
         assert moved["x"] > p0["x"] + 0.3 and moved["th_pct"] != 0, (p0, moved)
@@ -147,11 +147,14 @@ def test_arm_move_stop_is_stationary(d):
         assert code == 200, (code, body)
         st.wait(lambda s: s.get("vehicle_status", {}).get("valid") and s["vehicle_status"]["control_mode"] == 0 and
                 s["vehicle_status"]["reason"] == 4, "vehicle SAFE reason EXPLICIT_STOP")
-        time.sleep(0.3)
+        deadline = time.monotonic() + 1.0
         a = st.pose()
+        while a["status"] != 0 and time.monotonic() < deadline:
+            a = st.pose()
         time.sleep(1.0)
         b = st.pose()
-        assert a["v"] == 0.0 and (a["x"], a["y"], a["th"]) == (b["x"], b["y"], b["th"]), (a, b)
+        assert a["status"] == b["status"] == 0 and a["v"] == b["v"] == 0.0, (a, b)
+        assert a["seq"] < b["seq"] and (a["x"], a["y"], a["th"]) == (b["x"], b["y"], b["th"]), (a, b)
         assert st.status()["op"] == "stopped", st.status()
         # Sau STOP một lệnh set muộn (epoch cũ) không thể làm xe chạy lại.
         st.api("/api/drive", {"action": "set", "throttle": 60, "steering": 0, "epoch": s0["epoch"], "source": "manual"})
@@ -171,7 +174,10 @@ def test_collision_goes_through_fault_path_and_does_not_rearm(d):
         fault_seen = False
         while time.time() < deadline and not fault_seen:
             status = st.status()
-            st.api("/api/drive", {"action": "set", "throttle": 100, "steering": 0, "epoch": status["epoch"], "source": "manual"})
+            # Distinct operator edges keep the test driving until collision;
+            # repeating the identical target would not extend operator idle.
+            throttle = 99 if int(time.monotonic() * 5) % 2 else 100
+            st.api("/api/drive", {"action": "set", "throttle": throttle, "steering": 0, "epoch": status["epoch"], "source": "manual"})
             p = st.pose()
             max_x = max(max_x, p["x"])
             vs = status.get("vehicle_status", {})
@@ -183,7 +189,7 @@ def test_collision_goes_through_fault_path_and_does_not_rearm(d):
         st.wait(lambda s: s.get("op") == "stopped", "controller retired to STOPPED")
         time.sleep(1.0)
         after = st.pose()
-        assert after["v"] == 0.0 and after["x"] < 12.0, after
+        assert after["v"] == 0.0 and abs(after["x"] - max_x) < 0.15, (after, max_x)
         # Không tự mở khóa: setpoint với epoch hiện hành vẫn bị từ chối vì chưa UNSTOP có chủ đích.
         status = st.status()
         code, _ = st.api("/api/drive", {"action": "set", "throttle": 60, "steering": 0, "epoch": status["epoch"], "source": "manual"})

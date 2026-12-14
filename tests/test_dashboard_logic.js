@@ -28,7 +28,7 @@ function makeEnv({ n = 3, respond } = {}) {
   const requests = [];                       // mọi fetch tới Controller giả
   const ctl = [];                            // trạng thái controller giả theo xe
   for (let i = 0; i < n; i++) {
-    ctl.push({ conn: 'authenticated', peer: 'online', op: 'stopped', epoch: 10 + i * 100, idle_ms: 2000,
+    ctl.push({ conn: 'authenticated', peer: 'online', op: 'stopped', epoch: 10 + i * 100, idle_ms: 2000, stop_pending: false,
                vehicle_status: { valid: false }, telemetry: { valid: false } });
   }
 
@@ -41,7 +41,7 @@ function makeEnv({ n = 3, respond } = {}) {
         addEventListener(type, fn) { (el.handlers = el.handlers || {})[type] = fn; },
         setAttribute() {}, blur() {}, appendChild() {}, getContext() { return ctxStub; },
         getBoundingClientRect() { return { left: 0, top: 0, width: 800, height: 600 }; },
-        querySelector() { return element(id + '>child'); },
+        querySelector(selector) { return element(id + '>' + selector); },
       };
       elements.set(id, el);
     }
@@ -80,7 +80,7 @@ function makeEnv({ n = 3, respond } = {}) {
         v.op = 'waiting_unstop_result'; v.epoch++;
         return { status: 202, body: { ok: true, result: 'unstop_sent', epoch: v.epoch } };
       }
-      if (b.action === 'set') {
+      if (b.action === 'set' || b.action === 'renew') {
         if (b.throttle !== 0 || b.steering !== 0) {
           if (b.epoch !== v.epoch) return { status: 409, body: { ok: false, error: 'stale_epoch', epoch: v.epoch } };
           if (v.op === 'armed_wait_input') v.op = 'publishing';
@@ -126,6 +126,10 @@ function makeEnv({ n = 3, respond } = {}) {
     },
     fire(target, type) { for (const fn of listeners[target][type] || []) fn({}); },
     setHidden(h) { document.hidden = h; },
+    clickAuto(i) {
+      const rows = [...elements.values()].filter((el) => el.className === 'row');
+      rows[i].querySelector('.auto').handlers.click({ stopPropagation() {} });
+    },
     async advance(ms) {
       const end = now + ms;
       while (now < end) {
@@ -218,7 +222,7 @@ async function scenario(name, fn) {
     env.key('keydown', 'KeyW'); await env.advance(50);       // set đang bay (treo)
     const hung = env.posts(0, 'set').filter((r) => r.hang);
     assert.ok(hung.length >= 1);
-    env.key('keydown', 'KeyU'); await env.advance(20);       // UNSTOP bị xếp sau yêu cầu đang bay
+    env.key('keydown', 'KeyU'); await env.advance(20);       // No new arm behind an outstanding request.
     assert.strictEqual(env.posts(0, 'unstop').length, 0, 'UNSTOP phải chưa được gửi');
     const t0 = env.now();
     env.key('keydown', 'Space'); await env.advance(20);
@@ -248,7 +252,7 @@ async function scenario(name, fn) {
     assert.ok(env.requests.length < 400, 'tổng số yêu cầu phải bị chặn, thấy ' + env.requests.length);
   });
 
-  // 5. F03 — chuyển xe khi đang giữ phím: thu hồi xe cũ (neutral), xe mới không nhận chuyển động từ phím cũ.
+  // 5. F03 — switching waits for both local STOPs without transferring a held key.
   await scenario('F03: held-key transfer revokes old vehicle and starts nothing on the new one', async () => {
     const env = makeEnv();
     await env.advance(300);
@@ -260,7 +264,9 @@ async function scenario(name, fn) {
     env.key('keydown', 'Digit2'); await env.advance(300);   // chọn xe 2 trong lúc W đang giữ
     for (let i = 0; i < 8; i++) env.key('keydown', 'KeyW', { repeat: true });
     await env.advance(1500);
-    assert.ok(env.posts(0, 'set').some((r) => r.body.throttle === 0 && r.body.steering === 0), 'xe cũ phải nhận neutral');
+    assert.strictEqual(env.posts(0, 'stop').length, 1, 'old source must STOP first');
+    assert.strictEqual(env.posts(1, 'stop').length, 1, 'destination must also STOP');
+    assert.ok(env.requests.indexOf(env.posts(0, 'stop')[0]) < env.requests.indexOf(env.posts(1, 'stop')[0]));
     assert.strictEqual(env.posts(1, 'set').filter((r) => r.body.throttle !== 0).length, 0,
       'phím đang giữ không được lái xe mới');
     assert.strictEqual(env.requests.filter((r) => r.body && r.body.action === 'unstop').length, 0);
@@ -274,12 +280,12 @@ async function scenario(name, fn) {
     env.key('keydown', 'KeyW'); await env.advance(200);
     env.clear();
     env.fire('window', 'blur'); await env.advance(300);
-    assert.ok(env.posts(0, 'set').some((r) => r.body.throttle === 0), 'blur phải gửi neutral');
+    assert.strictEqual(env.posts(0, 'stop').length, 1, 'blur must revoke manual arm');
     await env.advance(500);
     const after = env.posts(0, 'set').filter((r) => r.at > env.now() - 400 && r.body.throttle !== 0);
     assert.strictEqual(after.length, 0, 'sau blur không còn heartbeat chuyển động');
     env.key('keydown', 'KeyS'); env.setHidden(true); env.fire('document', 'visibilitychange'); await env.advance(300);
-    assert.ok(env.posts(0, 'set').some((r) => r.body.throttle === 0));
+    assert.strictEqual(env.posts(1, 'stop').length, 1, 'hidden page revokes the other sources too');
   });
 
   // 7. F02/F04 — AUTO chỉ lái xe đã arm + AUTO riêng; thu hồi khi STOP/mất arm; không bao giờ UNSTOP.
@@ -288,7 +294,9 @@ async function scenario(name, fn) {
     await env.advance(300);
     env.ctl[1].op = 'armed_wait_input'; env.ctl[1].epoch += 1;       // xe 2 được người dùng arm (mô phỏng)
     await env.advance(300);
-    env.key('keydown', 'KeyP'); await env.advance(500);
+    env.key('keydown', 'KeyP'); await env.advance(300);
+    assert.strictEqual(env.posts(1, 'set').length, 0, 'global patrol toggle must not grant AUTO per pair');
+    env.clickAuto(1); await env.advance(500);
     const autos = env.posts(1, 'set').filter((r) => r.body.source === 'auto' && r.body.throttle !== 0);
     assert.ok(autos.length >= 3, 'xe đã arm phải được AUTO lái');
     assert.ok(autos.every((r) => r.body.epoch === env.ctl[1].epoch));
@@ -316,10 +324,10 @@ async function scenario(name, fn) {
     assert.strictEqual(env.requests.filter((r) => r.body && r.body.action === 'set' && r.body.throttle !== 0).length, 0,
       'sau STOP ALL không còn setpoint chuyển động');
     env.clear();
-    env.fire('window', 'pagehide'); await env.advance(50);
+    env.fire('window', 'pagehide'); env.fire('window', 'beforeunload'); await env.advance(50);
     for (let i = 0; i < 5; i++) {
       const s = env.posts(i, 'stop');
-      assert.ok(s.length >= 1 && s[0].keepalive, 'thoát trang phải gửi STOP keepalive cho xe ' + i);
+      assert.ok(s.length === 1 && s[0].keepalive, 'one best-effort STOP at exit for pair ' + i);
     }
   });
 

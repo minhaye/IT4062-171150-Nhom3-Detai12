@@ -73,6 +73,8 @@ void Physics2DModel::apply_control(std::int16_t throttle, std::int16_t steering)
     }
     target_throttle_ = static_cast<std::int16_t>(clamp_val(throttle, -100, 100));
     target_steering_ = static_cast<std::int16_t>(clamp_val(steering, -100, 100));
+    applied_throttle_ = target_throttle_;
+    applied_steering_ = target_steering_;
 }
 
 void Physics2DModel::emergency_stop() noexcept {

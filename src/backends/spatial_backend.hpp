@@ -12,8 +12,8 @@
 //     không có trôi/coasting sau xác nhận;
 //   * va chạm đi vào đường lỗi sẵn có (`raise_fault(DeviceFault)`): neutralize, ready=false, phát Fault; telemetry
 //     (lấy từ Snapshot của backend) trở về 0 ngay, không còn setpoint nào "được chấp nhận" mâu thuẫn với pose;
-//   * va chạm được chốt (latch): pose đứng yên tại điểm va chạm và KHÔNG nhận setpoint nào (submit_control trả Faulted)
-//     cho đến khi Agent yêu cầu một SAFE fence MỚI; chỉ lúc đó pose mới về điểm xuất phát (vẫn đứng yên). Bản thân
+//   * va chạm được chốt (latch): pose đứng yên tại vị trí cuối hợp lệ và KHÔNG nhận setpoint nào (submit_control trả Faulted)
+//     cho đến khi Agent yêu cầu một SAFE fence MỚI; phục hồi không dịch chuyển xe. Bản thân
 //     backend logic còn chốt lỗi riêng của nó (ready=false) đến Recovered như HW01 quy định.
 // Không có va chạm giữa các xe và không có điều hướng: mỗi Agent chỉ mô phỏng một xe trong thế giới tĩnh.
 //
@@ -25,6 +25,7 @@
 #include "backends/simulated_backend.hpp"
 #include "backends/simulation_bridge.hpp"   // SimulationScenario (điểm xuất phát + vật cản tĩnh)
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <optional>
@@ -48,13 +49,15 @@ public:
     SpatialBackend(backends::SimulationScenario scenario = backends::SimulationScenario::default_arena(),
                    backends::SimulationConfig config = backends::SimulationConfig{})
         : scenario_(std::move(scenario)), model_(config) {
-        reset_world();
+        model_.reset(scenario_.start_x, scenario_.start_y, scenario_.start_theta);
+        for (const auto& obstacle : scenario_.obstacles) model_.add_obstacle(obstacle);
         pose_.state = model_.get_snapshot();
     }
     SpatialBackend(const SpatialBackend&) = delete;
     SpatialBackend& operator=(const SpatialBackend&) = delete;
 
     void initialize(TimePoint now) noexcept override {
+        if (started_ || stopped_) return;
         logic_.initialize(now);
         last_ = now;
         started_ = true;
@@ -67,21 +70,28 @@ public:
     }
 
     void request_safe(SafeRequest request, TimePoint now) noexcept override {
+        if (!started_ || stopped_ || request.request_id == 0 || request.request_id <= latest_fence_) return;
+        latest_fence_ = request.request_id;
         logic_.request_safe(request, now);
-        model_.emergency_stop();            // v = 0 ngay, TRƯỚC khi SafeApplied có thể được phát
-        if (request.request_id != 0 && request.request_id > latest_fence_) {
-            latest_fence_ = request.request_id;
-            if (model_.has_fault()) {       // SAFE fence MỚI sau va chạm: xóa va chạm chốt, pose về điểm xuất phát
-                reset_world();
-                collision_reported_ = false;
-            }
-        }
-        if (started_) refresh_pose(now);
+        model_.emergency_stop();
+        model_.clear_fault();
+        last_ = now;
+        accumulator_ = 0.0;
+        refresh_pose(now);
     }
 
     void service(TimePoint now) noexcept override {
+        if (!started_ || stopped_) return;
+        // Integrate elapsed time under the previous target. A collision must
+        // fence already queued work before it can emit a new acceptance.
+        if (!advance_physics(now)) return;
         logic_.service(now);
-        advance_physics(now);
+        const auto snap = logic_.snapshot();
+        if (snap.ready && !snap.safe_pending && !snap.faulted && snap.active_control)
+            model_.apply_control(snap.throttle, snap.steering);
+        else
+            model_.emergency_stop();
+        refresh_pose(now);
     }
 
     std::optional<Event> take_event() noexcept override { return logic_.take_event(); }
@@ -92,15 +102,17 @@ public:
         auto deadline = logic_.next_deadline();
         const auto snap = model_.get_snapshot();
         const bool moving = snap.velocity != 0.0 || snap.applied_throttle != 0 || snap.applied_steering != 0;
-        if (started_ && moving) {
+        if (started_ && !stopped_ && moving) {
             const auto next = last_ + std::chrono::duration_cast<Clock::duration>(
-                std::chrono::duration<double>(STEP_SECONDS));
+                std::chrono::duration<double>(STEP_SECONDS - accumulator_));
             if (!deadline || next < *deadline) deadline = next;
         }
         return deadline;
     }
 
     void shutdown(TimePoint now) noexcept override {
+        if (stopped_) return;
+        stopped_ = true;
         logic_.shutdown(now);
         model_.emergency_stop();
         if (started_) refresh_pose(now);
@@ -112,13 +124,6 @@ public:
     const backends::SimulationConfig& config() const noexcept { return model_.config(); }
 
 private:
-    void reset_world() noexcept {
-        model_.reset(scenario_.start_x, scenario_.start_y, scenario_.start_theta);
-        model_.clear_obstacles();
-        for (const auto& o : scenario_.obstacles) model_.add_obstacle(o);
-        accumulator_ = 0.0;
-    }
-
     void refresh_pose(TimePoint now) noexcept {
         pose_.state = model_.get_snapshot();
         pose_.valid = true;
@@ -126,31 +131,24 @@ private:
         ++pose_.sequence;
     }
 
-    void advance_physics(TimePoint now) noexcept {
-        if (!started_) return;
+    bool advance_physics(TimePoint now) noexcept {
         const double elapsed = std::chrono::duration<double>(now - last_).count();
         last_ = now;
-        if (elapsed > 0.0) accumulator_ += elapsed;
-        const double cap = STEP_SECONDS * MAX_STEPS_PER_SERVICE;     // chặn "đuổi kịp" vô hạn
-        if (accumulator_ > cap) accumulator_ = cap;
-
-        // Chỉ khi backend sẵn sàng, không SAFE chờ và không lỗi thì setpoint ĐÃ CHẤP NHẬN mới được áp vào vật lý.
         const auto snap = logic_.snapshot();
-        const bool active = snap.ready && !snap.safe_pending && !snap.faulted;
-        if (active) model_.apply_control(snap.throttle, snap.steering);
-        else model_.emergency_stop();
+        if (!snap.active_control) return true;
+        accumulator_ = std::min(accumulator_ + std::max(0.0, elapsed),
+                                STEP_SECONDS * MAX_STEPS_PER_SERVICE);
 
-        while (accumulator_ >= STEP_SECONDS) {
-            if (!active) model_.emergency_stop();
-            model_.step(STEP_SECONDS);
+        for (int steps = 0; steps < MAX_STEPS_PER_SERVICE && accumulator_ >= STEP_SECONDS; ++steps) {
             accumulator_ -= STEP_SECONDS;
+            if (model_.step(STEP_SECONDS)) {
+                model_.emergency_stop();
+                logic_.raise_fault(FaultCode::DeviceFault);
+                refresh_pose(now);
+                return false;
+            }
         }
-
-        if (model_.has_fault() && !collision_reported_) {
-            collision_reported_ = true;
-            logic_.raise_fault(FaultCode::DeviceFault);   // đường lỗi sẵn có: neutralize + Fault + chờ SAFE fence
-        }
-        refresh_pose(now);
+        return true;
     }
 
     SimulatedBackend logic_;
@@ -160,7 +158,7 @@ private:
     TimePoint last_{};
     double accumulator_ = 0.0;
     bool started_ = false;
-    bool collision_reported_ = false;
+    bool stopped_ = false;
     std::uint64_t latest_fence_ = 0;
 };
 
