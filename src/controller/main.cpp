@@ -563,7 +563,9 @@ int main(int argc, char* argv[]) {
                 } else {
                     authority.revoke();
                 }
-                auto outcome = state_machine.handle_user_set(c.throttle, c.steering, now, !c.epoch.has_value());
+                // Dashboard WASD (web `set`) được tính là thao tác của người lái, giống CLI: giữ phím thì
+                // không bị OPERATOR_IDLE STOP. Lease (InputAuthority) và watchdog 250 ms của Agent vẫn áp dụng.
+                auto outcome = state_machine.handle_user_set(c.throttle, c.steering, now);
                 if (!unchanged) tx.discard_unsent_control();
                 if (outcome == vctl::controller::ControllerStateMachine::SetResult::AcceptedNewPublishing) {
                     std::cout << "[LÁI XE] Bắt đầu phát lệnh: Ga=" << c.throttle

@@ -241,7 +241,7 @@ sys.exit(not ready)' <<< "$resp"; do
   done
   local dashboard_vis="$VIS_BASE"
   if [[ -n "$MAP_PORT" ]]; then
-    dashboard_vis=0
+    # Dashboard WASD đọc vị trí xe từ viewer của từng Agent (SSE), nên vẫn cần cổng VIS_BASE khi bật map.
     python3 "$ROOT/scripts/dev/vctl-map.py" --port "$MAP_PORT" --roster "$RUN/map-roster.tsv" \
       > "$RUN/map.log" 2>&1 < /dev/null 9>&- &
     local map_pid=$!
