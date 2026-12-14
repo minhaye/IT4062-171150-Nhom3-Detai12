@@ -23,6 +23,11 @@ public:
     std::optional<TimePoint> next_deadline() const noexcept override;
     void shutdown(TimePoint now) noexcept override;
 
+    // Nguồn lỗi cho một mô hình thiết bị ghép bên ngoài (vd. va chạm của SpatialBackend). Đi đúng đường lỗi
+    // của backend: neutralize, ready=false, safe_pending=true, phát Fault theo thứ tự FIFO. Không đổi hành vi nào
+    // khác của HW01; chỉ có tác dụng sau initialize() và trước shutdown().
+    void raise_fault(FaultCode code) noexcept { if (initialized_ && !stopped_) fault(code); }
+
 private:
     void neutralize() noexcept;
     void fault(FaultCode code) noexcept;

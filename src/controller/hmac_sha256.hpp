@@ -1,9 +1,8 @@
 #pragma once
 
-// Temporary local implementation — replace with Member 1's shared M2 HMAC helper when available.
-//
-// Self-contained pure C++17 SHA-256 and HMAC-SHA256 (no external dependencies).
-// Implements FIPS 180-4 SHA-256 and RFC 2104 HMAC.
+// hmac_sha256.hpp — Thư viện tính băm SHA-256 và mã xác thực thông điệp HMAC-SHA256
+// Hiện thực độc lập bằng chuẩn C++17 thuần túy, không cần thư viện ngoài (như OpenSSL).
+// Tuân theo các tiêu chuẩn FIPS 180-4 (SHA-256) và RFC 2104 (HMAC).
 
 #include <array>
 #include <cstddef>
@@ -12,11 +11,11 @@
 
 namespace vctl::crypto {
 
-// ─── SHA-256 ──────────────────────────────────────────────────────────────────
+// ─── Thuật toán băm SHA-256 ──────────────────────────────────────────────────
 
 namespace detail {
 
-// SHA-256 constants (first 32 bits of fractional parts of cube roots of primes)
+// Bảng hằng số K trong SHA-256 (32 bit đầu phần thập phân căn bậc ba của 64 số nguyên tố đầu tiên)
 inline constexpr std::uint32_t K[64] = {
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5,
     0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -36,12 +35,13 @@ inline constexpr std::uint32_t K[64] = {
     0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 };
 
-// SHA-256 initial hash values (first 32 bits of fractional parts of sqrt of primes)
+// Giá trị băm khởi tạo ban đầu H0 (32 bit đầu phần thập phân căn bậc hai của 8 số nguyên tố đầu tiên)
 inline constexpr std::uint32_t H0[8] = {
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
     0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 };
 
+// Các phép toán thao tác bit của SHA-256
 inline constexpr std::uint32_t rotr32(std::uint32_t x, unsigned n) noexcept {
     return (x >> n) | (x << (32u - n));
 }
@@ -64,6 +64,7 @@ inline constexpr std::uint32_t gamma1(std::uint32_t x) noexcept {
     return rotr32(x, 17) ^ rotr32(x, 19) ^ (x >> 10);
 }
 
+// Cấu trúc trạng thái luồng tính toán SHA-256
 struct Sha256State {
     std::uint32_t h[8];
     std::uint8_t  buf[64];
@@ -74,6 +75,7 @@ struct Sha256State {
         for (int i = 0; i < 8; ++i) h[i] = H0[i];
     }
 
+    // Hàm nén một khối dữ liệu 64 bytes
     void compress(const std::uint8_t block[64]) noexcept {
         std::uint32_t w[64];
         for (int i = 0; i < 16; ++i) {
@@ -97,6 +99,7 @@ struct Sha256State {
         h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
     }
 
+    // Nạp thêm dữ liệu vào bộ đệm băm
     void update(const std::uint8_t* data, std::size_t len) noexcept {
         total_bytes += len;
         while (len > 0) {
@@ -113,17 +116,18 @@ struct Sha256State {
         }
     }
 
+    // Hoàn tất băm và trả về mảng kết quả 32 bytes (256 bits)
     std::array<std::uint8_t, 32> finalize() noexcept {
         std::uint64_t bits = total_bytes * 8;
-        // Append 0x80
+        // Chèn byte đệm 0x80
         std::uint8_t pad = 0x80;
         update(&pad, 1);
-        // Pad with zeros until buf_len == 56
+        // Đệm các byte 0 cho đến khi độ dài bộ đệm đạt 56 bytes
         while (buf_len != 56) {
             std::uint8_t z = 0;
             update(&z, 1);
         }
-        // Append bit-length big-endian 8 bytes
+        // Gắn thêm tổng độ dài theo bit dạng Big-Endian (8 bytes)
         std::uint8_t len_be[8];
         for (int i = 7; i >= 0; --i) {
             len_be[i] = static_cast<std::uint8_t>(bits & 0xFF);
@@ -144,44 +148,44 @@ struct Sha256State {
 
 } // namespace detail
 
-// Compute SHA-256 over a single contiguous buffer.
+// Tính SHA-256 cho một vùng nhớ liên tiếp.
 inline std::array<std::uint8_t, 32> sha256(const std::uint8_t* data, std::size_t len) noexcept {
     detail::Sha256State st;
     st.update(data, len);
     return st.finalize();
 }
 
-// HMAC-SHA256 per RFC 2104.
-// key_len may be any length; internally the key is hashed if > 64 bytes.
+// HMAC-SHA256 theo chuẩn RFC 2104.
+// Độ dài khóa (key_len) tùy ý; nếu > 64 bytes khóa sẽ được băm trước.
 inline std::array<std::uint8_t, 32> hmac_sha256(
     const std::uint8_t* key,  std::size_t key_len,
     const std::uint8_t* data, std::size_t data_len) noexcept
 {
-    // Block size for SHA-256 is 64 bytes.
+    // Kích thước khối (block size) của SHA-256 là 64 bytes.
     std::uint8_t k[64] = {};
 
     if (key_len > 64) {
-        // Key longer than block size: hash it first.
+        // Khóa dài hơn kích thước khối: băm khóa trước.
         auto hk = sha256(key, key_len);
         std::memcpy(k, hk.data(), 32);
     } else {
         std::memcpy(k, key, key_len);
     }
 
-    // Build ipad and opad keys.
+    // Tạo khóa đệm trong (ipad) và khóa đệm ngoài (opad).
     std::uint8_t k_ipad[64], k_opad[64];
     for (int i = 0; i < 64; ++i) {
         k_ipad[i] = static_cast<std::uint8_t>(k[i] ^ 0x36u);
         k_opad[i] = static_cast<std::uint8_t>(k[i] ^ 0x5Cu);
     }
 
-    // Inner hash: SHA-256(k_ipad || data)
+    // Băm vòng trong: SHA-256(k_ipad || data)
     detail::Sha256State inner;
     inner.update(k_ipad, 64);
     inner.update(data, data_len);
     auto inner_hash = inner.finalize();
 
-    // Outer hash: SHA-256(k_opad || inner_hash)
+    // Băm vòng ngoài: SHA-256(k_opad || inner_hash)
     detail::Sha256State outer;
     outer.update(k_opad, 64);
     outer.update(inner_hash.data(), 32);

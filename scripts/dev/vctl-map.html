@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VCTL — fleet map</title>
+<style>
+body { font: 1rem system-ui, sans-serif; margin: 1rem; background: #101827; color: #eef2ff; }
+canvas { width: min(100%, 1050px); height: auto; border: 1px solid #64748b; display: block; }
+ul { display: flex; flex-wrap: wrap; gap: 0.75em 2em; padding-left: 1.4em; }
+</style>
+<main>
+  <h1>Fleet map · actual simulated pose</h1>
+  <p id="connection" role="status">Waiting for local map service.</p>
+  <canvas id="world" width="960" height="720" aria-label="Vehicles in the common arena"></canvas>
+  <h2>Configured vehicles</h2>
+  <ul id="vehicles"></ul>
+  <p>Unknown or stale vehicles have no marker. Motion is shown only from the latest fresh observation;
+    a stationary marker does not by itself confirm SAFE.</p>
+</main>
+<script src="/map.js" defer></script>
+</html>

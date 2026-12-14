@@ -19,6 +19,18 @@ struct SimulationConfig {
     double max_accel = 2.0;           // Gia tốc cực đại (m/s^2)
     double friction_decel = 0.8;      // Gia tốc ma sát làm chậm xe khi thả ga (m/s^2)
     double max_steering_angle = 0.52359877559; // 30 độ tính theo radian
+
+    // Cấu hình sân rộng cho nhiều xe (xe lớn hơn để dễ quan sát). Mặc định KHÔNG đổi:
+    // chỉ dùng khi gọi tường minh, các test/demo cũ vẫn dùng SimulationConfig{}.
+    static SimulationConfig open_arena_defaults(double width = 120.0, double height = 90.0) noexcept {
+        SimulationConfig c;
+        c.arena_width = width;
+        c.arena_height = height;
+        c.vehicle_length = 1.2;
+        c.vehicle_width = 0.6;
+        c.wheelbase = 0.85;
+        return c;
+    }
 };
 
 // Chướng ngại vật hình hộp chữ nhật AABB trong sân

@@ -2,6 +2,7 @@
 .DEFAULT_GOAL := help
 
 CXX ?= g++
+NODE ?= node
 CPPFLAGS ?= -Iinclude
 CXXFLAGS ?= -std=c++17 -Wall -Wextra -Wpedantic -O2 -g
 LDFLAGS ?=
@@ -30,11 +31,13 @@ CONTROLLER_TEST_BINS := build/tests/test_controller
 .PHONY: vehicle-application-harness test-vehicle-application test-vehicle-application-real
 .PHONY: vehicle vehicle-runtime-harness test-vehicle-runtime test-vehicle-runtime-real
 .PHONY: test-simulated-backend test-vehicle-simulated-real
-.PHONY: controller test-controller
-.PHONY: test-physics-2d
+.PHONY: controller test-controller test-web-drive test-controller-web-drive test-fleet-script
+.PHONY: test-physics-2d test-simulation-bridge test-web-visualizer test-vehicle-visualizer demo-visualizer
 .PHONY: test-b02
 .PHONY: test-backend-compatibility
 .PHONY: test-hw01-async
+.PHONY: test-spatial-backend test-spatial-real test-dashboard-js test-fleet-map
+.PHONY: test-production-endpoints qualify-spatial-sixteen
 
 help:
 	@printf '%s\n' 'IT4062 Topic 12 - M1/M2 core and M3 routing prototype' \
@@ -69,6 +72,8 @@ help:
 	  'make test-routing-backpressure Run slow-client/TX backpressure TCP tests' \
 	  'make demo-mocks    Print 5-step, no-hardware Server demo' \
 	  'make test           Run all implemented tests' \
+	  'make test-dashboard-js Run required CI browser logic tests (Node.js; fake DOM/fetch)' \
+	  'make qualify-spatial-sixteen Run separate 16-pair production spatial/map qualification' \
 	  'make api-check      Compile shared header declarations only' \
 	  'make clean          Remove build/ outputs'
 
@@ -86,10 +91,13 @@ all: vehicle-network-harness build/tests/test_vehicle_network
 all: vehicle-application-harness build/tests/test_vehicle_application
 all: vehicle vehicle-runtime-harness build/tests/test_vehicle_runtime
 all: build/tests/test_simulated_backend
-all: controller $(CONTROLLER_TEST_BINS)
+all: build/tests/test_physics_2d build/tests/test_simulation_bridge build/tests/test_web_visualizer
+all: build/bin/vctl-demo-visualizer
+all: controller $(CONTROLLER_TEST_BINS) build/tests/test_web_drive
 all: build/tests/test_b02_boundaries build/tests/test_b02_conformance
 all: build/tests/test_backend_compatibility
 all: build/tests/test_hw01_async
+all: build/tests/test_spatial_backend
 
 controller: build/bin/vctl-controller
 
@@ -109,6 +117,22 @@ build/tests/controller_i05e_cli_fixture: tests/controller_i05e_cli_fixture.cpp t
 test-controller: $(CONTROLLER_TEST_BINS)
 	@./build/tests/test_controller
 
+# Web Drive (HTTP loopback for browser keyboard driving): parser/auth/routing + real loopback sockets.
+build/tests/test_web_drive: tests/test_web_drive.cpp $(CONTROLLER_HEADERS)
+	@mkdir -p build/tests
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_web_drive.cpp -o $@
+
+test-web-drive: build/tests/test_web_drive
+	@./build/tests/test_web_drive
+
+# Real vctl-controller process + Python MOCK Server (no OpenSSL): HTTP -> state machine -> wire frames.
+test-controller-web-drive: controller
+	@python3 tests/test_controller_web_drive.py build/bin/vctl-controller
+
+# Launcher script vs STUB binaries (no OpenSSL needed): args, pairs.tsv, PSK/token handling, cleanup.
+test-fleet-script:
+	@python3 tests/test_fleet_script.py
+
 build/tests/test_physics_2d: tests/test_physics_2d.cpp src/backends/physics_2d_model.cpp src/backends/physics_2d_model.hpp $(COMMON)
 	@mkdir -p build/tests
 	$(CXX) $(CPPFLAGS) -I. $(CXXFLAGS) $(LDFLAGS) tests/test_physics_2d.cpp src/backends/physics_2d_model.cpp $(COMMON) -o $@ $(LDLIBS)
@@ -116,12 +140,69 @@ build/tests/test_physics_2d: tests/test_physics_2d.cpp src/backends/physics_2d_m
 test-physics-2d: build/tests/test_physics_2d
 	@./build/tests/test_physics_2d
 
+# Read-only Visualizer: physics model + bridge + HTTP/SSE server (no OpenSSL needed).
+VIS_SOURCES := src/backends/physics_2d_model.cpp src/backends/web_visualizer.cpp
+VIS_HEADERS := src/backends/physics_2d_model.hpp src/backends/web_visualizer.hpp src/backends/web_assets.hpp src/backends/simulation_bridge.hpp
+
+build/tests/test_simulation_bridge: tests/test_simulation_bridge.cpp src/backends/simulation_bridge.hpp src/backends/physics_2d_model.cpp src/backends/physics_2d_model.hpp src/backends/vehicle_hardware_interface.hpp $(SIMULATED_BACKEND) src/backends/simulated_backend.hpp $(wildcard include/vctl/*.hpp)
+	@mkdir -p build/tests
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_simulation_bridge.cpp src/backends/physics_2d_model.cpp $(SIMULATED_BACKEND) -o $@
+
+test-simulation-bridge: build/tests/test_simulation_bridge
+	@./build/tests/test_simulation_bridge
+
+build/tests/test_web_visualizer: tests/test_web_visualizer.cpp $(VIS_SOURCES) $(VIS_HEADERS)
+	@mkdir -p build/tests
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_web_visualizer.cpp $(VIS_SOURCES) -o $@ -pthread
+
+test-web-visualizer: build/tests/test_web_visualizer
+	@./build/tests/test_web_visualizer
+
+build/tests/test_spatial_backend: tests/test_spatial_backend.cpp src/backends/spatial_backend.hpp \
+		src/backends/physics_2d_model.cpp src/backends/physics_2d_model.hpp src/backends/simulation_bridge.hpp \
+		$(SIMULATED_BACKEND) src/backends/simulated_backend.hpp src/backends/vehicle_hardware_interface.hpp
+	@mkdir -p build/tests
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_spatial_backend.cpp src/backends/physics_2d_model.cpp $(SIMULATED_BACKEND) -o $@ $(LDLIBS)
+
+test-spatial-backend: build/tests/test_spatial_backend
+	@./build/tests/test_spatial_backend
+
+test-spatial-real: server vehicle controller
+	@timeout 45s python3 tests/test_spatial_real.py build/bin/vctl-server build/bin/vctl-vehicle-agent build/bin/vctl-controller
+
+test-fleet-map:
+	@timeout 15s python3 tests/test_fleet_map.py
+
+test-dashboard-js:
+	@timeout 30s $(NODE) tests/test_dashboard_logic.js
+	@timeout 15s $(NODE) tests/test_map_logic.js
+
+# Serialize the production scenarios within this recipe; all listeners use per-fixture ports.
+test-production-endpoints: server vehicle controller
+	@set -e; for scenario in logical headless keys three; do \
+	  timeout 45s python3 tests/test_production_integration.py "$$scenario"; \
+	done
+
+qualify-spatial-sixteen: server vehicle controller
+	@timeout 60s python3 tests/test_production_integration.py sixteen
+
+# Real Agent process with VCTL_VISUALIZER_PORT: HTTP/SSE reachable, no Server/Controller needed.
+test-vehicle-visualizer: vehicle
+	@python3 tests/test_vehicle_visualizer.py build/bin/vctl-vehicle-agent
+
+# Standalone demo (no Server/Agent/OpenSSL): physics + Visualizer + keyboard driving from the page.
+demo-visualizer: build/bin/vctl-demo-visualizer
+
+build/bin/vctl-demo-visualizer: src/backends/demo_visualizer.cpp src/controller/command.hpp $(VIS_SOURCES) $(VIS_HEADERS)
+	@mkdir -p build/bin
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) src/backends/demo_visualizer.cpp $(VIS_SOURCES) -o $@ -pthread
+
 vehicle: build/bin/vctl-vehicle-agent
 vehicle-runtime-harness: build/tests/vehicle-runtime-harness
 
-build/bin/vctl-vehicle-agent: src/vehicle/main.cpp $(SIMULATED_BACKEND) src/backends/simulated_backend.hpp $(AGENT_RUNTIME) $(AGENT_HEADERS) $(COMMON) $(wildcard include/vctl/*.hpp)
+build/bin/vctl-vehicle-agent: src/vehicle/main.cpp $(SIMULATED_BACKEND) src/backends/simulated_backend.hpp src/backends/spatial_backend.hpp $(AGENT_RUNTIME) $(AGENT_HEADERS) $(VIS_SOURCES) $(VIS_HEADERS) $(COMMON) $(wildcard include/vctl/*.hpp)
 	@mkdir -p build/bin
-	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) src/vehicle/main.cpp $(SIMULATED_BACKEND) $(AGENT_RUNTIME) $(COMMON) -o $@ -lcrypto
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) src/vehicle/main.cpp $(SIMULATED_BACKEND) $(VIS_SOURCES) $(AGENT_RUNTIME) $(COMMON) -o $@ -pthread -lcrypto
 
 build/tests/test_simulated_backend: tests/test_simulated_backend.cpp tests/test_vehicle_network.cpp $(SIMULATED_BACKEND) src/backends/simulated_backend.hpp $(AGENT_RUNTIME) $(AGENT_HEADERS) $(COMMON) $(wildcard include/vctl/*.hpp)
 	@mkdir -p build/tests
@@ -324,10 +405,12 @@ test: test-vehicle-network test-vehicle-network-real
 test: test-vehicle-application test-vehicle-application-real
 test: test-vehicle-runtime test-vehicle-runtime-real
 test: test-simulated-backend test-vehicle-simulated-real
-test: test-controller
+test: test-controller test-web-drive test-controller-web-drive test-fleet-script
+test: test-physics-2d test-simulation-bridge test-web-visualizer test-vehicle-visualizer
 test: test-b02
 test: test-backend-compatibility
 test: test-hw01-async
+test: test-spatial-backend test-spatial-real test-fleet-map test-production-endpoints
 
 clean:
 	@rm -rf build/
