@@ -528,10 +528,80 @@ def scenario_eof_without_drive_still_ends_session(binary):
     print("PASS backward compatibility: without --drive-port stdin EOF still ends the session")
 
 
+def scenario_watchdog_safe_and_lease_expiry_order(binary):
+    drive_port = free_port()
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(5)
+        proc, key = start_controller(binary, listener.getsockname()[1], drive_port)
+        try:
+            peer = authenticate(listener, key)
+            with peer:
+                st = arm_vehicle(drive_port, peer)
+                e_armed = st["epoch"]
+                code, body = do_set(drive_port, 40, 0, epoch=e_armed)
+                assert code == 200 and body["result"] == "publishing", (code, body)
+                payload, _ = receive_until(peer, 5)
+                last_seq = struct.unpack("!Ihh", payload)[0]
+
+                proc.send_signal(signal.SIGSTOP)
+                try:
+                    proc_status = f"/proc/{proc.pid}/status"
+                    deadline = time.monotonic() + 1.0
+                    while time.monotonic() < deadline:
+                        with open(proc_status, "r", encoding="utf-8") as fh:
+                            if any(line.startswith("State:\tT") for line in fh):
+                                break
+                        time.sleep(0.01)
+                    else:
+                        raise AssertionError("controller did not enter stopped state")
+                    # Vehicle watchdog reports SAFE/CONTROL_TIMEOUT while paused, and the
+                    # 300 ms Web Drive lease expires (< 2000 ms CLI idle).
+                    peer.sendall(frame(9, bytes((0, 5))) +
+                                 frame(8, struct.pack("!IIhh", 10, last_seq, 0, 0)))
+                    time.sleep(0.35)
+                finally:
+                    proc.send_signal(signal.SIGCONT)
+
+                # Monotonic lease expiry must still emit STOP(OPERATOR_IDLE) on resume,
+                # and no CONTROL_STATE may follow STOP.
+                stop_payload, _ = receive_until(peer, 7)
+                stop_seq, stop_reason = struct.unpack("!IB", stop_payload)
+                assert stop_seq > last_seq and stop_reason == 3, (stop_seq, last_seq, stop_reason)
+                assert no_frame(peer, 0.2) is None, "CONTROL_STATE emitted after lease-expiry STOP"
+                st_mid = status_json(drive_port)
+                assert st_mid["op"] == "stopped" and st_mid["vehicle_status"].get("reason") == 5, st_mid
+
+                # Vehicle processes STOP(OPERATOR_IDLE) and reports SAFE/EXPLICIT_STOP(4).
+                peer.sendall(frame(9, bytes((0, 4))) +
+                             frame(8, struct.pack("!IIhh", 11, last_seq, 0, 0)))
+                st = wait_status(
+                    drive_port,
+                    lambda s: (s["op"] == "stopped" and not s["stop_pending"] and
+                               s["vehicle_status"].get("valid") and
+                               s["vehicle_status"].get("control_mode") == 0 and
+                               s["vehicle_status"].get("reason") == 4 and
+                               s["telemetry"].get("valid") and
+                               s["telemetry"].get("applied_throttle") == 0 and
+                               s["telemetry"].get("applied_steering") == 0),
+                    "converged SAFE/EXPLICIT_STOP after watchdog + lease-expiry STOP",
+                )
+                assert st["epoch"] != e_armed, st
+                code, body = do_set(drive_port, 40, 0, epoch=e_armed)
+                assert code == 409 and body["error"] == "stale_epoch", (code, body)
+                assert no_frame(peer, 0.2) is None, "stale epoch produced wire frame"
+        finally:
+            terminate(proc)
+    print("PASS watchdog + lease expiry order: STOP(OPERATOR_IDLE) emitted on resume; "
+          "SAFE/EXPLICIT_STOP(4) converged; stale epoch rejected")
+
+
 if __name__ == "__main__":
     assert len(sys.argv) == 2, "usage: test_controller_web_drive.py build/bin/vctl-controller"
     scenario_startup_refusals(sys.argv[1])
     scenario_eof_without_drive_still_ends_session(sys.argv[1])
     scenario_preauth_rx_phase(sys.argv[1])
     scenario_drive(sys.argv[1])
-    print("test_controller_web_drive: ALL 4 SCENARIOS PASSED (mock Server only; NOT real Server/Agent/browser E2E)")
+    scenario_watchdog_safe_and_lease_expiry_order(sys.argv[1])
+    print("test_controller_web_drive: ALL 5 SCENARIOS PASSED (mock Server only; NOT real Server/Agent/browser E2E)")

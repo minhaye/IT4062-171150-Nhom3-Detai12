@@ -85,6 +85,10 @@ class Fleet:
     def close(self):
         for process in reversed(self.children):
             if process.poll() is None:
+                try:
+                    process.send_signal(signal.SIGCONT)
+                except OSError:
+                    pass
                 process.terminate()
         end = time.monotonic() + 4
         for process in self.children:
@@ -252,19 +256,58 @@ class Pair:
                         return pose
         raise AssertionError("observer closed before snapshot")
 
-    def diagnostic_pose(self, mode, min_speed=0):
+    def drain_agent_trace(self):
+        while True:
+            try:
+                chunk = self.agent.stderr.read(65536)
+            except BlockingIOError:
+                break
+            if not chunk:
+                break
+            self.agent_trace.extend(chunk)
+            if len(self.agent_trace) > 262144:
+                del self.agent_trace[:-131072]
+
+    def complete_agent_lines(self):
+        self.drain_agent_trace()
+        last_nl = self.agent_trace.rfind(b"\n")
+        if last_nl < 0:
+            return []
+        return self.agent_trace[:last_nl].decode(errors="replace").splitlines()
+
+    def diagnostic_pose(self, mode, min_speed=0, reason=None, min_fence=None):
         def probe():
-            if chunk := self.agent.stderr.read(65536):
-                self.agent_trace.extend(chunk)
-                if len(self.agent_trace) > 262144:
-                    del self.agent_trace[:-131072]
-            for line in reversed(self.agent_trace.decode(errors="replace").splitlines()):
+            for line in reversed(self.complete_agent_lines()):
                 if line.startswith("Spatial pose: ") and " v=" in line:
                     pose = dict(field.split("=") for field in line[14:].split())
-                    if int(pose["mode"]) == mode and float(pose["v"]) >= min_speed:
+                    if (int(pose["mode"]) == mode and float(pose["v"]) >= min_speed and
+                            (reason is None or int(pose["reason"]) == reason) and
+                            (min_fence is None or int(pose["fence"]) >= min_fence)):
                         return pose
             return None
-        return wait(probe, f"Agent diagnostic pose pair {self.i} mode={mode}")
+        return wait(probe, f"Agent diagnostic pose pair {self.i} mode={mode} reason={reason}")
+
+    def safe_after_watchdog(self, watchdog_fence):
+        def probe():
+            s = self.status()
+            vs, tele = s.get("vehicle_status", {}), s.get("telemetry", {})
+            if not (s.get("op") == "stopped" and not s.get("stop_pending") and
+                    vs.get("valid") and vs.get("control_mode") == 0 and
+                    tele.get("valid") and tele.get("applied_throttle") == 0 and
+                    tele.get("applied_steering") == 0):
+                return None
+            reason = vs.get("reason")
+            if reason == 5:
+                return s, "CONTROL_TIMEOUT(5)"
+            if reason == 4:
+                for line in reversed(self.complete_agent_lines()):
+                    if line.startswith("Spatial pose: ") and " v=" in line:
+                        pose = dict(field.split("=") for field in line[14:].split())
+                        if (int(pose["fence"]) > watchdog_fence and int(pose["mode"]) == 0 and
+                                int(pose["reason"]) == 4 and float(pose["v"]) == 0.0):
+                            return s, f"EXPLICIT_STOP(4)_after_watchdog_fence_{watchdog_fence}"
+            return None
+        return wait(probe, f"post-watchdog SAFE and neutral accepted target pair {self.i}")
 
     def stationary(self):
         a = wait(lambda: (p := self.pose())["status"] == 0 and p["v"] == 0 and p, "pose after SAFE")
@@ -299,8 +342,13 @@ class Aggregate:
         finally:
             conn.close()
 
-    def fresh(self):
+    def fresh(self, keepalive=None):
+        last_keepalive = 0.0
         def probe():
+            nonlocal last_keepalive
+            if keepalive is not None and time.monotonic() - last_keepalive >= 0.075:
+                keepalive()
+                last_keepalive = time.monotonic()
             assert self.process.poll() is None, "map exited"
             try:
                 status, body = self.request()
@@ -477,7 +525,13 @@ def three_fault_paths(fleet, aggregate):
             p.setting(epoch, 40, source="auto" if p is b else "manual")
         assert all(p.controlled() and p.pose()["v"] > 0 for p in (a, b, c))
         aggregate.start()
-        assert all(v["pose"]["v"] > 0 for v in aggregate.fresh().values())
+        def keep_active():
+            for p, epoch in zip((a, b, c), epochs):
+                p.setting(epoch, 40, source="auto" if p is b else "manual")
+        assert all(v["pose"]["v"] > 0 for v in aggregate.fresh(keepalive=keep_active).values())
+        keep_active()
+        pre_watchdog = a.diagnostic_pose(1, min_speed=0.1)
+        pre_fence = int(pre_watchdog["fence"])
         start = time.monotonic()
         a.controller.send_signal(signal.SIGSTOP)
         try:
@@ -486,12 +540,21 @@ def three_fault_paths(fleet, aggregate):
                 b.setting(epochs[1], 40, source="auto")
                 c.setting(epochs[2], 55)
                 time.sleep(0.067)
+            watchdog_diag = a.diagnostic_pose(0, reason=5, min_fence=pre_fence + 1)
+            watchdog_fence = int(watchdog_diag["fence"])
+            assert float(watchdog_diag["v"]) == 0 and int(watchdog_diag["reason"]) == 5, watchdog_diag
+            b.setting(epochs[1], 40, source="auto")
+            c.setting(epochs[2], 55)
             watchdog_pose = a.stationary()
             assert b.controlled() and c.controlled()
         finally:
             a.controller.send_signal(signal.SIGCONT)
-        a.safe(5)
-        print(f"watchdog via Controller SIGSTOP: SAFE/CONTROL_TIMEOUT, observation_ms={(time.monotonic()-start)*1000:.1f} "
+        _, reason_detail = a.safe_after_watchdog(watchdog_fence)
+        resumed_pose = a.stationary()
+        assert tuple(resumed_pose[k] for k in ("x", "y", "th")) == tuple(watchdog_pose[k] for k in ("x", "y", "th")), (
+            watchdog_pose, resumed_pose)
+        print(f"watchdog via Controller SIGSTOP: pre_fence={pre_fence} watchdog_fence={watchdog_fence} "
+              f"post_resume={reason_detail}, observation_ms={(time.monotonic()-start)*1000:.1f} "
               f"pose={watchdog_pose}, healthy AUTO/manual peers continued", flush=True)
         assert a.request("set", throttle=60, steering=0, source="manual", epoch=epochs[0])[0] == 409
         for pair in (b, c):
