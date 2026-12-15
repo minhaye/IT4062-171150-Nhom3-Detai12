@@ -6,6 +6,8 @@ namespace vctl::vehicle {
 struct RuntimeConfig {
     NetworkConfig network;
     std::chrono::milliseconds reconnect{1000};
+    // Opt-in SAFE confirmation grace for slow device backends (0 = unchanged HW01 behaviour).
+    std::chrono::milliseconds safe_grace{0};
     std::string backend;
 };
 
