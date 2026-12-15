@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""P12: REAL vctl-server + REAL vctl-vehicle-agent (--backend physical) + REAL vctl-controller + the REAL bridge
+process in --mock mode (simulated BLE device). Everything talks over real loopback TCP.
+
+This is NOT a vehicle or Bluetooth test: nothing can move. It shows that the production Controller -> Server ->
+Agent -> PhysicalBackend -> bridge path carries exact mixed duties to the (mock) device, reports accepted axes
+back as telemetry, STOP disarms the device, and neither a STOP nor a lost bridge ever re-arms or replays motion.
+
+Start order matters and is part of the runbook: Server, bridge, Agent, wait until the backend has confirmed its
+first SAFE fence, THEN the Controller. A Controller that goes ONLINE while the backend is still unready makes the
+Agent's first 100 ms telemetry sample meet an unresolved SAFE, which the unchanged HW01 core answers by failing the
+Agent (process exit 1). The mock ACK delay (default 20 ms) keeps STOP confirmation inside one telemetry period;
+slower BLE-like latency is covered by tests/test_physical_agent.cpp and docs/PROPOSAL_SAFE_CONFIRMATION_GRACE.md.
+
+Run: python3 tests/test_physical_e2e.py build/bin/vctl-server build/bin/vctl-vehicle-agent \
+         build/bin/vctl-controller bridge/vctl_ble_bridge.py
+"""
+import json
+import os
+import re
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+SERVER, AGENT, CONTROLLER, BRIDGE = sys.argv[1:5]
+TOKEN = secrets.token_hex(16)
+ACK_MS = os.environ.get("PHYSICAL_E2E_ACK_MS", "20")
+EXCHANGE = re.compile(r"exchange op=(\d+) id=(\d+) left=(-?\d+) right=(-?\d+) armed=(\d)")
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def wait_until(pred, what, timeout=10.0, step=0.05):
+    end, last = time.time() + timeout, None
+    while time.time() < end:
+        try:
+            last = pred()
+            if last:
+                return last
+        except Exception as e:  # noqa: BLE001 - dev test: surface the last observation
+            last = repr(e)
+        time.sleep(step)
+    raise AssertionError(f"timeout waiting for {what}; last={last}")
+
+
+class Stack:
+    def __init__(self, directory):
+        self.dir, self.procs, self.runs = directory, [], {"bridge": 0, "agent": 0, "controller": 0}
+        self.keys = [secrets.token_hex(32), secrets.token_hex(32)]
+        pairs = os.path.join(directory, "pairs.tsv")
+        fd = os.open(pairs, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(f"pair_01\tctl_01\t{self.keys[0]}\tveh_01\t{self.keys[1]}\n")
+        self.srv_port, self.bridge_port, self.drive_port = free_port(), free_port(), free_port()
+        self.spawn("server", [SERVER, "--listen", "127.0.0.1", "--port", str(self.srv_port), "--pairs-file", pairs], {})
+        wait_until(lambda: self._listening(self.srv_port), "server listening")
+        self.start_bridge()
+        self.start_agent()
+        self.wait_backend_ready()
+        self.start_controller()
+
+    @staticmethod
+    def _listening(port):
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=0.3).close()
+            return True
+        except OSError:
+            return False
+
+    def spawn(self, name, argv, env):
+        log = open(os.path.join(self.dir, name + ".log"), "wb")
+        p = subprocess.Popen(argv, env={**os.environ, **env}, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+        self.procs.append((name, p))
+        return p
+
+    def _run_name(self, kind):
+        self.runs[kind] += 1
+        return f"{kind}{self.runs[kind]}"
+
+    def start_bridge(self):
+        name = self._run_name("bridge")
+        self.bridge = self.spawn(name, [sys.executable, "-u", BRIDGE, "--mock", "--mock-ack-ms", ACK_MS,
+                                        "--listen-port", str(self.bridge_port), "--log-level", "DEBUG"], {})
+        self.bridge_log = os.path.join(self.dir, name + ".log")
+        # Wait for the banner, never connect to the port: the bridge accepts exactly one client.
+        wait_until(lambda: "listening on" in open(self.bridge_log, errors="replace").read(), "bridge listening")
+
+    def stop_bridge(self):
+        self.bridge.terminate()
+        self.bridge.wait(timeout=5)
+
+    def start_agent(self):
+        self.ready_mark = len(self.exchanges())            # only exchanges after this point prove readiness
+        self.agent = self.spawn(self._run_name("agent"),
+                                [AGENT, "--host", "127.0.0.1", "--port", str(self.srv_port), "--id", "veh_01",
+                                 "--backend", "physical", "--bridge-host", "127.0.0.1",
+                                 "--bridge-port", str(self.bridge_port), "--reconnect-ms", "200"],
+                                {"VCTL_PSK_HEX": self.keys[1]})
+
+    def wait_backend_ready(self):
+        """The bridge's own startup STOP is exchange 1; the backend's confirmed SAFE fence is a second STOP."""
+        wait_until(lambda: sum(1 for e in self.exchanges()[self.ready_mark:] if e[0] == 3) >= 2,
+                   "backend SAFE fence confirmed")
+        time.sleep(0.1)
+
+    def start_controller(self):
+        self.controller = self.spawn(self._run_name("controller"),
+                                     [CONTROLLER, "--host", "127.0.0.1", "--port", str(self.srv_port), "--id", "ctl_01",
+                                      "--drive-port", str(self.drive_port)],
+                                     {"VCTL_PSK_HEX": self.keys[0], "VCTL_DRIVE_TOKEN": TOKEN})
+        wait_until(lambda: self.status().get("conn") == "authenticated", "controller authenticated")
+
+    def stop_controller(self):
+        self.controller.terminate()
+        self.controller.wait(timeout=5)
+
+    def exchanges(self):
+        """(op, id, left, right, armed) of every device-acknowledged exchange of the current bridge run."""
+        with open(self.bridge_log, errors="replace") as f:
+            return [tuple(int(x) for x in m.groups()) for m in map(EXCHANGE.search, f) if m]
+
+    def close(self):
+        for _, p in self.procs:
+            if p.poll() is None:
+                p.terminate()
+        for _, p in self.procs:
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait(timeout=2)
+
+    def api(self, path, body=None):
+        req = urllib.request.Request(f"http://127.0.0.1:{self.drive_port}{path}", method="GET" if body is None else "POST",
+                                     data=None if body is None else json.dumps(body).encode(),
+                                     headers={"X-VCTL-Token": TOKEN, "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=2) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}")
+
+    def status(self):
+        return self.api("/api/status")[1]
+
+    def wait(self, pred, what, timeout=10.0):
+        return wait_until(lambda: (lambda s: s if pred(s) else None)(self.status()), what, timeout)
+
+    def drive_for(self, seconds, throttle, steering=0):
+        end = time.time() + seconds
+        while time.time() < end:
+            epoch = self.status().get("epoch")
+            self.api("/api/drive", {"action": "set", "throttle": throttle, "steering": steering,
+                                    "epoch": epoch, "source": "manual"})
+            time.sleep(0.05)
+
+    def arm(self, attempts=20):
+        """Deliberate UNSTOP, retried while the backend is not yet ready (NOT_READY is a legitimate refusal)."""
+        self.wait(lambda s: s.get("conn") == "authenticated" and s.get("peer") == "online", "authenticated + online")
+        for _ in range(attempts):
+            self.api("/api/drive", {"action": "unstop", "epoch": self.status()["epoch"]})
+            end = time.time() + 1.0
+            while time.time() < end:
+                if self.status().get("op") in ("armed_wait_input", "publishing"):
+                    return
+                time.sleep(0.05)
+        raise AssertionError(f"never armed: {self.status()}")
+
+
+def safe(s):
+    vs = s.get("vehicle_status", {})
+    return bool(vs.get("valid") and vs["control_mode"] == 0)
+
+
+def controlled(s, throttle=None):
+    vs, t = s.get("vehicle_status", {}), s.get("telemetry", {})
+    return bool(vs.get("valid") and vs["control_mode"] == 1 and t.get("valid") and
+                (throttle is None or t["applied_throttle"] == throttle))
+
+
+def test_exact_duties_telemetry_stop_and_rearm(d):
+    st = Stack(d)
+    try:
+        st.wait(lambda s: s.get("conn") == "authenticated" and s.get("peer") == "online", "online")
+        time.sleep(0.5)
+        # No motion and no ARM/DRIVE before a deliberate UNSTOP: only SAFE fences (STOP) reached the device.
+        assert {e[0] for e in st.exchanges()} <= {3}, st.exchanges()
+        code, _ = st.api("/api/drive", {"action": "set", "throttle": 60, "steering": 0,
+                                        "epoch": st.status()["epoch"], "source": "manual"})
+        assert code == 409, code
+        assert {e[0] for e in st.exchanges()} <= {3}, st.exchanges()
+
+        st.arm()
+        st.drive_for(1.0, 60)
+        s = st.wait(lambda s: controlled(s, 60), "CONTROLLED with accepted throttle 60 in telemetry")
+        assert s["telemetry"]["applied_steering"] == 0, s
+        st.drive_for(0.8, 0, 50)
+        st.wait(lambda s: controlled(s) and s["telemetry"]["applied_steering"] == 50, "accepted steering 50")
+        st.drive_for(0.6, 0, -50)
+
+        first = st.exchanges()
+        ops = [e[0] for e in first]
+        assert ops.count(1) == 1 and ops.index(2) > ops.index(1), ops   # exactly one ARM, before the first DRIVE
+        drives = {(e[2], e[3]) for e in first if e[0] == 2}
+        assert (153, 153) in drives, drives                              # throttle 60 -> 153/153 exactly
+        assert (127, -127) in drives and (-127, 127) in drives, drives   # steering +-50 (127.5 ties toward zero)
+        assert all(e[4] == 1 for e in first if e[0] in (1, 2)), first    # device reported armed for ARM/DRIVE
+
+        # STOP: the device is disarmed by a real STOP exchange. KNOWN LIMITATION of the unchanged HW01 core: a
+        # STOP whose confirmation straddles a 100 ms telemetry sample fails the Agent closed (measured about 20 %
+        # of STOPs at a 20 ms ACK; see docs/PROPOSAL_SAFE_CONFIRMATION_GRACE.md). The safety invariants below
+        # must hold either way; when it happens the operator restarts the Agent, exactly as here.
+        epoch = st.status()["epoch"]
+        code, body = st.api("/api/drive", {"action": "stop"})
+        assert code == 200, (code, body)
+        st.wait(lambda s: s.get("op") == "stopped", "Controller locally STOPPED")
+        wait_until(lambda: st.exchanges()[-1][0] == 3 and st.exchanges()[-1][4] == 0, "device disarmed", 3.0)
+        time.sleep(0.5)
+        agent_died = st.agent.poll() is not None
+        if agent_died:
+            print("NOTE: the unchanged core failed the Agent closed on this STOP (known limitation); restarting it")
+        after_stop = st.exchanges()
+        n = len(after_stop)
+
+        # No resurrection: a late set is refused, nothing new reaches the device, a new UNSTOP is required.
+        code, _ = st.api("/api/drive", {"action": "set", "throttle": 60, "steering": 0,
+                                        "epoch": epoch, "source": "manual"})
+        time.sleep(0.5)
+        assert code == 409, code
+        assert not [e for e in st.exchanges()[n:] if e[0] in (1, 2)], st.exchanges()[n:]   # no ARM, no DRIVE
+        if agent_died:
+            st.start_agent()
+            st.wait_backend_ready()
+        m = len(st.exchanges())
+
+        # Re-arm: fresh ARM then DRIVE again (no replay of the earlier command).
+        st.arm()
+        st.drive_for(0.8, 40)
+        st.wait(lambda s: controlled(s, 40), "CONTROLLED again with throttle 40")
+        ops2 = [e[0] for e in st.exchanges()[m:]]
+        assert ops2.count(1) == 1 and ops2.index(1) < ops2.index(2), ops2
+        assert {(e[2], e[3]) for e in st.exchanges()[m:] if e[0] == 2} == {(102, 102)}, st.exchanges()[m:]
+    finally:
+        st.close()
+
+
+def test_bridge_loss_fails_closed_and_never_resumes(d):
+    st = Stack(d)
+    try:
+        st.arm()
+        st.drive_for(0.8, 50)
+        st.wait(lambda s: controlled(s, 50), "CONTROLLED")
+        st.stop_bridge()                                    # the device link is lost mid-drive
+        # Unchanged HW01 core: an unresolved SAFE at a telemetry sample fails the Agent closed (exit 1).
+        assert wait_until(lambda: st.agent.poll() is not None, "Agent fails closed after bridge loss", 8.0) == 1
+        wait_until(lambda: st.status().get("peer") == "offline", "peer offline")
+        st.stop_controller()
+        st.start_bridge()                                   # brand-new bridge process: disarmed session
+        st.start_agent()                                    # operator restarts the Agent
+        st.wait_backend_ready()
+        st.start_controller()
+        st.wait(lambda s: s.get("peer") == "online", "online again")
+        time.sleep(1.0)
+        assert {e[0] for e in st.exchanges()} <= {3}, st.exchanges()   # only STOP fences: no ARM, no replayed DRIVE
+        assert st.status()["op"] == "stopped", st.status()
+        st.arm()                                            # an explicit new UNSTOP is required
+        st.drive_for(0.8, 30)
+        st.wait(lambda s: controlled(s, 30), "CONTROLLED after explicit re-arm")
+        ops = [e[0] for e in st.exchanges()]
+        assert ops.index(1) < ops.index(2), ops
+        assert {(e[2], e[3]) for e in st.exchanges() if e[0] == 2} == {(76, 76)}, st.exchanges()   # only the new command
+    finally:
+        st.close()
+
+
+def main():
+    for test in (test_exact_duties_telemetry_stop_and_rearm, test_bridge_loss_fails_closed_and_never_resumes):
+        with tempfile.TemporaryDirectory(prefix="vctl-p12-") as d:
+            test(d)
+        print(f"PASS {test.__name__} (mock bridge; no BLE, no vehicle)")
+
+
+if __name__ == "__main__":
+    main()

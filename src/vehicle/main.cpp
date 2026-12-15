@@ -1,4 +1,5 @@
 #include "vehicle/agent_runtime.hpp"
+#include "backends/physical_backend.hpp"
 #include "backends/simulated_backend.hpp"
 #include "backends/simulation_bridge.hpp"
 #include "backends/spatial_backend.hpp"
@@ -150,11 +151,20 @@ bool open_arena_from_env(OpenArenaEnv& out) noexcept {
 //   simulated: backend logic thuần (HW01), không vật lý, không viewer.
 //   spatial  : SimulatedBackend + Physics2DModel trong MỘT backend do Agent sở hữu (F01). `spatial_view` là con
 //              trỏ mượn (chỉ hợp lệ khi runtime còn sở hữu đúng đối tượng đó) để đọc pose cho viewer tùy chọn.
+//   physical : PhysicalBackend over the private TCP link to bridge/vctl_ble_bridge.py (BLE V1 car). The Agent
+//              stays the only VCTL peer; the bridge is not a network peer and may be a MOCK (see its replies).
 std::unique_ptr<vctl::backend::VehicleHardwareInterface> production_backend(
         const std::string& selector, const OpenArenaEnv& arena,
+        const vctl::vehicle::RuntimeConfig& runtime_config,
         const vctl::backend::SpatialBackend*& spatial_view) {
     spatial_view = nullptr;
     if (selector == "simulated") return std::make_unique<vctl::backend::SimulatedBackend>();
+    if (selector == "physical") {
+        vctl::backend::PhysicalConfig physical;
+        physical.host = runtime_config.bridge_host;
+        physical.port = runtime_config.bridge_port;
+        return std::make_unique<vctl::backend::PhysicalBackend>(std::move(physical));
+    }
     if (selector == "spatial") {
         const vctl::backends::SimulationConfig config = arena.enabled
             ? vctl::backends::SimulationConfig::open_arena_defaults(arena.width, arena.height)
@@ -176,8 +186,9 @@ std::unique_ptr<vctl::backend::VehicleHardwareInterface> production_backend(
 int run(int argc, char** argv) {
     vctl::vehicle::RuntimeConfig config;
     if (!vctl::vehicle::parse_runtime_config(argc, argv, config)) {
-        std::cerr << "Invalid Vehicle configuration: require canonical --id, --backend simulated and valid VCTL_PSK_HEX; "
-                     "optional --host, --port, --connect-timeout-ms, --auth-timeout-ms, --reconnect-ms.\n";
+        std::cerr << "Invalid Vehicle configuration: require canonical --id, --backend simulated|spatial|physical and valid "
+                     "VCTL_PSK_HEX; optional --host, --port, --connect-timeout-ms, --auth-timeout-ms, --reconnect-ms; "
+                     "--bridge-host (IPv4) and --bridge-port only with --backend physical.\n";
         return 2;
     }
     int visualizer_port = 0;
@@ -199,7 +210,7 @@ int run(int argc, char** argv) {
         return 2;
     }
     const vctl::backend::SpatialBackend* spatial = nullptr;
-    auto backend = production_backend(config.backend, arena, spatial);
+    auto backend = production_backend(config.backend, arena, config, spatial);
     if (!backend) {
         std::cerr << "Vehicle startup refused: unsupported production backend.\n";
         return 1;

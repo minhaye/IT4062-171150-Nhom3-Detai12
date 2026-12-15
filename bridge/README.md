@@ -1,0 +1,93 @@
+# VCTL BLE bridge (Windows host) — private TCP link to the BLE V1 car
+
+Status: **implemented and tested against a simulated BLE device only.** Real Bluetooth and the
+vehicle are **NOT TESTED** (Dev1 hardware acceptance, matrix item P13).
+
+The bridge is not a VCTL peer. The Linux Vehicle Agent (`PhysicalBackend`) keeps all VCTL
+authentication, sequencing, SAFE fencing and freshness. The bridge turns each request into exactly
+one BLE V1 exchange and returns exactly one reply. It never retries, replays or refreshes motion.
+
+```
+Linux VM: Agent / PhysicalBackend --TCP (this file)--> Windows: vctl_ble_bridge.py --BLE V1--> ESP32 car
+```
+
+`ble_car.py` is the unmodified BLE V1 baseline supplied by Dev1 (SHA-256
+`a302b4c02bfd143bedefaab12de1137de7d111c0d17a63066082bc8c4843689a`). Its device contract is in
+Dev1's `PROTOCOL.md` (7-byte command, 5-byte ACK, 350 ms ACK timeout, one exchange in flight).
+
+## Run
+
+```text
+# no Bluetooth, nothing can move (prints "MOCK MODE", replies carry mock=1)
+python vctl_ble_bridge.py --mock --listen-host <private-IP> --listen-port 9500
+
+# real BLE (Windows, bench only, wheels lifted, physical power cutoff in reach)
+pip install "bleak>=1.0,<4"
+python vctl_ble_bridge.py --listen-host <private-IP> --listen-port 9500
+```
+
+* `--listen-host` must be a literal IP of the interface reachable from the VM (host-only/NAT/bridged
+  adapter). Wildcard addresses (`0.0.0.0`, `::`) are refused: this endpoint has no authentication.
+  Restrict the Windows firewall rule to the VM's IP. Default is loopback.
+* One client at a time. A second connection is closed immediately.
+* `--idle-stop-ms` (default 450, range 50–599): if the device is armed and no fresh ARM/DRIVE arrives
+  for this long, the bridge sends STOP and reports `err=8`. It never re-sends the last duty.
+* `--ble-name`, `--ble-address`, `--scan-timeout` select the device; no MAC is hard-coded.
+
+## TCP wire format (little endian, fixed size, no resynchronisation)
+
+Request, 10 bytes `<BBIhh`: `magic=0xB5, op, id(u32), left(i16), right(i16)`.
+Reply, 13 bytes `<BBIBBBBBH`: `magic=0xB6, op, id, ok, err, armed, ready, mock, rtt_ms(u16)`.
+
+| op | meaning | args |
+|---|---|---|
+| 1 ARM | BLE ARM (no movement) | left=right=0 |
+| 2 DRIVE | signed duty −255..255 each side (0/0 = neutral, stays armed) | left, right |
+| 3 STOP | disarm; always forwarded | 0, 0 |
+| 4 PING | no motion refresh | 0, 0 |
+| 0x10 STATUS (reply only, id 0) | unsolicited: startup ready, device fault, idle watchdog | – |
+
+* `id` is chosen by the client, strictly increasing per connection (no wrap, no reuse). It is
+  independent of VCTL sequences and of the BLE sequence (which the bridge owns, starting at 1).
+* `ok=1` means the **device acknowledged** that exact exchange (BLE ACK status 0, matching op and
+  sequence). A socket write is never a success. `armed` is the device-confirmed state after it.
+  `rtt_ms` is the measured write-to-ACK time, not motor response time.
+* `ready=1` only after the BLE session is subscribed and a STOP was acknowledged (startup fence).
+  A fresh connection is always disarmed.
+
+| err | name | session effect |
+|---|---|---|
+| 0 | ok | – |
+| 2 | range | request refused (|duty|>255, or arguments on a non-DRIVE op); session continues |
+| 3 | not-ready | DRIVE while disarmed, ARM while armed, or session not ready; no BLE write |
+| 4 | device | BLE timeout/wrong or duplicate ACK/rejection/link loss: session fault, STATUS(ready=0), STOP attempted, TCP closed |
+| 5 | superseded | request was never sent to the device because a newer one (or STOP) replaced it |
+| 7 | session-closed | pending request dropped by a device fault |
+| 8 | idle-watchdog | STATUS only: bridge sent STOP (`armed=0`) |
+| 9 | start-failed | STATUS only: BLE start failed, TCP closed |
+
+A bad magic, unknown op or non-increasing id closes the connection without a reply (a fixed-size
+stream cannot be resynchronised) and attempts STOP.
+
+## Ordering and priority
+
+One BLE exchange is in flight. Beyond it the bridge keeps **one** latest unsent ARM/DRIVE/PING slot
+and **one** STOP slot, so memory is bounded and no stale motion is queued. A new request supersedes
+the unsent one (reply `err=5`). STOP supersedes everything unsent and runs next; it cannot cancel an
+exchange already on the radio (up to the 350 ms ACK timeout). Every request gets exactly one reply.
+
+On client EOF, malformed input, send failure or any device fault the bridge makes a bounded
+best-effort STOP and closes. If the radio is unreachable the firmware lease (300 ms) and armed
+heartbeat (600 ms) are the only fallback; this is not a certified stop-time bound.
+
+## Tests
+
+```text
+python -m unittest discover -s bridge/tests -v      # or: make test-bridge
+```
+
+Real loopback TCP against `SimBleClient` (firmware-like ACKs with injected delay and faults); no
+Bluetooth or Windows needed. Covers split/coalesced frames, malformed input, range, second client,
+EOF, ACK delays 70/90/140/160 ms and over budget, silent/wrong/duplicate/rejected ACK, link loss,
+STOP priority, latest-only under a 20 Hz stream, idle watchdog, reconnect without replay.
+Not covered (NOT RUN): real Bleak/Windows BLE, VM-to-host routing and firewall, the physical car.

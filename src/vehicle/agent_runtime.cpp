@@ -1,5 +1,6 @@
 #include "vehicle/agent_runtime.hpp"
 
+#include <arpa/inet.h>
 #include <poll.h>
 #include <algorithm>
 #include <charconv>
@@ -20,16 +21,25 @@ bool number(std::string_view text, int& value) noexcept {
 bool parse_runtime_config(int argc, char** argv, RuntimeConfig& config) noexcept {
     try {
         config = RuntimeConfig{};
+        bool bridge_option = false;
         for (int i = 1; i < argc; i += 2) {
             if (i + 1 == argc) return false;
             const std::string_view flag = argv[i], value = argv[i + 1];
             if (flag == "--host") config.network.host = value;
             else if (flag == "--id") config.network.client_id = value;
             else if (flag == "--backend") config.backend = value;
-            else {
+            else if (flag == "--bridge-host") {
+                in_addr address{};
+                config.bridge_host = value;
+                if (::inet_pton(AF_INET, config.bridge_host.c_str(), &address) != 1) return false;
+                bridge_option = true;
+            } else {
                 int n = 0;
                 if (!number(value, n)) return false;
-                if (flag == "--port" && n > 0 && n <= 65535)
+                if (flag == "--bridge-port" && n > 0 && n <= 65535) {
+                    config.bridge_port = static_cast<std::uint16_t>(n);
+                    bridge_option = true;
+                } else if (flag == "--port" && n > 0 && n <= 65535)
                     config.network.port = static_cast<std::uint16_t>(n);
                 else if (flag == "--connect-timeout-ms" && n > 0) config.network.connect_timeout = std::chrono::milliseconds(n);
                 else if (flag == "--auth-timeout-ms" && n > 0) config.network.auth_timeout = std::chrono::milliseconds(n);
@@ -38,7 +48,10 @@ bool parse_runtime_config(int argc, char** argv, RuntimeConfig& config) noexcept
             }
         }
         // Recognized selector is NOT a claim that its implementation exists.
-        return (config.backend == "simulated" || config.backend == "spatial") && valid_network_config(config.network);
+        // --bridge-* options only make sense for the physical backend (never silently ignored).
+        if (bridge_option && config.backend != "physical") return false;
+        return (config.backend == "simulated" || config.backend == "spatial" || config.backend == "physical") &&
+               valid_network_config(config.network);
     } catch (...) { return false; }
 }
 

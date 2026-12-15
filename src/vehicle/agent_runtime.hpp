@@ -7,6 +7,9 @@ struct RuntimeConfig {
     NetworkConfig network;
     std::chrono::milliseconds reconnect{1000};
     std::string backend;
+    // Only for --backend physical: private TCP link to bridge/vctl_ble_bridge.py (literal IPv4 address).
+    std::string bridge_host = "127.0.0.1";
+    std::uint16_t bridge_port = 9500;
 };
 
 // CLI validation includes credentials but performs no DNS or backend operation.
