@@ -24,7 +24,11 @@ private:
 
 class AgentApplication final : public NetworkApplication {
 public:
-    explicit AgentApplication(std::unique_ptr<backend::VehicleHardwareInterface> backend);
+    // safe_confirmation_grace == 0 (default) keeps the HW01 rule: an unresolved SAFE at a 100 ms telemetry
+    // sample retires the session. A device backend whose SAFE confirmation takes longer than one telemetry
+    // period (BLE) may opt in to a bounded grace; see docs/PROPOSAL_SAFE_CONFIRMATION_GRACE.md.
+    explicit AgentApplication(std::unique_ptr<backend::VehicleHardwareInterface> backend,
+                              std::chrono::milliseconds safe_confirmation_grace = std::chrono::milliseconds(0));
     ~AgentApplication() override;
     AgentApplication(const AgentApplication&) = delete;
     AgentApplication& operator=(const AgentApplication&) = delete;
@@ -56,11 +60,14 @@ private:
     void event(const backend::Event& event, TimePoint now) noexcept;
     bool confirmed_neutral() const noexcept;
     bool coherent_snapshot() const noexcept;
+    bool tolerate_pending_safe(TimePoint now) const noexcept;
     void sample_telemetry() noexcept;
     bool enqueue(protocol::Message message) noexcept;
     void status(bool activation = false) noexcept;
 
     std::unique_ptr<backend::VehicleHardwareInterface> backend_;
+    std::chrono::milliseconds safe_grace_{0};
+    std::optional<TimePoint> safe_unresolved_since_; // oldest unresolved SAFE; never restarted by newer fences
     VehicleSafety safety_{false};
     std::optional<VehicleSafety::BackendCommand> candidate_;
     std::optional<VehicleSafety::BackendCommand> active_;

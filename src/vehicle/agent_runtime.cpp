@@ -57,7 +57,7 @@ bool parse_runtime_config(int argc, char** argv, RuntimeConfig& config) noexcept
 
 AgentRuntime::AgentRuntime(RuntimeConfig config, NetworkObserver& observer,
                            std::unique_ptr<backend::VehicleHardwareInterface> backend)
-    : config_(std::move(config)), application_(std::move(backend)),
+    : config_(std::move(config)), application_(std::move(backend), config_.safe_grace),
       network_(config_.network, observer, &application_) {}
 
 AgentRuntime::~AgentRuntime() {

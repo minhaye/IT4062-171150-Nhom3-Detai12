@@ -13,8 +13,9 @@ bool same(backend::Token token, const backend::Command& command) noexcept {
 }
 } // namespace
 
-AgentApplication::AgentApplication(std::unique_ptr<backend::VehicleHardwareInterface> backend)
-    : backend_(std::move(backend)) {
+AgentApplication::AgentApplication(std::unique_ptr<backend::VehicleHardwareInterface> backend,
+                                   std::chrono::milliseconds safe_confirmation_grace)
+    : backend_(std::move(backend)), safe_grace_(safe_confirmation_grace) {
     if (!backend_) throw std::invalid_argument("Agent requires an owned backend");
     const auto now = Clock::now();
     backend_->initialize(now);
@@ -52,6 +53,7 @@ void AgentApplication::request_safe(backend::SafeCause cause, TimePoint now) noe
     safety_.set_backend_ready(false); // arming gate, not backend health
     telemetry_.reset();
     confirmed_fence_ = 0;
+    if (!safe_unresolved_since_) safe_unresolved_since_ = now;   // the oldest unresolved SAFE keeps its deadline
     if (fence_ == std::numeric_limits<std::uint64_t>::max()) {
         // Never wrap a fence; inhibit further network/application work.
         failed_ = true;
@@ -144,6 +146,18 @@ bool AgentApplication::coherent_snapshot() const noexcept {
         safety_.last_applied_control_seq() == active_->sequence && safety_.status().control_mode == 1;
 }
 
+// Opt-in only (grace > 0). An honest, backend-owned SAFE confirmation that is still in flight is not an
+// inconsistency: the sample is dropped (never encoded from unknown values) and retried on the next service
+// turn, until the oldest unresolved SAFE exceeds the grace. A fault, a backend that claims readiness
+// without a pending SAFE, or an expired grace take the unchanged HW01 path (fault, one bounded SAFE turn,
+// then session retirement).
+bool AgentApplication::tolerate_pending_safe(TimePoint now) const noexcept {
+    if (safe_grace_.count() <= 0 || faulted_ || !safe_unresolved_since_ || confirmed_fence_ == fence_) return false;
+    if (now - *safe_unresolved_since_ >= safe_grace_) return false;
+    const auto s = backend_->snapshot();
+    return s.ready && !s.faulted && s.safe_pending;
+}
+
 void AgentApplication::telemetry_started(std::uint32_t sequence) noexcept {
     if (telemetry_ && telemetry_->telemetry_seq == sequence) {
         telemetry_started_session_ = true;
@@ -156,6 +170,7 @@ void AgentApplication::sample_telemetry() noexcept {
         Clock::now() < *telemetry_deadline_) return;
     // service() already performed the one pre-sample bounded event turn.
     if (!coherent_snapshot()) {
+        if (tolerate_pending_safe(Clock::now())) { telemetry_.reset(); return; }
         if (!faulted_) fault(backend::FaultCode::InconsistentAcceptance, Clock::now());
         turn(); // only one additional bounded SAFE confirmation attempt
         if (!coherent_snapshot()) {
@@ -181,7 +196,7 @@ void AgentApplication::event(const backend::Event& value, TimePoint now) noexcep
     if (const auto* f = std::get_if<backend::Fault>(&value)) {
         fault(f->code, now);
     } else if (const auto* safe = std::get_if<backend::SafeApplied>(&value)) {
-        if (safe->request_id == fence_) confirmed_fence_ = fence_;
+        if (safe->request_id == fence_) { confirmed_fence_ = fence_; safe_unresolved_since_.reset(); }
     } else if (std::holds_alternative<backend::Ready>(value)) {
         if (!faulted_ && confirmed_neutral()) {
             ready_ = true; safety_.set_backend_ready(true);
