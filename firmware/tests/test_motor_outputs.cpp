@@ -115,6 +115,16 @@ void test_session_and_calibration() {
     assert(fresh.generation != old.generation && !fresh.pending && !fresh.overflow && !fresh.subscribed);
     box.subscribe(7, true);
     assert(box.take().subscribed);
+    Mail oversize_stop;
+    oversize_stop.data[0] = STOP;
+    oversize_stop.size = CMD_SIZE + 1;
+    box.receive(7, oversize_stop);
+    const auto bad = box.take();
+    Gate gate;
+    gate.armed = true;
+    gate.left = gate.right = 70;
+    assert(gate.command(bad.mail.data.data(), bad.mail.size, 0, 0) == BAD_FRAME);
+    assert(!gate.armed && !gate.left && !gate.right && gate.fault);
     box.failed_ack();
     assert(!box.current(fresh) && box.take().overflow);
     box.subscribe(7, false);

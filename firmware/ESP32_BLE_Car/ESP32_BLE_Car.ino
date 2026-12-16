@@ -173,7 +173,11 @@ void setup() {
     // any old notify call. This prevents reusing its connection handle for an ACK.
     server->advertiseOnDisconnect(false);
     auto* service = server->createService(SERVICE);
-    auto* cmd = service->createCharacteristic(CMD, NIMBLE_PROPERTY::WRITE, car::CMD_SIZE);
+    // Admit the full BLE attribute range to the callback so malformed writes,
+    // including an oversize STOP, reach the gate and clear motion. Only the
+    // exact seven-byte V1 frame may be accepted by the gate.
+    constexpr size_t ATT_VALUE_MAX = 512;
+    auto* cmd = service->createCharacteristic(CMD, NIMBLE_PROPERTY::WRITE, ATT_VALUE_MAX);
     cmd->setCallbacks(&command_callbacks);
     ack_char = service->createCharacteristic(ACK, NIMBLE_PROPERTY::NOTIFY, car::ACK_SIZE);
     ack_char->setCallbacks(&ack_callbacks);
