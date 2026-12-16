@@ -458,3 +458,17 @@ test: test-bridge test-physical-backend test-physical-e2e test-tui test-controll
 
 clean:
 	@rm -rf build/
+
+# Native firmware logic only. The separate Arduino compile is in the physical runbook.
+.PHONY: test-firmware-native
+test-firmware-native: build/tests/test_firmware_gate build/tests/test_firmware_outputs
+	@./build/tests/test_firmware_gate
+	@./build/tests/test_firmware_outputs
+
+build/tests/test_firmware_gate: firmware/tests/test_gate.cpp firmware/ESP32_BLE_Car/control_gate.h
+	@mkdir -p build/tests
+	$(CXX) $(CXXFLAGS) -Ifirmware/ESP32_BLE_Car $< -o $@
+
+build/tests/test_firmware_outputs: firmware/tests/test_motor_outputs.cpp $(wildcard firmware/libraries/It4062Drive/src/*.h) firmware/ESP32_BLE_Car/control_gate.h firmware/ESP32_BLE_Car/session_mailbox.h
+	@mkdir -p build/tests
+	$(CXX) $(CXXFLAGS) -Ifirmware/ESP32_BLE_Car -Ifirmware/libraries/It4062Drive/src $< -o $@

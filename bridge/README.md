@@ -27,7 +27,7 @@ python vctl_ble_bridge.py --listen-host <private-IP> --listen-port 9500
 ```
 
 * `--listen-host` must be a literal IP of the interface reachable from the VM (host-only/NAT/bridged
-  adapter). Wildcard addresses (`0.0.0.0`, `::`) are refused: this endpoint has no authentication.
+  adapter). Bind candidates are loopback and RFC 1918 private IPv4. The bridge endpoint has no authentication.
   Restrict the Windows firewall rule to the VM's IP. Default is loopback.
 * One client at a time. A second connection is closed immediately.
 * `--idle-stop-ms` (default 450, range 50–599): if the device is armed and no fresh ARM/DRIVE arrives

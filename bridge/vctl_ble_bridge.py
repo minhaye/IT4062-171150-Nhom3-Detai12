@@ -70,8 +70,9 @@ def validate_listen_host(host):
         address = ipaddress.ip_address(host)
     except ValueError:
         raise ValueError("listen host must be a literal IP address of a private interface")
-    if address.is_unspecified:
-        raise ValueError("refusing to bind a wildcard address; use the private VM-facing interface IP")
+    private_networks = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
+    if address.version != 4 or not (address.is_loopback or any(address in net for net in private_networks)):
+        raise ValueError("listen host must be a loopback or RFC 1918 VM-facing IPv4 address")
     return host
 
 

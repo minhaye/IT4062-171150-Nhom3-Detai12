@@ -128,13 +128,14 @@ void PhysicalBackend::initialize(TimePoint now) noexcept {
     // Zero numeric defaults are not confirmation. Wait for the Agent startup fence and a real STOP.
 }
 
-SubmitResult PhysicalBackend::submit_control(const Command& command, TimePoint) noexcept {
+SubmitResult PhysicalBackend::submit_control(const Command& command, TimePoint now) noexcept {
     if (stopped_ || !initialized_) return SubmitResult::NotReady;
     if (state_.faulted) return SubmitResult::Faulted;
     if (!state_.ready || state_.safe_pending || link_ != Link::Up) return SubmitResult::NotReady;
     if (command.sequence == 0 || command.epoch == 0 || !normalized(command.throttle) ||
         !normalized(command.steering)) return SubmitResult::InvalidCommand;
     next_ = command;                       // replaces only the unsent slot; token and axes are never rewritten
+    queued_at_ = now;
     return SubmitResult::Queued;
 }
 
@@ -220,6 +221,11 @@ void PhysicalBackend::handle_frame(const std::uint8_t* f, TimePoint now) noexcep
     const std::uint8_t op = f[1], err = f[7];
     const std::uint32_t id = le32(f + 2);
     if (f[6] > 1 || f[8] > 1 || f[9] > 1 || f[10] > 1) { fail_link(FaultCode::DeviceFault, now); return; }
+    if ((f[6] == 1) != (err == 0) || (f[6] == 1 && f[9] == 0) ||
+        (op == OP_STATUS && id != 0)) {
+        fail_link(FaultCode::InconsistentAcceptance, now);
+        return;
+    }
     if (op == OP_STATUS) handle_status(f[6] == 1, err, f[8] == 1, f[9] == 1, f[10] == 1, now);
     else handle_reply(op, id, f[6] == 1, err, f[8] == 1, now);
 }
@@ -273,6 +279,13 @@ void PhysicalBackend::issue_work(TimePoint now) noexcept {
     if (state_.faulted && !fault_reported_) return;                // observe the fault before any SAFE progress
     if (need_stop()) { send_request(OP_STOP, 0, 0, safe_->request_id, std::nullopt, now); return; }
     if (state_.safe_pending || !state_.ready || state_.faulted || !next_) return;
+    // ARM may consume the unissued command's entire freshness window even
+    // while the Agent continues receiving newer input. Fail closed and fence
+    // the now-armed device rather than issue that aged setpoint.
+    if (now - queued_at_ >= vehicle::VehicleSafety::CONTROL_TIMEOUT) {
+        fault(FaultCode::AcceptanceTimeout);
+        return;
+    }
     if (!device_armed_) { send_request(OP_ARM, 0, 0, 0, std::nullopt, now); return; }   // ARM never moves
     issued_ = next_;
     next_.reset();
@@ -305,10 +318,12 @@ void PhysicalBackend::pump_link(TimePoint now) noexcept {
         if (link_ == Link::AwaitStatus && now >= link_deadline_) fail_link(FaultCode::LinkLost, now);
         break;
     case Link::Up:
+        if (out_.active && now >= out_.deadline) {
+            fail_link(out_.op == OP_STOP ? FaultCode::SafeTimeout : FaultCode::AcceptanceTimeout, now);
+            break;
+        }
         flush(now);
         if (link_ == Link::Up) read_replies(now);
-        if (link_ == Link::Up && out_.active && now >= out_.deadline)
-            fail_link(out_.op == OP_STOP ? FaultCode::SafeTimeout : FaultCode::AcceptanceTimeout, now);
         break;
     case Link::Idle:
         break;
@@ -332,11 +347,12 @@ void PhysicalBackend::maybe_recover() noexcept {
 void PhysicalBackend::service(TimePoint now) noexcept {
     if (!initialized_ || stopped_) return;
     last_service_ = now;
-    pump_link(now);
     if (need_stop() && !safe_timeout_reported_ && now >= safe_since_ + config_.safe_timeout) {
         safe_timeout_reported_ = true;     // reported once per unresolved episode; never restarted by newer fences
         fault(FaultCode::SafeTimeout);
+        return;                             // report expiry before processing any late reply
     }
+    pump_link(now);
     issue_work(now);
     maybe_recover();
 }

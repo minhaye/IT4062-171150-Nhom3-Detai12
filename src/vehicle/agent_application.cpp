@@ -120,7 +120,11 @@ std::optional<AgentApplication::TimePoint> AgentApplication::next_deadline() con
     auto next = backend_->next_deadline();
     const auto freshness = safety_.control_deadline();
     if (freshness && (!next || *freshness < *next)) next = freshness;
-    if (telemetry_deadline_ && (!next || *telemetry_deadline_ < *next)) next = telemetry_deadline_;
+    if (telemetry_deadline_ && !failed_) {
+        const auto deadline = telemetry_deferred_for_safe_ && safe_unresolved_since_
+            ? *safe_unresolved_since_ + safe_grace_ : *telemetry_deadline_;
+        if (!next || deadline < *next) next = deadline;
+    }
     return next;
 }
 
@@ -155,7 +159,9 @@ bool AgentApplication::tolerate_pending_safe(TimePoint now) const noexcept {
     if (safe_grace_.count() <= 0 || faulted_ || !safe_unresolved_since_ || confirmed_fence_ == fence_) return false;
     if (now - *safe_unresolved_since_ >= safe_grace_) return false;
     const auto s = backend_->snapshot();
-    return s.ready && !s.faulted && s.safe_pending;
+    return ready_ && s.ready && !s.faulted && s.safe_pending && s.last_safe_request_id < fence_ &&
+           s.throttle >= -100 && s.throttle <= 100 && s.steering >= -100 && s.steering <= 100 &&
+           (!s.applied_known || s.active_control || (s.throttle == 0 && s.steering == 0));
 }
 
 void AgentApplication::telemetry_started(std::uint32_t sequence) noexcept {
@@ -170,7 +176,11 @@ void AgentApplication::sample_telemetry() noexcept {
         Clock::now() < *telemetry_deadline_) return;
     // service() already performed the one pre-sample bounded event turn.
     if (!coherent_snapshot()) {
-        if (tolerate_pending_safe(Clock::now())) { telemetry_.reset(); return; }
+        if (tolerate_pending_safe(Clock::now())) {
+            telemetry_.reset();
+            telemetry_deferred_for_safe_ = true;
+            return;
+        }
         if (!faulted_) fault(backend::FaultCode::InconsistentAcceptance, Clock::now());
         turn(); // only one additional bounded SAFE confirmation attempt
         if (!coherent_snapshot()) {
@@ -178,8 +188,9 @@ void AgentApplication::sample_telemetry() noexcept {
             return; // network retires/fences, never encodes unknown defaults
         }
     }
-    // Server requires the first RECEIVED sample to be1. Until its first byte,
-    // replace payload truth but reserve1, even across Controller OFFLINE/SAFE.
+    telemetry_deferred_for_safe_ = false;
+    // Server requires the first RECEIVED sample to be 1. Until its first byte,
+    // replace payload truth but reserve 1, even across Controller OFFLINE/SAFE.
     const auto sequence = telemetry_started_session_ ? telemetry_sequence_.next() :
         std::optional<std::uint32_t>{1};
     if (!sequence) { telemetry_.reset(); failed_ = true; return; }
@@ -196,7 +207,14 @@ void AgentApplication::event(const backend::Event& value, TimePoint now) noexcep
     if (const auto* f = std::get_if<backend::Fault>(&value)) {
         fault(f->code, now);
     } else if (const auto* safe = std::get_if<backend::SafeApplied>(&value)) {
-        if (safe->request_id == fence_) { confirmed_fence_ = fence_; safe_unresolved_since_.reset(); }
+        if (safe->request_id != fence_) return;
+        if (safe_grace_.count() > 0 && !faulted_ && safe_unresolved_since_ &&
+            now - *safe_unresolved_since_ >= safe_grace_) {
+            fault(backend::FaultCode::SafeTimeout, now);
+            return;
+        }
+        confirmed_fence_ = fence_;
+        safe_unresolved_since_.reset();
     } else if (std::holds_alternative<backend::Ready>(value)) {
         if (!faulted_ && confirmed_neutral()) {
             ready_ = true; safety_.set_backend_ready(true);
@@ -293,6 +311,7 @@ void AgentApplication::network_event(const NetworkEvent& value) noexcept {
         authenticated_ = true; // never arm or emit an initial status
         telemetry_sequence_ = TelemetrySequence{1};
         telemetry_started_session_ = false;
+        telemetry_deferred_for_safe_ = false;
         telemetry_.reset(); telemetry_deadline_.reset();
     } else if (value.kind == NetworkEventKind::Disconnected) {
         authenticated_ = false; head_ = count_ = 0; last_status_.reset();
@@ -308,6 +327,7 @@ void AgentApplication::network_event(const NetworkEvent& value) noexcept {
         } else if (!safety_.peer_active()) {
             safety_.peer_online();
             request_safe(backend::SafeCause::SessionChange, now);
+            telemetry_deferred_for_safe_ = false;
             telemetry_deadline_ = now + std::chrono::milliseconds(100);
             status(true);
         }

@@ -742,6 +742,7 @@ int main(int argc, char* argv[]) {
                 break;
             }
             case Key::Stop:
+                latest_telemetry.valid = false;
                 tui_intent.clear();
                 (void)apply_command(vctl::controller::CmdStop{}, now);
                 break;
@@ -750,7 +751,10 @@ int main(int argc, char* argv[]) {
                 (void)apply_command(vctl::controller::CmdUnstop{}, now);
                 break;
             case Key::PowerUp: case Key::PowerDown:
-                if (tui_intent.change_power(key)) std::cout << "[POWER] " << tui_intent.power() << "%\n";
+                if (latest_telemetry.valid && latest_telemetry.applied_throttle == 0 &&
+                    latest_telemetry.applied_steering == 0 &&
+                    age_ms(latest_telemetry.received, now) <= tui_ns::STALE_AFTER_MS &&
+                    tui_intent.change_power(key)) std::cout << "[POWER] " << tui_intent.power() << "%\n";
                 break;
             case Key::Quit:
                 tui_intent.clear();
@@ -1020,7 +1024,9 @@ int main(int argc, char* argv[]) {
                                     m.telemetry_seq <= latest_telemetry.telemetry_seq ||
                                     m.applied_throttle < -100 || m.applied_throttle > 100 ||
                                     m.applied_steering < -100 || m.applied_steering > 100) return;
-                                latest_telemetry.valid = true;
+                                latest_telemetry.valid = !tui ||
+                                    state_machine.operator_state() != vctl::controller::OperatorState::Stopped ||
+                                    (m.applied_throttle == 0 && m.applied_steering == 0);
                                 latest_telemetry.received = SteadyClock::now();
                                 latest_telemetry.telemetry_seq = static_cast<long long>(m.telemetry_seq);
                                 latest_telemetry.applied_throttle = static_cast<long long>(m.applied_throttle);

@@ -155,6 +155,17 @@ void test_ack_delays() {
         CHECK(f.count<Fault>() == 0);
     }
     std::cout << "PASS P05 serial ARM+DRIVE accepted for ACK delays 70/90/140/160 ms (no fault)\n";
+    Fx slow_arm([](PhysicalConfig&) {});
+    CHECK(slow_arm.boot());
+    slow_arm.bridge.delay = 280ms;
+    slow_arm.submit(1, 70, 0);
+    CHECK(slow_arm.run(1500ms, [&] { return slow_arm.count<Fault>() == 1; }));
+    CHECK(slow_arm.all<Fault>()[0].code == FaultCode::AcceptanceTimeout);
+    CHECK(slow_arm.ops(1) == 1 && slow_arm.ops(2) == 0 && slow_arm.count<Accepted>() == 0);
+    slow_arm.b->request_safe({2, SafeCause::BackendFault}, Clock::now());
+    CHECK(slow_arm.run(1500ms, [&] { return slow_arm.count<Recovered>() == 1; }));
+    CHECK(slow_arm.ops(2) == 0 && slow_arm.b->snapshot().last_safe_request_id == 2);
+    std::cout << "PASS P05 slow ARM cannot issue aged DRIVE, even with a successful ARM ACK\n";
 }
 
 void test_timeout_then_recovery_no_replay() {
@@ -243,6 +254,7 @@ void test_bad_replies() {
         {"wrong id", [](FakeBridge& b) { b.wrong_id = true; }, FaultCode::InconsistentAcceptance},
         {"duplicate reply", [](FakeBridge& b) { b.duplicate = true; }, FaultCode::InconsistentAcceptance},
         {"flipped armed", [](FakeBridge& b) { b.flip_armed = true; }, FaultCode::InconsistentAcceptance},
+        {"OK with error", [](FakeBridge& b) { b.inconsistent_ok = true; }, FaultCode::InconsistentAcceptance},
         {"bad magic", [](FakeBridge& b) { b.bad_magic = true; }, FaultCode::DeviceFault},
         {"device error", [](FakeBridge& b) { b.reply_not_ok = true; }, FaultCode::DeviceFault},
     };

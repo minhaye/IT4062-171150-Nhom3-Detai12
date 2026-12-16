@@ -75,6 +75,7 @@ private:
     std::optional<protocol::Telemetry> telemetry_;
     TelemetrySequence telemetry_sequence_;
     bool telemetry_started_session_ = false;
+    bool telemetry_deferred_for_safe_ = false;
     std::optional<protocol::VehicleStatus> last_status_;
     std::optional<backend::FaultCode> last_fault_;
     std::array<protocol::Message, 16> events_{};

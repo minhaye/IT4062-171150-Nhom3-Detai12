@@ -381,6 +381,8 @@ void safe_confirmation_grace() {
         check(f.app->healthy() && !f.app->last_fault() && !f.app->telemetry(),
               "pending SAFE within grace: sample dropped, no fault, no retirement");
         check(!f.app->shutdown_safe(), "no early SAFE proof");
+        const auto next = f.app->next_deadline();
+        check(next && *next > now, "deferred sample does not leave an expired poll deadline");
         f.advance(50);
         check(f.app->healthy() && f.app->shutdown_safe(), "SAFE confirmed by the backend");
         const auto sample = f.app->telemetry();
@@ -408,6 +410,21 @@ void safe_confirmation_grace() {
         f.input(protocol::Stop{3, 1}); f.drain();
         f.advance(100);
         check(!f.app->healthy() && !f.app->telemetry(), "grace 0: unresolved SAFE at 100 ms retires");
+    }
+    {   // an otherwise valid SAFE ACK at the cap cannot rescue an unresolved fence
+        AsyncDirect f(120ms); f.control(); f.backend->safe_delay = 120ms;
+        f.input(protocol::Stop{3, 1}); f.drain();
+        f.advance(100);
+        f.advance(20);
+        check(!f.app->healthy() && !f.app->telemetry() && !f.app->shutdown_safe() &&
+              f.app->last_fault() == backend::FaultCode::SafeTimeout, "late confirmation cannot pass the hard cap");
+    }
+    {   // a malformed snapshot claiming this pending fence already applied cannot get grace
+        AsyncDirect f(1000ms); f.control(); f.backend->safe_delay = 1000ms;
+        f.input(protocol::Stop{3, 1}); f.drain();
+        f.backend->state.last_safe_request_id = f.backend->safe->request_id;
+        f.advance(100);
+        check(!f.app->healthy() && !f.app->telemetry(), "contradictory SAFE snapshot retires");
     }
     {   // the oldest unresolved SAFE keeps its deadline; newer fences do not restart it
         AsyncDirect f(120ms); f.control(); f.backend->safe_delay = 1000ms;

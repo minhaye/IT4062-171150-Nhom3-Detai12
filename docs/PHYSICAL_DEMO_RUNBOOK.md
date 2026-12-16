@@ -54,157 +54,237 @@ Windows:                                         bridge/vctl_ble_bridge.py  --BL
 Four processes plus the firmware. The Controller and the Agent are the only VCTL peers; the bridge never
 authenticates and never sees VCTL.
 
-### Safety preconditions (Dev1)
+### 0. Prepare and calibrate the 4WD car (Dev1)
 
-Wheels lifted or the car on a stand, driver power on a switch within reach, a clear bench, and a human at the
-power cutoff. The firmware is a frozen bench baseline: its lease (300 ms) and heartbeat (600 ms) are fallbacks,
-not a certified stop-time bound, and loaded watchdog/STOP behaviour has not been qualified. ACK latency is
-not motor response time.
+Lift all four wheels. Keep the motor-power cutoff within reach. Confirm polarity, common ground,
+motor supply rating, loaded voltage/current, and USB power separation on the actual board. Both
+DRV8833 EEP pins are tied to 3.3 V. Check the driver input pulldowns and all eight GPIO levels during
+power-up, reset, bootloader, and USB connection with motor power isolated first. The firmware drives
+both inputs LOW for coast. With EEP fixed high there is no software-controlled hardware cutoff.
+A PWM error latches a fault and tries to detach PWM and drive all eight pins LOW individually. Cut
+motor power on a PWM fault, unexpected motion, or uncertain output. A confirmed STOP reports
+accepted zero PWM commands at the device, and the wheels can still coast.
 
-### 0. Credentials (VM, once per demo)
+| Motor | Side | Driver | ESP32-S3 inputs |
+|---|---|---|---|
+| M1 | Left | DRV8833 #1 A | GPIO4/GPIO5 |
+| M2 | Right | DRV8833 #1 B | GPIO6/GPIO7 |
+| M3 | Left | DRV8833 #2 A | GPIO8/GPIO9 |
+| M4 | Right | DRV8833 #2 B | GPIO10/GPIO11 |
+
+Arduino IDE 2.x setup:
+
+1. Add `https://espressif.github.io/arduino-esp32/package_esp32_index.json` under **Additional boards manager URLs**.
+   Install **esp32 by Espressif Systems 3.3.7** and **NimBLE-Arduino 2.3.9**.
+2. Copy `firmware/libraries/It4062Drive` into the IDE sketchbook's `libraries` directory. Select
+   **ESP32S3 Dev Module**, **Flash Size 16 MB**, **PSRAM OPI**, and **USB CDC On Boot Enabled**
+   when using the native USB connector. Choose the board's serial port. Keep motor power disconnected
+   during upload and reset.
+3. Open and upload `firmware/MotorCalibration/MotorCalibration.ino`. Open Serial Monitor at
+   **115200 baud** with **Newline** or **Both NL & CR**. With all wheels lifted and the cutoff in
+   reach, apply motor power. Send `1`, `2`, `3`, `4` individually. Each line pulses one motor at
+   duty 64/255 for at most 500 ms. `0` stops all outputs. Try the negative selection if the
+   corresponding positive pulse points backward. Wait between pulses and record the sign that
+   moves each wheel forward relative to the chassis.
+4. Disconnect motor power. Set `DIR_M1` through `DIR_M4` near the top of
+   `firmware/ESP32_BLE_Car/ESP32_BLE_Car.ino` to those signs (each must be +1 or -1).
+   Open and upload that production sketch. Close Serial Monitor before handing the port to another app.
+   The production sketch advertises `IT4062-CAR` after safe GPIO/PWM initialization.
+
+ESP32-S3 has eight LEDC channels. Arduino core 3.x uses `ledcAttach(pin, 1000, 8)` and
+`ledcWrite(pin, duty)`. Each of the eight inputs gets its own channel. The native tests can run
+on the VM without Arduino installed. To compile both sketches with Arduino CLI 1.3.1:
 
 ```bash
-umask 077
-PRIV="$(mktemp -d)"; export PRIV
-openssl rand -hex 32 > "$PRIV/ctl_01"; openssl rand -hex 32 > "$PRIV/veh_01"
-printf 'pair_01\tctl_01\t%s\tveh_01\t%s\n' "$(<"$PRIV/ctl_01")" "$(<"$PRIV/veh_01")" > "$PRIV/pairs.tsv"
+make test-firmware-native
+index=https://espressif.github.io/arduino-esp32/package_esp32_index.json
+arduino-cli core update-index --additional-urls "$index"
+arduino-cli core install esp32:esp32@3.3.7 --additional-urls "$index"
+arduino-cli lib install NimBLE-Arduino@2.3.9
+board='esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,CDCOnBoot=cdc'
+arduino-cli compile --fqbn "$board" --libraries firmware/libraries firmware/ESP32_BLE_Car
+arduino-cli compile --fqbn "$board" --libraries firmware/libraries firmware/MotorCalibration
 ```
 
-### 1. Find a route from the VM to the Windows host (do not assume `localhost` crosses a VM)
+### 1. Generate the shared VM credentials once
 
-Pick the Windows address on the VM-facing interface (host-only, NAT or bridged adapter): `<WINDOWS_HOST_IP>`.
-The bridge refuses wildcard addresses; bind exactly that IP. Allow only the VM, only on a private network
-(Windows PowerShell, administrator):
+From the repository root, run this in any VM terminal. The directory persists across shells.
+Use the same Linux user in all three VM terminals.
+
+```bash
+(
+  set -eu
+  umask 077
+  demo_dir="$HOME/.local/state/vctl-physical-demo"
+  mkdir -p -- "$(dirname -- "$demo_dir")"
+  mkdir -m 700 -- "$demo_dir"
+  openssl rand -hex 32 > "$demo_dir/ctl_01"
+  openssl rand -hex 32 > "$demo_dir/veh_01"
+  printf 'pair_01\tctl_01\t%s\tveh_01\t%s\n' "$(<"$demo_dir/ctl_01")" "$(<"$demo_dir/veh_01")" > "$demo_dir/pairs.tsv"
+)
+```
+
+Keep the files private. If the directory already exists, the setup command exits before overwriting
+it. Use the matching existing credentials or perform the cleanup below to generate a fresh pair.
+
+### 2. Route VM TCP to Windows and check mock first
+
+In Windows PowerShell, from the repository root, use `Get-NetIPAddress -AddressFamily IPv4` to
+identify the VM-facing private IPv4 interface. Select the corresponding IP and interface alias.
+The VM connects to that Windows IP. `127.0.0.1` inside the VM addresses the VM itself. The bridge accepts
+loopback and RFC 1918 private IPv4 bind addresses. Configure the specific interface and a single VM
+address under the Windows Private firewall profile. Run firewall commands as an administrator.
 
 ```powershell
-New-NetFirewallRule -DisplayName "VCTL bridge (VM only)" -Direction Inbound -Protocol TCP -LocalPort 9500 `
-  -RemoteAddress <VM_IP> -Profile Private -Action Allow
+$BridgeIp = Read-Host 'Windows IPv4 on the VM-facing adapter'
+$BridgeAdapter = Read-Host 'VM-facing Windows interface alias'
+$VmIp = Read-Host 'Linux VM IPv4'
+New-NetFirewallRule -Name 'IT4062PhysicalDemo-Tcp9500' -DisplayName 'IT4062 bridge (VM only)' `
+  -Direction Inbound -Protocol TCP -LocalPort 9500 -LocalAddress $BridgeIp -InterfaceAlias $BridgeAdapter `
+  -RemoteAddress $VmIp -Profile Private -Action Allow
 ```
 
-Do not turn off Windows application-control features to make BLE work. If Python's WinRT BLE module is
-blocked by policy, use an approved package or ask the administrator.
-
-### 2. Bridge on Windows — mock first
+In the Windows shell used for the bridge:
 
 ```powershell
-py -3 -m venv .venv ; .\.venv\Scripts\Activate.ps1
-pip install "bleak>=1.0,<4"                      # real mode only
-python bridge\vctl_ble_bridge.py --mock --listen-host <WINDOWS_HOST_IP> --listen-port 9500
-# banner must say: *** MOCK MODE: no Bluetooth, no vehicle will move ***
+$BridgeIp = Read-Host 'Windows IPv4 on the VM-facing adapter'
+py -3 -m venv .venv
+$Py = '.\.venv\Scripts\python.exe'
+& $Py -m pip install 'bleak>=1.0,<4'
+& $Py bridge\vctl_ble_bridge.py --mock --listen-host $BridgeIp --listen-port 9500 --log-level DEBUG
 ```
 
-Reachability check from the VM: the bridge accepts **one** client and starts a BLE session for it, so do not
-probe a real-mode bridge with `nc`. Probe the **mock** bridge, then stop it:
+Installation of Bleak is needed for real mode. Run the three VM commands in section 3 with the mock
+bridge first, then verify `R`, arrows, and `Space` in the TUI. The Windows bridge prints
+`*** MOCK MODE: no Bluetooth, no vehicle will move ***`. A quick VM route-only check can also use
+`nc -vz "$bridge_host" 9500` with the mock bridge before the Agent starts. The real bridge serves one
+client, so reserve it for the Agent.
 
-```bash
-nc -vz <WINDOWS_HOST_IP> 9500        # then Ctrl+C the mock bridge and wait for "client closed the connection"
-```
-
-Real mode (car powered, advertising as `IT4062-CAR`, no other BLE client connected, e.g. a phone):
+After mock shutdown, Dev1 can check real BLE STOP/PING with this one-shot local check. Use lifted wheels,
+keep the power cutoff ready, and keep the bridge stopped during the check. It uses existing Bleak and
+the existing BLE V1 adapter, sends STOP during startup, then PING, and disconnects.
 
 ```powershell
-python bridge\vctl_ble_bridge.py --listen-host <WINDOWS_HOST_IP> --listen-port 9500 --log-level DEBUG
+@'
+import asyncio
+import sys
+
+from bleak import BleakClient, BleakScanner
+
+sys.path.insert(0, "bridge")
+from ble_car import BleCar, NAME
+
+async def main():
+    device = await BleakScanner.find_device_by_name(NAME, timeout=10)
+    if device is None:
+        raise SystemExit(f"{NAME} unavailable")
+    async with BleakClient(device) as client:
+        car = BleCar(client)
+        await car.start()
+        ping = await car.ping()
+        if ping.armed:
+            raise RuntimeError("STOP/PING did not confirm disarmed")
+        print(f"STOP/PING acknowledged, disarmed; PING RTT {ping.rtt_ms:.1f} ms")
+
+asyncio.run(main())
+'@ | & $Py -
 ```
 
-### 3. Start order on the VM (the order is mandatory)
+Then start the one Windows bridge process. The board should be advertising with no other BLE client
+connected. The bridge first subscribes and confirms STOP.
+
+```powershell
+& $Py bridge\vctl_ble_bridge.py --listen-host $BridgeIp --listen-port 9500 --log-level DEBUG
+```
+
+### 3. Start the three VM terminals in order
+
+Run each block from the repository root. Build first using the Linux instructions above.
 
 ```bash
-# Terminal 1 — Server
-build/bin/vctl-server --listen 127.0.0.1 --port 9000 --pairs-file "$PRIV/pairs.tsv"
-# Terminal 2 — Agent (run it in a terminal: it prints its state lines only to a TTY/pipe)
-VCTL_PSK_HEX="$(<"$PRIV/veh_01")" build/bin/vctl-vehicle-agent --host 127.0.0.1 --port 9000 --id veh_01 \
-  --backend physical --bridge-host <WINDOWS_HOST_IP> --bridge-port 9500
+# Terminal 1
+demo_dir="$HOME/.local/state/vctl-physical-demo"
+build/bin/vctl-server --listen 127.0.0.1 --port 9000 --pairs-file "$demo_dir/pairs.tsv"
 ```
-
-Wait until the Agent prints `ready=1 faulted=0 known=1 safe_pending=0` (in real mode the bridge scans and
-connects first: seconds). **Only then** start the Controller:
 
 ```bash
-# Terminal 3 — Controller terminal UI (needs a real terminal; not usable over a plain pipe)
-VCTL_PSK_HEX="$(<"$PRIV/ctl_01")" build/bin/vctl-controller --host 127.0.0.1 --port 9000 --id ctl_01 --tui
+# Terminal 2
+demo_dir="$HOME/.local/state/vctl-physical-demo"
+read -r -p 'Windows VM-facing IPv4: ' bridge_host
+VCTL_PSK_HEX="$(<"$demo_dir/veh_01")" build/bin/vctl-vehicle-agent \
+  --host 127.0.0.1 --port 9000 --id veh_01 --backend physical \
+  --bridge-host "$bridge_host" --bridge-port 9500
 ```
 
-If the Controller goes ONLINE before the backend has confirmed its first SAFE fence, the unchanged Agent
-core fails closed (process exit 1). Restart the Agent and wait for `ready=1` again.
+Wait for `ready=1 faulted=0 known=1 safe_pending=0` in the Agent terminal. In real mode BLE discovery
+and connection can take seconds. Starting the Controller before the initial confirmed STOP can
+produce NOT_READY or retire the Agent if healthy SAFE confirmation cannot be established.
 
-### 4. Drive (all human input is in the Controller terminal)
+```bash
+# Terminal 3
+demo_dir="$HOME/.local/state/vctl-physical-demo"
+VCTL_PSK_HEX="$(<"$demo_dir/ctl_01")" build/bin/vctl-controller \
+  --host 127.0.0.1 --port 9000 --id ctl_01 --tui
+```
+
+### 4. Drive and stop from the Controller only
 
 | Key | Effect |
 |---|---|
-| `R` | Deliberate UNSTOP. Wait for `ARMED locally`. This is network permission, **not** a BLE ARM and not measured hardware state |
-| ↑ ↓ ← → | Forward / reverse / left / right at power `p`. A **fresh key event** renews a ~300 ms lease; terminals report no key release, so releasing returns to neutral and, 2 s later, STOP. OS key-repeat delay can make motion pulse |
-| `+` `-` | Power 30–100 % in steps of 5, **only while stationary** (default 70) |
-| `Space` or `X` | STOP |
-| `Q` | STOP, then exit and restore the terminal |
+| `R` | Deliberate UNSTOP. Wait for `ARMED locally`, then give a new direction. This displays VCTL permission. Check the bridge log for BLE ARM. |
+| ↑ ↓ ← → | Forward, reverse, left, right. Fresh events renew the default 300 ms input pulse. Terminal key repeat can have gaps. Releasing gives neutral on expiry, then idle STOP after 2 s without operator activity. |
+| `+` `-` | Power 30–100 in steps of 5, with neutral request and fresh neutral accepted feedback. Start at 30 on the lifted bench after checking the motor calibration. Default is 70. |
+| `Space` / `X` | STOP. |
+| `Q` | Send STOP, then quit and restore the terminal. |
 
-Rules: after `R` OK a **new** direction is required; opposite arrows give neutral until released; a lone ESC,
-partial or modified escape sequences and unknown keys never move the car; nothing re-arms after a reconnect.
+Requested and accepted axes are normalized setpoints. The TUI shows the age of accepted telemetry and
+marks it stale after 500 ms. Missing telemetry means accepted state is unknown. The bridge logs
+acknowledged device exchanges and measured BLE exchange RTT. Use that log to verify BLE STOP
+(`armed=0`) before repeating `R`, then give a new arrow press. The vehicle status describes Agent
+safety state. Use the cutoff if the device state is uncertain.
 
-Mapping (isolated in `PhysicalBackend::mix`): `L = clamp(t+s)`, `R = clamp(t−s)`, duty `= |v|·255/100` rounded
-to nearest with ties toward zero. At 70 %: forward (178,178), reverse (−178,−178), left (−178,178), right
-(178,−178). The screen shows **requested** (your intent) apart from **accepted axes** (genuine telemetry); neither
-is measured speed. `Telemetry: none` means unknown, never zero.
+The Agent fences input immediately on STOP. Only the physical backend opts in to dropping due telemetry
+while awaiting a healthy, owned SAFE confirmation, capped at the earlier of the Agent's 1500 ms or
+backend deadline. The network command freshness limit remains 250 ms. At high latency a single input
+can expire before serial ARM and DRIVE finish. Fresh eligible input events can keep a deliberate control
+episode active. If ARM alone ages the unsent setpoint to the freshness limit, the physical adapter faults
+and fences it. Recovery requires confirming neutral and deliberately rearming.
 
-### 5. What the lecturer should observe
+### 5. Hardware acceptance (P13, Dev1)
 
-`Peer: ONLINE` → `R` → `ARMED` → arrow → `Vehicle status: CONTROLLED [FRESH_CONTROL]`, accepted axes equal to the
-request, and the bridge DEBUG log showing one ARM then DRIVE exchanges with `armed=1`. Release → neutral →
-STOP by idle. `Space` → SAFE, bridge shows STOP with `armed=0`. A new `R` plus a new arrow resumes; nothing resumes
-by itself. Killing the bridge (Ctrl+C) or powering the car off makes the Agent fail closed and the car stop.
+Record real Windows/VM/BLE observations in the [integration report](PHYSICAL_INTEGRATION_REPORT.md)
+only after the owner performs them:
 
-### 6. Known limitation you will hit with the unchanged Agent core
+1. Verify the power and reset checks, calibrate M1–M4 with lifted wheels, and flash the production sketch.
+2. Verify Windows mock routing and the TUI. Run the real STOP/PING check, then start the production chain.
+3. Start at low power with wheels lifted. Check each direction against the calibrated wheel signs and
+   record supplies, current/load, and any unexpected motion. Repeat each STOP key and deliberate rearm.
+4. Record BLE RTT distribution from the bridge log over two minutes. Record neutral, STOP/coast and
+   shutdown behavior separately from ACK times.
+5. With the cutoff ready, test Controller, Agent, Server, bridge, BLE and power loss. Record each recovery
+   and verify disarmed startup, no replay, and a fresh `R` plus direction before any resumed drive.
 
-STOP (and a Controller going ONLINE) issues a SAFE fence whose confirmation over BLE takes about one device
-round trip (89–104 ms measured on Windows, outliers 158 ms). The HW01 Agent samples telemetry every 100 ms
-and treats an unresolved SAFE at a sample as inconsistent, which **ends the Agent process (exit 1)**. With a
-mock ACK of 20/40 ms this happened in 2/10 and 3–4/10 STOPs (two runs); at 90/160 ms in 10/10. The opt-in fix is
-PROPOSAL_SAFE_CONFIRMATION_GRACE.md (`docs/PROPOSAL_SAFE_CONFIRMATION_GRACE.md` on branch `proposal/hw01-safe-confirmation-grace`; not part of this branch) (0/10 in the same measurement). It
-is **not** applied here and needs both owners' approval. Once it is merged, enable it in `src/vehicle/main.cpp`
-right after the configuration is parsed:
+### 6. Recovery and cleanup
 
-```cpp
-if (config.backend == "physical") config.safe_grace = std::chrono::milliseconds(1500);
+On Agent fault, stop using the Controller and cut motor power if output is uncertain. Check bridge and
+Agent logs. Restore the bridge/car link, restart the Agent if it exited, and wait for its confirmed ready
+line before restarting the Controller. A firmware watchdog or lost ACK can require a new BLE session.
+A PWM fault requires power cutoff and fixing the cause before resetting the board. Treat normal STOP
+retiring the Agent as a failed acceptance check.
+
+Shut down in order: `Q` in Controller, wait for STOP/confirmation in bridge logs, Ctrl+C Agent, Ctrl+C
+bridge, then Ctrl+C Server. Remove only the generated credentials and the named demo firewall rule:
+
+```bash
+demo_dir="$HOME/.local/state/vctl-physical-demo"
+rm -f -- "$demo_dir/ctl_01" "$demo_dir/veh_01" "$demo_dir/pairs.tsv"
+rmdir -- "$demo_dir"
 ```
 
-Until then restart the Agent after it exits, and wait for `ready=1` before restarting the Controller.
+```powershell
+Remove-NetFirewallRule -Name 'IT4062PhysicalDemo-Tcp9500'
+```
 
-### 7. Cleanup
-
-`Q` in the Controller, Ctrl+C the Agent, Ctrl+C the bridge (it sends a best-effort STOP), stop the Server, then
-`rm -rf "$PRIV"`; remove the firewall rule with
-`Remove-NetFirewallRule -DisplayName "VCTL bridge (VM only)"`. If a terminal is left in raw mode after a crash
-or `kill -9` of the Controller, run `reset`.
-
-### 8. Fallback without hardware
-
-* Mock bridge (above) or `make test-physical-e2e` / `make test-controller-tui`: the whole path with no Bluetooth.
-* Logical Agent, no bridge: `--backend simulated` (and the TUI works with it).
-* Visual pose: `--backend spatial` with `VCTL_VISUALIZER_PORT=8101` as in [INTEGRATION02_DEMO.md](INTEGRATION02_DEMO.md).
-
-### 9. Hardware acceptance checklist (P13 — not run; record results here)
-
-Run in order, stop at the first surprise, and note the time and bridge DEBUG lines for each.
-
-1. Mock bridge reachable from the VM; Agent reaches `ready=1`; `R`, arrows, `Space` work (no car).
-2. Real bridge: banner says REAL; startup STOP acknowledged; Agent `ready=1`; `Telemetry` appears after `R` + arrow.
-3. Wheels lifted: each arrow, then check which wheels turn and in which direction; note unequal torque or loose
-   connections (suspected on the current build, not proven).
-4. Record DRIVE `rtt=` from the bridge log over 2 minutes of driving (min/median/max); compare with the 250 ms
-   freshness and 100 ms telemetry periods. The first ARM+DRIVE after `R` takes about two exchanges.
-5. Release all keys: observe stopping (coast), neutral timing, then idle STOP at 2 s.
-6. `Space`/`X`/`Q` while driving. Record whether the Agent exited (section 6).
-7. Ctrl+C the bridge while driving; power the car off while driving; `kill -9` the Agent while driving; close the
-   Controller while driving. Record time to stop for each (firmware lease 300 ms is the last fallback).
-8. After each recovery confirm nothing moves until a new `R` and a new arrow.
-
-## Troubleshooting
-
-| Symptom | Likely cause / action |
-|---|---|
-| Agent exited with code 1 after STOP or at Controller ONLINE | Section 6 (SAFE confirmation slower than one telemetry period) or Controller started before `ready=1`; restart Agent, wait for `ready=1` |
-| Bridge logs `rejecting second client` | One client at a time; a probe or an old Agent still holds the session. Wait for `client closed the connection` |
-| Agent never reaches `ready=1` | Bridge not reachable (route/firewall/IP), bridge still scanning BLE, or wrong `--bridge-host/--bridge-port` |
-| Bridge `BLE session start failed` | Car off/not advertising, another BLE client connected, or Windows BLE blocked by policy; Dev1's notify-`Unreachable` history applies |
-| `--tui` exits immediately | Needs a TTY on stdin and stdout; not combinable with `--drive-port` |
-| Terminal garbled after a crash | `reset` (the process cannot undo `SIGKILL`) |
-| Motion pulses while holding a key | OS key-repeat delay exceeds the lease; adjust `--input-lease-ms` (100–1000) or the OS repeat settings |
+Use `reset` if a killed Controller leaves its terminal in raw mode. For fallback, use the Windows mock
+bridge or `make test-physical-e2e` and `make test-controller-tui`. The existing `--backend simulated`
+and `--backend spatial` commands are in [INTEGRATION-02](INTEGRATION02_DEMO.md).

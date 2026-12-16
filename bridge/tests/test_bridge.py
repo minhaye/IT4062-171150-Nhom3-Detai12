@@ -109,7 +109,7 @@ class CodecTests(unittest.TestCase):
                                                   "ready": True, "mock": True, "rtt_ms": 94})
 
     def test_wildcard_listen_refused(self):
-        for host in ("0.0.0.0", "::", "localhost"):
+        for host in ("0.0.0.0", "::", "localhost", "8.8.8.8", "224.0.0.1", "169.254.1.2"):
             with self.assertRaises(ValueError):
                 vb.validate_listen_host(host)
         self.assertEqual(vb.validate_listen_host("127.0.0.1"), "127.0.0.1")

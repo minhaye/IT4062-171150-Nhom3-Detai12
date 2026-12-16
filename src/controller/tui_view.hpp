@@ -127,6 +127,7 @@ inline std::string render(const ViewModel& v, std::size_t width = 100) {
         // VEHICLE_STATUS is event-driven (not periodic): an old status is normal, so its age is never "stale".
     }
     line("Permission: " + permission + "    Vehicle status: " + vehicle);
+    line("BLE ARM: unknown over VCTL. See bridge log for the physical demo.");
 
     line(std::string("Requested: ") + direction_name(v.direction) + "    Power: " + std::to_string(v.power) +
          "%    Throttle: " + std::to_string(v.requested.throttle) + "    Steering: " +
@@ -144,7 +145,7 @@ inline std::string render(const ViewModel& v, std::size_t width = 100) {
     }
     line("Requested = your local intent. Accepted axes = commanded, not measured speed or stopping.");
     line("Keys: arrows drive (a fresh key event renews ~" + std::to_string(v.lease_ms) +
-         " ms; no key release is reported) | R UNSTOP | SPACE/X STOP | +/- power (stationary) | Q quit");
+         " ms; no key release is reported) | R UNSTOP | SPACE/X STOP | +/- power (neutral feedback) | Q quit");
     line("Events:");
     for (const auto& e : v.events) line("  " + e);
     out += "\x1b[J";

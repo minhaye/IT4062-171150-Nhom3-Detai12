@@ -7,16 +7,15 @@ Agent -> PhysicalBackend -> bridge path carries exact mixed duties to the (mock)
 back as telemetry, STOP disarms the device, and neither a STOP nor a lost bridge ever re-arms or replays motion.
 
 Start order matters and is part of the runbook: Server, bridge, Agent, wait until the backend has confirmed its
-first SAFE fence, THEN the Controller. A Controller that goes ONLINE while the backend is still unready makes the
-Agent's first 100 ms telemetry sample meet an unresolved SAFE, which the unchanged HW01 core answers by failing the
-Agent (process exit 1). The mock ACK delay (default 20 ms) keeps STOP confirmation inside one telemetry period;
-slower BLE-like latency is covered by tests/test_physical_agent.cpp and docs/PROPOSAL_SAFE_CONFIRMATION_GRACE.md.
+first SAFE fence, THEN the Controller. The physical Agent's bounded grace allows confirmed STOP to cross telemetry
+ticks, with no output sample inferred while awaiting confirmation.
 
 Run: python3 tests/test_physical_e2e.py build/bin/vctl-server build/bin/vctl-vehicle-agent \
          build/bin/vctl-controller bridge/vctl_ble_bridge.py
 """
 import json
 import os
+from pathlib import Path
 import re
 import secrets
 import socket
@@ -29,7 +28,7 @@ import urllib.request
 
 SERVER, AGENT, CONTROLLER, BRIDGE = sys.argv[1:5]
 TOKEN = secrets.token_hex(16)
-ACK_MS = os.environ.get("PHYSICAL_E2E_ACK_MS", "20")
+ACK_MS = os.environ.get("PHYSICAL_E2E_ACK_MS", "160")
 EXCHANGE = re.compile(r"exchange op=(\d+) id=(\d+) left=(-?\d+) right=(-?\d+) armed=(\d)")
 
 
@@ -54,19 +53,28 @@ def wait_until(pred, what, timeout=10.0, step=0.05):
 
 class Stack:
     def __init__(self, directory):
-        self.dir, self.procs, self.runs = directory, [], {"bridge": 0, "agent": 0, "controller": 0}
+        self.dir, self.procs, self.runs = directory, [], {"bridge": 0, "agent": 0, "controller": 0, "server": 0}
         self.keys = [secrets.token_hex(32), secrets.token_hex(32)]
-        pairs = os.path.join(directory, "pairs.tsv")
-        fd = os.open(pairs, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        self.pairs = os.path.join(directory, "pairs.tsv")
+        fd = os.open(self.pairs, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as f:
             f.write(f"pair_01\tctl_01\t{self.keys[0]}\tveh_01\t{self.keys[1]}\n")
         self.srv_port, self.bridge_port, self.drive_port = free_port(), free_port(), free_port()
-        self.spawn("server", [SERVER, "--listen", "127.0.0.1", "--port", str(self.srv_port), "--pairs-file", pairs], {})
+        try:
+            self.start_server()
+            self.start_bridge()
+            self.start_agent()
+            self.wait_backend_ready()
+            self.start_controller()
+        except BaseException:
+            self.close()
+            raise
+
+    def start_server(self):
+        self.server = self.spawn(self._run_name("server"),
+                                 [SERVER, "--listen", "127.0.0.1", "--port", str(self.srv_port),
+                                  "--pairs-file", self.pairs], {})
         wait_until(lambda: self._listening(self.srv_port), "server listening")
-        self.start_bridge()
-        self.start_agent()
-        self.wait_backend_ready()
-        self.start_controller()
 
     @staticmethod
     def _listening(port):
@@ -77,8 +85,8 @@ class Stack:
             return False
 
     def spawn(self, name, argv, env):
-        log = open(os.path.join(self.dir, name + ".log"), "wb")
-        p = subprocess.Popen(argv, env={**os.environ, **env}, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+        with open(os.path.join(self.dir, name + ".log"), "wb") as log:
+            p = subprocess.Popen(argv, env={**os.environ, **env}, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
         self.procs.append((name, p))
         return p
 
@@ -107,8 +115,9 @@ class Stack:
                                 {"VCTL_PSK_HEX": self.keys[1]})
 
     def wait_backend_ready(self):
-        """The bridge's own startup STOP is exchange 1; the backend's confirmed SAFE fence is a second STOP."""
-        wait_until(lambda: sum(1 for e in self.exchanges()[self.ready_mark:] if e[0] == 3) >= 2,
+        """A positive TCP request ID marks the Agent's STOP, after the internal BLE startup STOP."""
+        wait_until(lambda: any(op == 3 and ident > 0 and armed == 0
+                               for op, ident, _, _, armed in self.exchanges()[self.ready_mark:]),
                    "backend SAFE fence confirmed")
         time.sleep(0.1)
 
@@ -215,19 +224,16 @@ def test_exact_duties_telemetry_stop_and_rearm(d):
         assert (127, -127) in drives and (-127, 127) in drives, drives   # steering +-50 (127.5 ties toward zero)
         assert all(e[4] == 1 for e in first if e[0] in (1, 2)), first    # device reported armed for ARM/DRIVE
 
-        # STOP: the device is disarmed by a real STOP exchange. KNOWN LIMITATION of the unchanged HW01 core: a
-        # STOP whose confirmation straddles a 100 ms telemetry sample fails the Agent closed (measured about 20 %
-        # of STOPs at a 20 ms ACK; see docs/PROPOSAL_SAFE_CONFIRMATION_GRACE.md). The safety invariants below
-        # must hold either way; when it happens the operator restarts the Agent, exactly as here.
+        # STOP must preserve the original Agent and confirm a real zero setpoint.
         epoch = st.status()["epoch"]
         code, body = st.api("/api/drive", {"action": "stop"})
         assert code == 200, (code, body)
         st.wait(lambda s: s.get("op") == "stopped", "Controller locally STOPPED")
         wait_until(lambda: st.exchanges()[-1][0] == 3 and st.exchanges()[-1][4] == 0, "device disarmed", 3.0)
         time.sleep(0.5)
-        agent_died = st.agent.poll() is not None
-        if agent_died:
-            print("NOTE: the unchanged core failed the Agent closed on this STOP (known limitation); restarting it")
+        assert st.agent.poll() is None, "healthy STOP unexpectedly retired the Agent"
+        st.wait(lambda s: safe(s) and s["telemetry"].get("valid") and
+                s["telemetry"]["applied_throttle"] == s["telemetry"]["applied_steering"] == 0, "confirmed neutral telemetry")
         after_stop = st.exchanges()
         n = len(after_stop)
 
@@ -237,9 +243,6 @@ def test_exact_duties_telemetry_stop_and_rearm(d):
         time.sleep(0.5)
         assert code == 409, code
         assert not [e for e in st.exchanges()[n:] if e[0] in (1, 2)], st.exchanges()[n:]   # no ARM, no DRIVE
-        if agent_died:
-            st.start_agent()
-            st.wait_backend_ready()
         m = len(st.exchanges())
 
         # Re-arm: fresh ARM then DRIVE again (no replay of the earlier command).
@@ -260,7 +263,7 @@ def test_bridge_loss_fails_closed_and_never_resumes(d):
         st.drive_for(0.8, 50)
         st.wait(lambda s: controlled(s, 50), "CONTROLLED")
         st.stop_bridge()                                    # the device link is lost mid-drive
-        # Unchanged HW01 core: an unresolved SAFE at a telemetry sample fails the Agent closed (exit 1).
+        # An actual device-link fault never gets the pending-SAFE grace.
         assert wait_until(lambda: st.agent.poll() is not None, "Agent fails closed after bridge loss", 8.0) == 1
         wait_until(lambda: st.status().get("peer") == "offline", "peer offline")
         st.stop_controller()
@@ -282,11 +285,66 @@ def test_bridge_loss_fails_closed_and_never_resumes(d):
         st.close()
 
 
+def test_process_loss(d, victim):
+    st = Stack(d)
+    try:
+        st.arm()
+        st.drive_for(0.8, 55)
+        st.wait(lambda status: controlled(status, 55), "pre-loss accepted motion")
+        before = len(st.exchanges())
+        proc = getattr(st, victim)
+        proc.kill()
+        assert proc.wait(timeout=5) < 0
+
+        if victim == "agent":
+            wait_until(lambda: "client closed the connection" in Path(st.bridge_log).read_text(),
+                       "bridge sees Agent EOF")
+            st.wait(lambda status: status.get("peer") == "offline", "Controller observes Agent offline")
+            # Closing TCP cancels an uncertain in-flight BLE command. Teardown STOP
+            # can be best effort, so verify a fresh confirmed STOP after restart.
+            st.stop_controller()
+            no_replay_mark = len(st.exchanges())
+            st.start_agent()
+            st.wait_backend_ready()
+            st.start_controller()
+        else:
+            wait_until(lambda: any(e[0] == 3 and e[4] == 0 for e in st.exchanges()[before:]),
+                       "device confirmed disarmed on peer/transport loss")
+            assert st.agent.poll() is None, "healthy Agent failed on normal loss fence"
+            no_replay_mark = len(st.exchanges())
+            if victim == "server":
+                st.stop_controller()
+                st.start_server()
+            st.start_controller()
+
+        st.wait(lambda status: status.get("peer") == "online" and status.get("op") == "stopped",
+                "reconnected stack stays locked")
+        time.sleep(0.5)
+        assert all(e[0] == 3 for e in st.exchanges()[no_replay_mark:]), st.exchanges()[no_replay_mark:]
+        st.arm()
+        st.drive_for(0.8, 35)
+        st.wait(lambda status: controlled(status, 35), "fresh direction accepted after rearm")
+    finally:
+        st.close()
+
+
 def main():
-    for test in (test_exact_duties_telemetry_stop_and_rearm, test_bridge_loss_fails_closed_and_never_resumes):
-        with tempfile.TemporaryDirectory(prefix="vctl-p12-") as d:
-            test(d)
-        print(f"PASS {test.__name__} (mock bridge; no BLE, no vehicle)")
+    cases = [(test_exact_duties_telemetry_stop_and_rearm, ()), (test_bridge_loss_fails_closed_and_never_resumes, ())]
+    cases += [(test_process_loss, (victim,)) for victim in ("controller", "agent", "server")]
+    logs = os.environ.get("PHYSICAL_E2E_LOGS")
+    for test, args in cases:
+        label = "-".join((test.__name__, *args))
+        if logs:
+            directory = Path(logs) / label
+            directory.mkdir(parents=True, mode=0o700)
+            try:
+                test(directory, *args)
+            finally:
+                (directory / "pairs.tsv").unlink(missing_ok=True)
+        else:
+            with tempfile.TemporaryDirectory(prefix="vctl-p12-") as d:
+                test(d, *args)
+        print(f"PASS {label} (mock bridge; no BLE, no vehicle)")
 
 
 if __name__ == "__main__":

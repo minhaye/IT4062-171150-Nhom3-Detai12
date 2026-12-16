@@ -1,9 +1,9 @@
 # Proposal: opt-in SAFE confirmation grace for slow device backends
 
-**Status:** Proposal for joint review. It changes the observable behaviour of the HW01 Agent core
-(telemetry sampling while a SAFE confirmation is outstanding) **only for a backend that opts in**. It is
-not merged anywhere, and it does not amend the frozen contracts. Both owners must approve it (see
-[TEAM_ENGINEERING_RULES §2](TEAM_ENGINEERING_RULES.md)).
+**Status:** Historical proposal from PR #32. Dev1 approved the limited physical-only opt-in for the
+FINAL-DEMO-01 candidate. See [HW01](HW01_ASYNC_CANDIDATE.md#safe-health-and-knowledge)
+for the integrated rule and the [final evidence](PHYSICAL_INTEGRATION_REPORT.md) for verification.
+The integrated revision requires joint review before merge.
 
 ## 1. Problem
 

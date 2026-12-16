@@ -97,7 +97,7 @@ private:
     PhysicalConfig config_;
     net::UniqueFd fd_;
     Link link_ = Link::Idle;
-    TimePoint link_deadline_{}, retry_at_{}, last_service_{}, safe_since_{};
+    TimePoint link_deadline_{}, retry_at_{}, last_service_{}, safe_since_{}, queued_at_{};
     Snapshot state_{};
     std::optional<Command> next_;          // latest unsent normal command
     std::optional<Command> issued_;        // DRIVE currently outstanding and still current

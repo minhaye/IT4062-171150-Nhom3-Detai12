@@ -209,6 +209,7 @@ int run(int argc, char** argv) {
                      "(the logical 'simulated' backend has no pose).\n";
         return 2;
     }
+    if (config.backend == "physical") config.safe_grace = std::chrono::milliseconds(1500);
     const vctl::backend::SpatialBackend* spatial = nullptr;
     auto backend = production_backend(config.backend, arena, config, spatial);
     if (!backend) {

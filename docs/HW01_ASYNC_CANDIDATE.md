@@ -44,15 +44,24 @@ remain unchanged.
 Known prior active truth may coexist with a pending ordinary update. Expected
 healthy unknown state is tolerated only with an owned issued or unresolved SAFE
 transaction; it drops unsent telemetry, never creates a known value. Required
-100 ms sampling is not postponed: unresolved truth takes the existing fault,
-one bounded SAFE restoration turn, then truthful neutral or session retirement.
-Partially transmitted frames remain owned by the unchanged network cursor and
-complete without splicing or the connection closes.
+100 ms sampling applies normally. Without physical opt-in, unresolved truth takes the
+existing fault and one bounded SAFE restoration turn, followed by truthful neutral or
+session retirement. Partially transmitted frames complete without splicing or the connection closes.
+
+For FINAL-DEMO-01, Dev1 approved the opt-in exception only for `--backend physical`.
+At a due sample the Agent drops unsent telemetry while healthy and ready with its own
+unresolved SAFE fence and a valid ready, non-faulted backend snapshot reporting
+`safe_pending`. When backend service confirms the latest fence, the Agent can send
+truthful neutral and resumes the prior cadence. A deferred sample wakes for backend
+progress or the deadline of the oldest unresolved fence. The earlier of the Agent's
+1500 ms confirmation cap and backend deadline applies across repeated STOPs. A fault,
+unready/invalid snapshot, or exhausted budget takes the same fail-closed path.
+VCTL 250 ms freshness and immediate STOP invalidation still apply. Simulation keeps
+a grace of zero. Both owners must review the integrated implementation before merge.
 
 Repeated fault notifications preserve the first unresolved fault SAFE attempt.
 Repeated SAFE requests may advance the fence but **the backend must preserve the
-oldest unresolved absolute safety deadline**. No new physical timing budget is
-hard-coded.
+oldest unresolved absolute safety deadline**.
 
 ## Trusted backend obligations and shared review
 

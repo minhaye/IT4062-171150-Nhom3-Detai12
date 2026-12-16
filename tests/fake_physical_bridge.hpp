@@ -28,7 +28,7 @@ public:
     bool eof_seen = false;
     std::chrono::milliseconds delay{0};
     bool silent_drive = false, silent_all = false, wrong_id = false, duplicate = false, bad_magic = false;
-    bool reply_not_ok = false, flip_armed = false, split = false;
+    bool reply_not_ok = false, inconsistent_ok = false, flip_armed = false, split = false;
     int close_after = -1;                   // close the connection after this many requests of a session
     std::uint16_t port = 0;
 
@@ -90,7 +90,7 @@ private:
     Frame reply_frame(std::uint8_t op, std::uint32_t id, bool ok, std::uint8_t err) const {
         Frame f{}; f[0] = bad_magic ? 0xB7 : 0xB6; f[1] = op;
         for (int i = 0; i < 4; ++i) f[2 + i] = static_cast<std::uint8_t>(id >> (8 * i));
-        f[6] = ok; f[7] = err; f[8] = flip_armed ? !armed_ : armed_; f[9] = 1; f[10] = 0;
+        f[6] = ok; f[7] = inconsistent_ok ? 4 : err; f[8] = flip_armed ? !armed_ : armed_; f[9] = 1; f[10] = 0;
         return f;
     }
     Frame status_frame(std::uint8_t err, bool armed_flag, bool ready) const {

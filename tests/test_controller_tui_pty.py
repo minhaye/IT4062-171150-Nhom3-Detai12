@@ -142,12 +142,17 @@ class Stack:
         # first confirmed SAFE fence, and only then let the caller start the Controller.
         bridge_port = free_port()
         self.bridge_log = os.path.join(directory, "bridge.log")
-        self.spawn("bridge", [sys.executable, "-u", BRIDGE, "--mock", "--mock-ack-ms", "20",
+        self.spawn("bridge", [sys.executable, "-u", BRIDGE, "--mock", "--mock-ack-ms", "90",
                               "--listen-port", str(bridge_port), "--log-level", "DEBUG"], {})
         self.wait_log(lambda text: "listening on" in text, "bridge listening")
         self.spawn("agent", [*agent, "--backend", "physical", "--bridge-host", "127.0.0.1",
                              "--bridge-port", str(bridge_port)], {"VCTL_PSK_HEX": keys[1]})
-        self.wait_log(lambda text: len([m for m in EXCHANGE.findall(text) if m[0] == "3"]) >= 2, "backend SAFE fence")
+        try:
+            self.wait_log(lambda text: any(m[0] == "3" and int(m[1]) > 0 and m[4] == "0"
+                                          for m in EXCHANGE.findall(text)), "backend SAFE fence")
+        except BaseException:
+            self.close()
+            raise
         time.sleep(0.1)
 
     def wait_log(self, pred, what, timeout=8.0):
@@ -230,6 +235,7 @@ def test_drive_stop_power_and_restore(d):
         t.pump(0.1)
         assert "Power: 75%" in t.screen(), t.screen()
         t.wait_for("Requested: NEUTRAL", timeout=3.0)
+        t.wait_for("accepted axes=0,0")
         t.send(b"--")
         t.wait_for("Power: 65%")
 
@@ -359,6 +365,12 @@ def test_tui_drives_physical_backend_through_mock_bridge(d):
         while time.time() < end and not (st.exchanges()[-1][0] == 3 and st.exchanges()[-1][4] == 0):
             t.pump(0.05)
         assert st.exchanges()[-1][0] == 3 and st.exchanges()[-1][4] == 0, st.exchanges()[-3:]   # device disarmed
+        t.wait_for("SAFE [EXPLICIT_STOP]")
+        t.wait_for("accepted axes=0,0")
+        t.send(b"r")
+        t.wait_for("ARMED locally (press an arrow)")
+        t.hold(DOWN, 0.7)
+        t.wait_for("accepted axes=-70,0")
         t.send(b"q")
         assert t.finish() == 0
         assert "\x1b[?1049l" in t.buf
