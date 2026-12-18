@@ -12,6 +12,7 @@ struct FakePwm {
     std::array<uint32_t, 8> written_at{};
     uint32_t time = 0;
     int bad_read = -1, bad_write = -1;
+    bool wait_completed = true;
     void gpio_low(int pin) { pins.at(pin - 4) = previous.at(pin - 4) = 0; }
     bool attach(int) { return true; }
     bool write(int pin, int value) {
@@ -29,7 +30,7 @@ struct FakePwm {
     }
     uint32_t now() { return time; }
     uint32_t now_us() { return time * 1000; }
-    void wait_us(uint32_t us) { time += (us + 999) / 1000; }
+    void wait_us(uint32_t us) { if (wait_completed) time += (us + 999) / 1000; }
     void fallback_low(int pin) { gpio_low(pin); }
 };
 
@@ -136,6 +137,12 @@ void test_stop_faults_and_watchdog() {
         assert(!rig.run.stopped);
         assert(!rig.outputs.set({0, 0, 0, 255}));
     }
+
+    Rig early;
+    assert(early.command(DRIVE, 100, 50, 1, 500) == OK && early.step(100));
+    early.pwm.wait_completed = false;
+    early.stop(End::stop, 110);
+    assert(!early.run.stopped);
 
     Rig arm_only;
     assert(!arm_only.gate.tick(599) && arm_only.gate.tick(600));

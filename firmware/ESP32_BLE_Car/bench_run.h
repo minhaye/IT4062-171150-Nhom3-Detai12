@@ -139,7 +139,7 @@ public:
             const auto elapsed = Pwm::now_us() - changed_at_;
             if (elapsed < SETTLE_US) Pwm::wait_us(SETTLE_US - elapsed);
         }
-        return sample();
+        return sample() && !settling_;
     }
 
     void fallback_low(int pin) {
