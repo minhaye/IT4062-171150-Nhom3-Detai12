@@ -460,8 +460,11 @@ clean:
 	@rm -rf build/
 
 # Native firmware logic only. The separate Arduino compile is in the physical runbook.
-.PHONY: test-firmware-native
-test-firmware-native: build/tests/test_firmware_gate build/tests/test_firmware_outputs
+.PHONY: check-firmware-sketches test-firmware-native
+check-firmware-sketches:
+	python3 firmware/sync_drive_headers.py --check
+
+test-firmware-native: check-firmware-sketches build/tests/test_firmware_gate build/tests/test_firmware_outputs
 	@./build/tests/test_firmware_gate
 	@./build/tests/test_firmware_outputs
 

@@ -75,8 +75,11 @@ accepted zero PWM commands at the device, and the wheels can still coast.
 Arduino IDE 2.x setup:
 
 1. Add `https://espressif.github.io/arduino-esp32/package_esp32_index.json` under **Additional boards manager URLs**.
-   Install **esp32 by Espressif Systems 3.3.7** and **NimBLE-Arduino 2.3.9**.
-2. Copy `firmware/libraries/It4062Drive` into the IDE sketchbook's `libraries` directory. Select
+   Install **esp32 by Espressif Systems 3.3.7** in Boards Manager and **NimBLE-Arduino 2.3.9**
+   in Library Manager for `ESP32_BLE_Car`. `MotorCalibration` only needs the ESP32 core.
+2. Open each sketch directly from a clone or extracted repository ZIP. Each sketch folder includes
+   its motor headers under `src/` and can also be moved or shared on its own. Keep the folder name
+   and all its contents together. No `It4062Drive` installation is required. Select
    **ESP32S3 Dev Module**, **Flash Size 16 MB**, **PSRAM OPI**, and **USB CDC On Boot Enabled**
    when using the native USB connector. Choose the board's serial port. Keep motor power disconnected
    during upload and reset.
@@ -88,7 +91,7 @@ Arduino IDE 2.x setup:
    moves each wheel forward relative to the chassis.
 4. Disconnect motor power. Set `DIR_M1` through `DIR_M4` near the top of
    `firmware/ESP32_BLE_Car/ESP32_BLE_Car.ino` to those signs (each must be +1 or -1).
-   Open and upload that production sketch. Close Serial Monitor before handing the port to another app.
+   All four default to +1 before calibration. Open and upload that production sketch. Close Serial Monitor before handing the port to another app.
    The production sketch advertises `IT4062-CAR` after safe GPIO/PWM initialization.
 
 ESP32-S3 has eight LEDC channels. Arduino core 3.x uses `ledcAttach(pin, 1000, 8)` and
@@ -102,9 +105,14 @@ arduino-cli core update-index --additional-urls "$index"
 arduino-cli core install esp32:esp32@3.3.7 --additional-urls "$index"
 arduino-cli lib install NimBLE-Arduino@2.3.9
 board='esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,CDCOnBoot=cdc'
-arduino-cli compile --fqbn "$board" --libraries firmware/libraries firmware/ESP32_BLE_Car
-arduino-cli compile --fqbn "$board" --libraries firmware/libraries firmware/MotorCalibration
+arduino-cli compile --fqbn "$board" firmware/ESP32_BLE_Car
+arduino-cli compile --fqbn "$board" firmware/MotorCalibration
 ```
+
+For motor-control changes, edit the canonical headers in `firmware/libraries/It4062Drive/src/`.
+Run `python3 firmware/sync_drive_headers.py` from the repository root and commit the regenerated
+sketch headers with the source change. `make test-firmware-native` and CI check that both sketches
+use the generated headers for the current revision.
 
 ### 1. Generate the shared VM credentials once
 

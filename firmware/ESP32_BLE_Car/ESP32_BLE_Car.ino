@@ -2,7 +2,7 @@
 #include <NimBLEDevice.h>
 #include <esp_system.h>
 #include <freertos/semphr.h>
-#include <arduino_motor_pwm.h>
+#include "src/it4062_drive/arduino_motor_pwm.h"
 #include "control_gate.h"
 #include "session_mailbox.h"
 

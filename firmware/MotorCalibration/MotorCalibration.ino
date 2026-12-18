@@ -1,5 +1,5 @@
-#include <arduino_motor_pwm.h>
-#include <calibration_pulse.h>
+#include "src/it4062_drive/arduino_motor_pwm.h"
+#include "src/it4062_drive/calibration_pulse.h"
 
 // Bench-only raw polarity; leave the wheels lifted. This sketch has no BLE.
 constexpr car::Motors MOTORS{{{4, 5, true, 1}, {6, 7, false, 1},
