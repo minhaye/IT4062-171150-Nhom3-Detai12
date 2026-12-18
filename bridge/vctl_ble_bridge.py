@@ -389,7 +389,7 @@ class SimBleClient:
         self.is_connected = False
 
 
-def real_client_factory(name, address, scan_timeout):
+def real_client_factory(name, address, scan_timeout, *, disconnected_callback=None):
     async def factory():
         from bleak import BleakClient, BleakScanner   # imported lazily: tests/mock need no Bluetooth stack
         device = address
@@ -398,7 +398,7 @@ def real_client_factory(name, address, scan_timeout):
             device = await BleakScanner.find_device_by_name(name, timeout=scan_timeout)
             if device is None:
                 raise RuntimeError(f"BLE device {name!r} not found")
-        client = BleakClient(device, timeout=START_TIMEOUT)
+        client = BleakClient(device, timeout=START_TIMEOUT, disconnected_callback=disconnected_callback)
         LOG.info("BLE connect/GATT discovery started")
         try:
             await client.connect()

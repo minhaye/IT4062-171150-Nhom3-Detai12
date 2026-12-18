@@ -5,7 +5,7 @@
 
 namespace car {
 struct Mail {
-    std::array<uint8_t, CMD_SIZE> data{};
+    std::array<uint8_t, CMD_SIZE + 1> data{};
     size_t size = 0;
     uint32_t received = 0;
 };
@@ -57,8 +57,14 @@ public:
         return batch;
     }
 
+    bool pending() const { return pending_; }
+
     bool current(const Batch& batch) const {
-        return batch.owner != NONE && owner_ == batch.owner && generation_ == batch.generation && !overflow_;
+        return same_session(batch) && !overflow_;
+    }
+
+    bool same_session(const Batch& batch) const {
+        return batch.owner != NONE && owner_ == batch.owner && generation_ == batch.generation;
     }
 
 private:

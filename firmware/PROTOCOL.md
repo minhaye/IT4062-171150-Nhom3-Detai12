@@ -1,4 +1,4 @@
-# BLE V1 bench protocol
+# Production BLE V1 and diagnostic BENCH
 
 Service `a1f40620-4b12-4a01-8b01-000000000001`.
 Command characteristic ends in `0002` (write with response); ACK ends in `0003` (notify). Full UUIDs in [ble_car.py](../bridge/ble_car.py). BLE advertised name `IT4062-CAR`.
@@ -24,3 +24,26 @@ so coast depends on the outputs and the operator retains a physical power cutoff
 24 counts per 10 ms with at least 100 ms of neutral before reversal. ACKs describe accepted
 commands and the armed bit. They do not measure wheel motion. Use this unpaired service on
 the private, supervised bench described in the [runbook](../docs/PHYSICAL_DEMO_RUNBOOK.md).
+
+## Dedicated BENCH build
+
+`IT4062_BENCH=1` selects `IT4062-BENCH` and GATT UUID suffixes `0011` (service),
+`0012` (write with response) and `0013` (notify), using the prefix above. Only one mode
+is compiled into a given image. BENCH uses the same opcodes, sequence, statuses, Gate,
+SideRamp and GPIO mappings as BLE V1.
+
+A BENCH command is 8 bytes, little-endian: opcode u8, sequence u16, signed duty i16,
+motor mask u8 and duration in ms u16. DRIVE accepts signed magnitudes 1–255, one
+selected motor or a left (`0x05`), right (`0x0a`) or both (`0x0f`) mask, and 500–1000 ms.
+The lowest mask bit selects M1. ARM, STOP and PING use zero arguments. A repeat DRIVE
+keeps the same mask, duty and duration and refreshes the 300 ms Gate lease. The deadline
+is fixed by receipt of the first DRIVE. A terminal pulse cannot resume on that connection.
+
+The BENCH ACK fits the default ATT MTU. It starts with the familiar five fields in five
+bytes (opcode, sequence u16, status, armed), followed by four peak duty bytes, four u16
+cumulative nonzero times in milliseconds (both in M1–M4 order), an end-reason byte
+(0 active/no run, 1 STOP, 2 duration, 3 watchdog/lease, 4 disconnect, 5 fault, 6 ACK
+fault, 7 PWM fault) and a zero-verified byte. Use the correlated final STOP ACK for the
+completed report. If a STOP reply goes missing, the tool attempts STOP again and closes the
+session, and the firmware stops on disconnect or lease expiry. Serial records the PWM summary
+locally. BLE RTT is measured by the Windows bench client.

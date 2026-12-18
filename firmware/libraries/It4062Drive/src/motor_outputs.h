@@ -19,10 +19,10 @@ using Duties = std::array<int, 4>;
 
 constexpr bool valid_sign(int sign) { return sign == 1 || sign == -1; }
 
-constexpr Duties mapped_duties(const Motors& motors, int left, int right) {
+constexpr Duties mapped_duties(const Motors& motors, int left, int right, unsigned mask = 15) {
     Duties duties{};
     for (std::size_t i = 0; i < motors.size(); ++i)
-        duties[i] = (motors[i].left ? left : right) * motors[i].sign;
+        if (mask & (1U << i)) duties[i] = (motors[i].left ? left : right) * motors[i].sign;
     return duties;
 }
 
@@ -110,7 +110,7 @@ public:
         return outputs_.zero();
     }
 
-    bool service(std::uint32_t now, int left, int right) {
+    bool service(std::uint32_t now, int left, int right, unsigned mask = 15) {
         if (!(left || right)) return !(left_ || right_) || stop(now);
         const bool reversing = left_ * left < 0 || right_ * right < 0 ||
             (!left_ && last_left_ * left < 0 && now - left_zero_at_ < DEAD_MS) ||
@@ -122,11 +122,13 @@ public:
         const int next_right = approach(right_, right);
         if (next_left == left_ && next_right == right_) return true;
         last_step_ = now;
-        if (!outputs_.set(mapped_duties(motors_, next_left, next_right))) return false;
+        if (!outputs_.set(mapped_duties(motors_, next_left, next_right, mask))) return false;
         record(next_left, now, left_, last_left_, left_zero_at_);
         record(next_right, now, right_, last_right_, right_zero_at_);
         return true;
     }
+
+    bool reached(int left, int right) const { return left_ == left && right_ == right; }
 
     void start(std::uint32_t now) { neutral_at_ = last_step_ = now; }
 

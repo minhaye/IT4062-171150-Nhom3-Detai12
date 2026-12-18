@@ -464,9 +464,10 @@ clean:
 check-firmware-sketches:
 	python3 firmware/sync_drive_headers.py --check
 
-test-firmware-native: check-firmware-sketches build/tests/test_firmware_gate build/tests/test_firmware_outputs
+test-firmware-native: check-firmware-sketches build/tests/test_firmware_gate build/tests/test_firmware_outputs build/tests/test_firmware_bench
 	@./build/tests/test_firmware_gate
 	@./build/tests/test_firmware_outputs
+	@./build/tests/test_firmware_bench
 
 build/tests/test_firmware_gate: firmware/tests/test_gate.cpp firmware/ESP32_BLE_Car/control_gate.h
 	@mkdir -p build/tests
@@ -475,3 +476,7 @@ build/tests/test_firmware_gate: firmware/tests/test_gate.cpp firmware/ESP32_BLE_
 build/tests/test_firmware_outputs: firmware/tests/test_motor_outputs.cpp $(wildcard firmware/libraries/It4062Drive/src/*.h) firmware/ESP32_BLE_Car/control_gate.h firmware/ESP32_BLE_Car/session_mailbox.h
 	@mkdir -p build/tests
 	$(CXX) $(CXXFLAGS) -Ifirmware/ESP32_BLE_Car -Ifirmware/libraries/It4062Drive/src $< -o $@
+
+build/tests/test_firmware_bench: firmware/tests/test_bench_run.cpp firmware/ESP32_BLE_Car/bench_run.h firmware/ESP32_BLE_Car/control_gate.h firmware/ESP32_BLE_Car/src/it4062_drive/motor_outputs.h
+	@mkdir -p build/tests
+	$(CXX) $(CXXFLAGS) -Ifirmware/ESP32_BLE_Car $< -o $@

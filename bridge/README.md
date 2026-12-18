@@ -32,7 +32,9 @@ python vctl_ble_bridge.py --listen-host <private-IP> --listen-port 9500
   budget for discovery, connection/GATT, subscription and its confirmed STOP. Startup logs record
   the phase and elapsed time. The Agent confirms a separate STOP before joining the VCTL pair.
 * `--mock-start-ms 4500` simulates slow discovery without Bluetooth.
-* With the bridge stopped, `python ble_bench.py` runs STOP/PING from Windows. See the
+* With the bridge stopped and the board flashed in BENCH mode, `python ble_bench.py` runs
+  STOP/PING from Windows. Use `--motor 1 --duty 30 --log-file bench.log` for a bounded
+  single-motor pulse. See the
   [runbook](../docs/PHYSICAL_DEMO_RUNBOOK.md) for bounded left/right/both-side motion and PWM diagnostics.
 * `--idle-stop-ms` (default 450, range 50–599): if the device is armed and no fresh ARM/DRIVE arrives
   for this long, the bridge sends STOP and reports `err=8`. It never re-sends the last duty.

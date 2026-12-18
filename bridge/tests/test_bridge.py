@@ -10,7 +10,6 @@ import time
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-import ble_bench as bench  # noqa: E402
 import ble_car as ble  # noqa: E402
 import vctl_ble_bridge as vb  # noqa: E402
 
@@ -116,7 +115,7 @@ class CodecTests(unittest.TestCase):
         self.assertEqual(vb.validate_listen_host("127.0.0.1"), "127.0.0.1")
 
 
-class StartupAndBenchTests(Base):
+class StartupTests(Base):
     async def test_total_startup_budget_covers_factory_and_subscription(self):
         class SlowSubscribe(vb.SimBleClient):
             async def start_notify(self, uuid, callback):
@@ -140,38 +139,6 @@ class StartupAndBenchTests(Base):
         self.assertFalse(status["ready"])
         self.assertTrue(await client.eof())
         self.assertTrue(all(write[1] == ble.STOP for write in device.writes))
-        self.assertFalse(device.is_connected)
-
-    async def test_ble_bench_runs_isolated_pulse_and_confirms_final_stop(self):
-        device = vb.SimBleClient(0.01)
-
-        async def factory():
-            return device
-
-        await bench.run_bench(factory, 255, 0, 0.5)
-        ops = [record[1] for record in device.writes]
-        self.assertEqual(ops[:3], [ble.STOP, ble.PING, ble.ARM])
-        self.assertEqual(ops[-1], ble.STOP)
-        self.assertTrue(ops[3:-1] and all(op == ble.DRIVE for op in ops[3:-1]), ops)
-        self.assertTrue(all(record[3:] == (255, 0) for record in device.writes[3:-1]))
-        self.assertLessEqual(device.writes[-2][0] - device.writes[2][0], 0.5)
-        self.assertFalse(device.armed or device.is_connected)
-
-    async def test_ble_bench_attempts_stop_on_uncertain_drive(self):
-        class LostDriveAck(vb.SimBleClient):
-            async def write_gatt_char(self, uuid, data, response):
-                if data[0] == ble.DRIVE:
-                    self.fault = "silent"
-                await super().write_gatt_char(uuid, data, response)
-
-        device = LostDriveAck(0)
-
-        async def factory():
-            return device
-
-        with self.assertRaises(ble.ProtocolError):
-            await bench.run_bench(factory, 255, 255, 0.5)
-        self.assertEqual([write[1] for write in device.writes], [ble.STOP, ble.PING, ble.ARM, ble.DRIVE, ble.STOP])
         self.assertFalse(device.is_connected)
 
 

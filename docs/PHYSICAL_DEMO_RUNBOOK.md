@@ -169,25 +169,47 @@ bridge first, then verify `R`, arrows, and `Space` in the TUI. The Windows bridg
 `nc -vz "$bridge_host" 9500` with the mock bridge before the Agent starts. The real bridge serves one
 client, so reserve it for the Agent.
 
-After mock shutdown, Dev1 can run the real BLE bench checks with the bridge and any other BLE
-client stopped. Lift all wheels and keep the motor-power cutoff in reach.
+#### Standalone BENCH firmware and Windows PWM log
+
+Stop the bridge and other BLE clients. Lift all wheels and keep the motor-power cutoff in
+reach. Build and upload the BLE sketch with `IT4062_BENCH=1`. It advertises as
+`IT4062-BENCH` and exposes only the BENCH GATT service. The default build advertises as
+`IT4062-CAR` and exposes only the production service.
 
 ```powershell
+$Board = 'esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,CDCOnBoot=cdc'
+$EspPort = 'COM5' # Replace with the ESP32 port
+arduino-cli compile --upload --port $EspPort --fqbn $Board `
+  --build-property 'compiler.cpp.extra_flags=-DIT4062_BENCH=1' firmware/ESP32_BLE_Car
 & $Py bridge\ble_bench.py
-# After STOP/PING passes, compare each side at the same signed duty, then both sides.
-& $Py bridge\ble_bench.py --side left  --duty 255 --duration-ms 1000
-& $Py bridge\ble_bench.py --side right --duty 255 --duration-ms 1000
-& $Py bridge\ble_bench.py --side both  --duty 255 --duration-ms 1000
+foreach ($Motor in 1..4) {
+    & $Py bridge\ble_bench.py --motor $Motor --duty 30 --duration-ms 500 --log-file .\ble-bench.log
+    if ($LASTEXITCODE -ne 0) { break }
+}
+& $Py bridge\ble_bench.py --motor 4 --duty -30 --duration-ms 500 --log-file .\ble-bench.log
+& $Py bridge\ble_bench.py --side both --duty 30 --duration-ms 1000 --log-file .\ble-bench.log
 ```
 
-Start the motion checks at a low duty and raise it only after checking wheel direction. Each
-invocation opens a fresh BLE session, confirms startup STOP, and uses the production BLE adapter,
-Gate and SideRamp. It sends finite DRIVE updates for up to the requested window (500–1000 ms),
-leaves room for the final DRIVE ACK, and always attempts STOP before disconnecting. If the final
-STOP cannot be confirmed, the tool returns an error after attempting the fallback STOP. Cut motor
-power if output is uncertain. Use MotorCalibration to isolate a single motor.
+With Arduino IDE 2.x, temporarily put `#define IT4062_BENCH 1` at the top of the BLE
+sketch before uploading. For a production upload, omit the CLI define or remove the IDE define.
 
-Then start the one Windows bridge process. The board should be advertising with no other BLE client
+Select one of `--motor 1|2|3|4` or `--side left|right|both`. Either sign of
+`--duty` accepts magnitudes 1–255. Positive and negative use the calibrated direction of
+each motor. Start at low duty, confirm direction and that the unselected wheels stay still,
+then repeat at higher duty including 255. Use 500–1000 ms per pulse. Ctrl+C ends a run.
+A fresh connection and ARM are required for each pulse. The firmware enforces the
+deadline and the Gate lease even if the host stops sending.
+
+The Windows log records the request, peak LEDC duty and cumulative nonzero PWM time for
+M1–M4, BLE RTT per exchange, stop reason and confirmation. Each unselected motor should
+report peak and time both zero. The Serial Monitor at 115200 records ARM, DRIVE, target
+PWM, STOP/fault/watchdog and a firmware summary. Serial events can be dropped when USB stalls.
+Use the Serial summary if the link drops before
+the Windows tool receives the final STOP report. Cut motor power if STOP is unconfirmed.
+LEDC readback measures peripheral duty. Check wheel motion, driver inputs and supply voltage
+under load separately.
+
+Reflash the default production firmware, then start the one Windows bridge process. The board should be advertising with no other BLE client
 connected. The bridge first subscribes and confirms STOP.
 
 ```powershell
@@ -261,17 +283,16 @@ and fences it. Recovery requires confirming neutral and deliberately rearming.
    its terminal and add `2> >(cat >tui-drive.log)` in Bash to capture the nonblocking trace. Compare TUI arrow/lease events and
    published CONTROL_STATE sequences against the matching Agent sequence, VCTL freshness,
    mixed signed duties and request ID. The bridge `DEBUG` log gives this ID, duty and BLE RTT.
-2. For firmware diagnostics, build the BLE sketch with
-   `--build-property "compiler.cpp.extra_flags=-DIT4062_PWM_TRACE=1"` with Arduino CLI, or temporarily add
-   `#define IT4062_PWM_TRACE 1` at the top of the sketch in Arduino IDE. Use Serial Monitor at 115200.
-   Samples show Gate opcode and BLE sequence, status, mailbox age in ms, armed (`a`), fault (`f`),
-   watchdog/lease expiry (`x`), target and the forward/reverse LEDC duty readback for M1–M4 after
-   the ramp. The readback describes the PWM peripheral. Measure driver inputs and supply under load
-   to verify the electrical output.
+2. For production firmware diagnostics, build the BLE sketch with
+   `--build-property "compiler.cpp.extra_flags=-DIT4062_PWM_TRACE=1"` with Arduino CLI, or
+   temporarily add `#define IT4062_PWM_TRACE 1` at the top of the sketch in Arduino IDE.
+   Serial Monitor at 115200 shows the command sequence, mailbox age at target changes and
+   LEDC readback when PWM reaches the requested level. STOP, watchdog and faults are
+   event-driven. Use the dedicated BENCH build above for per-run PWM measurements.
 3. At Power 100%, fresh straight-ahead input mixes to `255,255`. A single arrow's 300 ms lease
    includes time spent waiting for BLE ARM, so the motors may only see part of the ramp. The ramp
    rises by 24 duty counts per 10 ms step and observes a 100 ms neutral dwell where required.
-   Compare repeated fresh TUI input with the bounded BLE bench pulse. If the bench reaches full
+   Compare repeated fresh TUI input with the bounded pulse recorded earlier in the BENCH build. If the bench reaches full
    duty on both sides and TUI does not, check the lease, VCTL freshness and BLE RTT logs. If each
    side works on its own but both sides stall with the expected PWM, measure loaded voltage at
    both DRV8833 supplies and check current limiting and ESP32 resets. The hardware observations
@@ -282,8 +303,10 @@ and fences it. Recovery requires confirming neutral and deliberately rearming.
 Record real Windows/VM/BLE observations in the [integration report](PHYSICAL_INTEGRATION_REPORT.md)
 only after the owner performs them:
 
-1. Verify the power and reset checks, calibrate M1–M4 with lifted wheels, and flash the production sketch.
-2. Verify Windows mock routing and the TUI. Run the real STOP/PING check, then start the production chain.
+1. Verify power and reset checks, calibrate M1–M4 with lifted wheels, and flash the BENCH build.
+2. Record STOP/PING, each motor in both directions, the three inactive channels, and left/right/both.
+   Record Ctrl+C and BLE link-loss stops. Verify natural timeout and watchdog on the firmware log.
+   Flash the production build, verify Windows mock routing and the TUI, then start the production chain.
 3. Start at low power with wheels lifted. Check each direction against the calibrated wheel signs and
    record supplies, current/load, and any unexpected motion. Repeat each STOP key and deliberate rearm.
 4. Record BLE RTT distribution from the bridge log over two minutes. Record neutral, STOP/coast and

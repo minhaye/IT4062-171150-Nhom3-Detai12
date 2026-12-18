@@ -37,6 +37,16 @@ def encode(op, seq, left=0, right=0):
 
 class BleCar:
     """One connection, one in-flight command, no reconnect or queued motion."""
+    cmd_uuid = CMD
+    ack_uuid = ACK
+    ack_timeout = ACK_TIMEOUT
+    encode_command = staticmethod(encode)
+
+    def decode_ack(self, raw, op, seq):
+        if len(raw) != REPLY.size:
+            raise ProtocolError("invalid ACK length")
+        return REPLY.unpack(raw)
+
     def __init__(self, client):
         self.client = client
         self.seq = 1
@@ -45,7 +55,7 @@ class BleCar:
         self.armed = False
 
     async def start(self, *, on_subscribed=None):
-        await self.client.start_notify(ACK, self._notification)
+        await self.client.start_notify(self.ack_uuid, self._notification)
         if on_subscribed is not None:
             on_subscribed()
         await self.stop()  # startup fence; never assume the hardware is armed
@@ -62,19 +72,17 @@ class BleCar:
         if self.waiter is not None:
             raise ProtocolError("only one command may be in flight")
         seq = self.seq
-        payload = encode(op, seq, left, right)
+        payload = self.encode_command(op, seq, left, right)
         self.waiter = asyncio.get_running_loop().create_future()
         start = time.monotonic()
 
         async def send_and_wait():
-            await self.client.write_gatt_char(CMD, payload, response=True)
+            await self.client.write_gatt_char(self.cmd_uuid, payload, response=True)
             return await self.waiter
 
         try:
-            raw = await asyncio.wait_for(send_and_wait(), ACK_TIMEOUT)
-            if len(raw) != REPLY.size:
-                raise ProtocolError("invalid ACK length")
-            ack_op, ack_seq, status, armed = REPLY.unpack(raw)
+            raw = await asyncio.wait_for(send_and_wait(), self.ack_timeout)
+            ack_op, ack_seq, status, armed = self.decode_ack(raw, op, seq)
             if (ack_op, ack_seq) != (op, seq) or armed not in (0, 1):
                 raise ProtocolError("invalid ACK identity/state")
             if status:
@@ -126,6 +134,7 @@ class BleCar:
         self.armed = False
         try:
             await asyncio.wait_for(self.client.write_gatt_char(
-                CMD, encode(STOP, self.seq), response=True), ACK_TIMEOUT)
+                self.cmd_uuid, self.encode_command(STOP, self.seq, 0, 0),
+                response=True), self.ack_timeout)
         except Exception:
             pass
