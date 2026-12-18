@@ -109,30 +109,74 @@ public:
     BenchPwm(BenchRun& run, Motors motors) : run_(run), motors_(motors) {}
 
     bool write(int pin, int duty) {
-        const bool written = Pwm::write(pin, duty);
-        const int raw = Pwm::read(pin);
-        // ESP32 LEDC represents full-on as 2^PWM_RES.
-        const int readback = raw == MAX_DUTY + 1 ? MAX_DUTY : raw;
-        observe(pin, std::max(0, std::min(readback, MAX_DUTY)));
-        return written && duty == readback;
+        if (!Pwm::write(pin, duty)) return false;
+        const size_t index = pin_index(pin);
+        if (index == expected_.size()) return false;
+        if (expected_[index] != duty) {
+            expected_[index] = duty;
+            changed_at_ = Pwm::now_us();
+            settling_ = true;
+        }
+        return true;
+    }
+
+    bool sample() {
+        if (settling_ && Pwm::now_us() - changed_at_ < SETTLE_US) return true;
+        settling_ = false;
+        bool matches = true;
+        const auto now = Pwm::now();
+        for (size_t i = 0; i < motors_.size(); ++i) {
+            matches = sample_pin(2 * i, motors_[i].forward_pin, now) && matches;
+            matches = sample_pin(2 * i + 1, motors_[i].reverse_pin, now) && matches;
+        }
+        return matches;
+    }
+
+    bool confirm_zero() {
+        // The zero writes are already issued. Before reporting STOP, allow the
+        // peripheral to latch them. During a DRIVE, sample() never waits.
+        if (settling_) {
+            const auto elapsed = Pwm::now_us() - changed_at_;
+            if (elapsed < SETTLE_US) Pwm::wait_us(SETTLE_US - elapsed);
+        }
+        return sample();
     }
 
     void fallback_low(int pin) {
         Pwm::fallback_low(pin);
-        // Close the observed PWM interval. The report still flags STOP as
-        // unverified when the LEDC operation failed.
-        observe(pin, 0);
+        const auto index = pin_index(pin);
+        if (index == expected_.size()) return;
+        expected_[index] = 0;
+        // Close the observed interval. STOP remains unverified when the
+        // peripheral failed and the GPIO fallback had to take over.
+        run_.observe(index, 0, Pwm::now());
     }
 
 private:
-    void observe(int pin, int duty) {
+    // LEDC applies a duty update on the next PWM cycle. Use two cycles so
+    // a write followed immediately by ledcRead() cannot cause a false fault.
+    static constexpr uint32_t SETTLE_US = 2000000 / PWM_FREQ;
+
+    size_t pin_index(int pin) const {
         for (size_t i = 0; i < motors_.size(); ++i) {
-            if (pin == motors_[i].forward_pin) run_.observe(2 * i, duty, Pwm::now());
-            else if (pin == motors_[i].reverse_pin) run_.observe(2 * i + 1, duty, Pwm::now());
+            if (pin == motors_[i].forward_pin) return 2 * i;
+            if (pin == motors_[i].reverse_pin) return 2 * i + 1;
         }
+        return expected_.size();
+    }
+
+    bool sample_pin(size_t index, int pin, uint32_t now) {
+        const int raw = Pwm::read(pin);
+        // ESP32 LEDC represents full-on as 2^PWM_RES.
+        const int readback = raw == MAX_DUTY + 1 ? MAX_DUTY : raw;
+        run_.observe(index, std::max(0, std::min(readback, MAX_DUTY)), now);
+        return readback == expected_[index];
     }
 
     BenchRun& run_;
     Motors motors_;
+    std::array<int, 8> expected_{};
+    uint32_t changed_at_ = 0;
+    bool settling_ = false;
 };
 } // namespace car

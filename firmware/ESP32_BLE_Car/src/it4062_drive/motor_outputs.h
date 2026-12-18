@@ -86,7 +86,6 @@ public:
 
     bool faulted() const { return faulted_; }
 
-private:
     void latch_fault() {
         faulted_ = true;
         for (const auto& motor : motors_) {
@@ -95,6 +94,7 @@ private:
         }
     }
 
+private:
     Pwm& pwm_;
     Motors motors_;
     bool faulted_ = false;

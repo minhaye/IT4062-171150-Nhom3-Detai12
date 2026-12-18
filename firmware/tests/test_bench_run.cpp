@@ -8,19 +8,28 @@ using namespace car;
 constexpr Motors CONFIG{{{4, 5, true, 1}, {6, 7, false, 1}, {8, 9, true, -1}, {10, 11, false, -1}}};
 
 struct FakePwm {
-    std::array<int, 8> pins{};
+    std::array<int, 8> pins{}, previous{};
+    std::array<uint32_t, 8> written_at{};
     uint32_t time = 0;
     int bad_read = -1, bad_write = -1;
-    void gpio_low(int pin) { pins.at(pin - 4) = 0; }
+    void gpio_low(int pin) { pins.at(pin - 4) = previous.at(pin - 4) = 0; }
     bool attach(int) { return true; }
     bool write(int pin, int value) {
         if (pin == bad_write) return false;
         assert(!value || !pins.at((pin - 4) ^ 1));
-        pins.at(pin - 4) = value == 255 ? 256 : value;
+        const auto index = pin - 4;
+        previous.at(index) = read(pin);
+        written_at.at(index) = time;
+        pins.at(index) = value == 255 ? 256 : value;
         return true;
     }
-    int read(int pin) { return pins.at(pin - 4) + (pin == bad_read); }
+    int read(int pin) {
+        const auto index = pin - 4;
+        return (time == written_at.at(index) ? previous.at(index) : pins.at(index)) + (pin == bad_read);
+    }
     uint32_t now() { return time; }
+    uint32_t now_us() { return time * 1000; }
+    void wait_us(uint32_t us) { time += (us + 999) / 1000; }
     void fallback_low(int pin) { gpio_low(pin); }
 };
 
@@ -51,13 +60,17 @@ struct Rig {
 
     bool step(uint32_t now) {
         pwm.time = now;
+        if (!pwm.sample()) {
+            outputs.latch_fault();
+            return false;
+        }
         return ramp.service(now, gate.left, gate.right, run.mask);
     }
 
     void stop(End reason, uint32_t now) {
         gate.stop();
         pwm.time = now;
-        run.finish(reason, ramp.stop(now));
+        run.finish(reason, ramp.stop(now) && pwm.confirm_zero());
         assert((pwm.pins == std::array<int, 8>{}));
         assert(!gate.armed);
     }
@@ -90,7 +103,7 @@ void verify_bench_mask(uint8_t mask, int duty) {
     for (size_t i = 0; i < CONFIG.size(); ++i) {
         const bool selected = mask & (1 << i);
         assert(report[5 + i] == (selected ? (duty < 0 ? -duty : duty) : 0));
-        assert(u16(report + 9 + 2 * i) == (selected ? 400 : 0));
+        assert(u16(report + 9 + 2 * i) == (selected ? 392 : 0));
     }
     assert(report[17] == uint8_t(End::timeout) && report[18] == 1);
 }
@@ -115,6 +128,7 @@ void test_stop_faults_and_watchdog() {
         Rig rig;
         assert(rig.command(DRIVE, 100, 255, 8, 500) == OK);
         assert(rig.step(100));
+        assert(rig.pwm.sample() && rig.run.peak[3] == 0);
         if (readback_failure) rig.pwm.bad_read = 11;
         else rig.pwm.bad_write = 11;
         assert(!rig.step(110) && rig.outputs.faulted());

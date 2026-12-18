@@ -46,4 +46,5 @@ cumulative nonzero times in milliseconds (both in M1–M4 order), an end-reason 
 fault, 7 PWM fault) and a zero-verified byte. Use the correlated final STOP ACK for the
 completed report. If a STOP reply goes missing, the tool attempts STOP again and closes the
 session, and the firmware stops on disconnect or lease expiry. Serial records the PWM summary
-locally. BLE RTT is measured by the Windows bench client.
+locally. The firmware samples LEDC after the duty register has had time to update.
+Nonzero PWM time has firmware-loop resolution. BLE RTT is measured by the Windows bench client.

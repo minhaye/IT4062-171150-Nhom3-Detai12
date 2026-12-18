@@ -204,8 +204,7 @@ The Windows log records the request, peak LEDC duty and cumulative nonzero PWM t
 M1–M4, BLE RTT per exchange, stop reason and confirmation. Each unselected motor should
 report peak and time both zero. The Serial Monitor at 115200 records ARM, DRIVE, target
 PWM, STOP/fault/watchdog and a firmware summary. Serial events can be dropped when USB stalls.
-Use the Serial summary if the link drops before
-the Windows tool receives the final STOP report. Cut motor power if STOP is unconfirmed.
+Use the Serial summary if the link drops before the Windows tool receives the final STOP report. Cut motor power if STOP is unconfirmed.
 LEDC readback measures peripheral duty. Check wheel motion, driver inputs and supply voltage
 under load separately.
 

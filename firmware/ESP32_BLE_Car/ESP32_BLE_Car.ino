@@ -31,6 +31,8 @@ namespace {
 struct ReadablePwm : car::ArduinoMotorPwm {
     int read(int pin) const { return ledcRead(pin); }
     uint32_t now() const { return millis(); }
+    uint32_t now_us() const { return micros(); }
+    void wait_us(uint32_t us) const { delayMicroseconds(us); }
 };
 
 #if IT4062_BENCH
@@ -148,7 +150,13 @@ AckCallbacks ack_callbacks;
 
 void force_safe(uint32_t now, car::End reason = car::End::none) {
     target_pending = false;
-    const bool zeroed = ramp.stop(now);
+    bool zeroed = ramp.stop(now);
+#if IT4062_BENCH
+    if (zeroed && !pwm.confirm_zero()) {
+        outputs.latch_fault();
+        zeroed = false;
+    }
+#endif
     if (!zeroed) {
         gate.fail();
         reason = car::End::pwm_fault;
@@ -204,14 +212,10 @@ void service_ramp(uint32_t now) {
         return;
     }
     if (!target_pending || !ramp.reached(gate.left, gate.right)) return;
-    target_pending = false;
     if (IT4062_BENCH || IT4062_PWM_TRACE) {
         const auto duties = car::mapped_duties(MOTORS, gate.left, gate.right, mask);
 #if IT4062_BENCH
-        if (!bench.reached(duties)) {
-            fault(now, car::End::pwm_fault);
-            return;
-        }
+        if (!bench.reached(duties)) return;
 #endif
         const auto read = [](size_t i, bool reverse) {
             return pwm.read(reverse ? MOTORS[i].reverse_pin : MOTORS[i].forward_pin);
@@ -221,6 +225,7 @@ void service_ramp(uint32_t now) {
                   read(0, false), read(0, true), read(1, false), read(1, true),
                   read(2, false), read(2, true), read(3, false), read(3, true));
     }
+    target_pending = false;
 }
 
 void service() {
@@ -241,6 +246,12 @@ void service() {
 #endif
             restart_advertising = batch.owner == car::SessionMailbox::NONE;
         }
+#if IT4062_BENCH
+        if (!outputs.faulted() && (gate.left || gate.right) && !pwm.sample()) {
+            outputs.latch_fault();
+            fault(now, car::End::pwm_fault);
+        }
+#endif
         if (batch.overflow) fault(now, car::End::ack_fault);
         service_gate_timeout(now);
         if (!mailbox.current(batch)) return;
