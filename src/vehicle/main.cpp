@@ -1,4 +1,6 @@
 #include "vehicle/agent_runtime.hpp"
+#include "common/diagnostic_output.hpp"
+#include "backends/physical_backend.hpp"
 #include "backends/simulated_backend.hpp"
 #include "backends/simulation_bridge.hpp"
 #include "backends/spatial_backend.hpp"
@@ -8,37 +10,15 @@
 #include <chrono>
 #include <csignal>
 #include <cstddef>
-#include <cstdio>
 #include <cstdlib>
-#include <fcntl.h>
 #include <iostream>
 #include <string_view>
 #include <tuple>
-#include <sys/stat.h>
-#include <unistd.h>
 
 namespace {
 volatile std::sig_atomic_t stopped = 0;
 void stop(int) { stopped = 1; }
-struct Output : vctl::vehicle::NetworkObserver {
-    // Independent nonblocking description: do not change inherited stderr flags
-    // or let a slow diagnostic reader block the safety/network owner thread.
-    vctl::net::UniqueFd sink{::open("/proc/self/fd/2", O_WRONLY | O_NONBLOCK | O_CLOEXEC | O_APPEND)};
-    Output() noexcept {
-        struct stat info{};
-        // O_NONBLOCK does not bound regular-file writes. Live diagnostics are
-        // optional and only enabled for a pipe/terminal, never a disk/device log.
-        if (sink && (::fstat(sink.get(), &info) != 0 ||
-            (!S_ISFIFO(info.st_mode) && ::isatty(sink.get()) != 1))) sink.reset();
-    }
-    template<class... Args> void line(const char* format, Args... args) const noexcept {
-        std::array<char, 512> buffer{};
-        const int length = std::snprintf(buffer.data(), buffer.size(), format, args...);
-        if (sink && length > 0 && static_cast<std::size_t>(length) < buffer.size()) {
-            const auto written = ::write(sink.get(), buffer.data(), static_cast<std::size_t>(length));
-            (void)written; // best effort: no wait/retry/diagnostic FIFO on saturation
-        }
-    }
+struct Output : vctl::vehicle::NetworkObserver, vctl::DiagnosticOutput {
     void observe(const vctl::vehicle::NetworkEvent& event) noexcept override {
         line("Vehicle network: kind=%d connection=%llu code=%u reason=%u failure=%s\n",
              static_cast<int>(event.kind), static_cast<unsigned long long>(event.connection),
@@ -150,11 +130,23 @@ bool open_arena_from_env(OpenArenaEnv& out) noexcept {
 //   simulated: backend logic thuần (HW01), không vật lý, không viewer.
 //   spatial  : SimulatedBackend + Physics2DModel trong MỘT backend do Agent sở hữu (F01). `spatial_view` là con
 //              trỏ mượn (chỉ hợp lệ khi runtime còn sở hữu đúng đối tượng đó) để đọc pose cho viewer tùy chọn.
+//   physical : PhysicalBackend over the private TCP link to bridge/vctl_ble_bridge.py (BLE V1 car). The Agent
+//              stays the only VCTL peer; the bridge is not a network peer and may be a MOCK (see its replies).
 std::unique_ptr<vctl::backend::VehicleHardwareInterface> production_backend(
         const std::string& selector, const OpenArenaEnv& arena,
+        const vctl::vehicle::RuntimeConfig& runtime_config,
         const vctl::backend::SpatialBackend*& spatial_view) {
     spatial_view = nullptr;
     if (selector == "simulated") return std::make_unique<vctl::backend::SimulatedBackend>();
+    if (selector == "physical") {
+        vctl::backend::PhysicalConfig physical;
+        physical.host = runtime_config.bridge_host;
+        physical.port = runtime_config.bridge_port;
+        physical.startup_timeout = runtime_config.startup_timeout;
+        physical.trace_drive = runtime_config.trace_drive;
+        physical.diagnostics = runtime_config.diagnostics;
+        return std::make_unique<vctl::backend::PhysicalBackend>(std::move(physical));
+    }
     if (selector == "spatial") {
         const vctl::backends::SimulationConfig config = arena.enabled
             ? vctl::backends::SimulationConfig::open_arena_defaults(arena.width, arena.height)
@@ -176,8 +168,9 @@ std::unique_ptr<vctl::backend::VehicleHardwareInterface> production_backend(
 int run(int argc, char** argv) {
     vctl::vehicle::RuntimeConfig config;
     if (!vctl::vehicle::parse_runtime_config(argc, argv, config)) {
-        std::cerr << "Invalid Vehicle configuration: require canonical --id, --backend simulated and valid VCTL_PSK_HEX; "
-                     "optional --host, --port, --connect-timeout-ms, --auth-timeout-ms, --reconnect-ms.\n";
+        std::cerr << "Invalid Vehicle configuration: require canonical --id, --backend simulated|spatial|physical and valid "
+                     "VCTL_PSK_HEX; optional --host, --port, --connect-timeout-ms, --auth-timeout-ms, --reconnect-ms; "
+                     "--bridge-host (IPv4) and --bridge-port only with --backend physical.\n";
         return 2;
     }
     int visualizer_port = 0;
@@ -198,18 +191,25 @@ int run(int argc, char** argv) {
                      "(the logical 'simulated' backend has no pose).\n";
         return 2;
     }
-    const vctl::backend::SpatialBackend* spatial = nullptr;
-    auto backend = production_backend(config.backend, arena, spatial);
-    if (!backend) {
-        std::cerr << "Vehicle startup refused: unsupported production backend.\n";
-        return 1;
-    }
     struct sigaction action{};
     action.sa_handler = stop; sigemptyset(&action.sa_mask);
     if (::sigaction(SIGINT, &action, nullptr) || ::sigaction(SIGTERM, &action, nullptr)) return 1;
     action.sa_handler = SIG_IGN; // a closed diagnostic pipe must not kill the safety owner
     if (::sigaction(SIGPIPE, &action, nullptr)) return 1;
     Output output;
+    if (config.backend == "physical") {
+        config.diagnostics = &output;
+        config.safe_grace = std::chrono::milliseconds(1500);
+        config.startup_timeout = vctl::backend::PHYSICAL_STARTUP_TIMEOUT;
+        const char* trace = std::getenv("VCTL_DRIVE_TRACE");
+        config.trace_drive = trace && std::string_view(trace) == "1";
+    }
+    const vctl::backend::SpatialBackend* spatial = nullptr;
+    auto backend = production_backend(config.backend, arena, config, spatial);
+    if (!backend) {
+        std::cerr << "Vehicle startup refused: unsupported production backend.\n";
+        return 1;
+    }
     const std::string observer_id = config.network.client_id;
     const auto* view = backend.get(); // borrowed only while runtime owns this exact instance
     vctl::vehicle::AgentRuntime runtime(std::move(config), output, std::move(backend));

@@ -13,10 +13,10 @@ unsigned snapshot_calls = 0, crossing_call = 0;
 struct AsyncDirect {
     hw01::AsynchronousBackend* backend;
     std::unique_ptr<AgentApplication> app;
-    AsyncDirect() {
+    explicit AsyncDirect(std::chrono::milliseconds safe_grace = 0ms) {
         reset_seams();
         auto b = std::make_unique<hw01::AsynchronousBackend>(); backend = b.get();
-        app = std::make_unique<AgentApplication>(std::move(b));
+        app = std::make_unique<AgentApplication>(std::move(b), safe_grace);
         connect(1);
     }
     void connect(std::uint64_t id) {
@@ -371,6 +371,70 @@ void unconfirmed_runtime() {
           "unreachable1000ms retires resources, no false safe success");
     runtime.step(0); check(b->shutdowns == 1, "shutdown exactly once");
 }
+
+// Opt-in SAFE confirmation grace (docs/PROPOSAL_SAFE_CONFIRMATION_GRACE.md). Grace 0 is the unchanged HW01 rule.
+void safe_confirmation_grace() {
+    {   // a STOP whose confirmation outlives one telemetry period no longer retires the session
+        AsyncDirect f(1000ms); f.control(); f.backend->safe_delay = 150ms;
+        f.input(protocol::Stop{3, 1}); f.drain();
+        f.advance(100);   // the due sample meets an unresolved, honestly pending SAFE
+        check(f.app->healthy() && !f.app->last_fault() && !f.app->telemetry(),
+              "pending SAFE within grace: sample dropped, no fault, no retirement");
+        check(!f.app->shutdown_safe(), "no early SAFE proof");
+        const auto next = f.app->next_deadline();
+        check(next && *next > now, "deferred sample does not leave an expired poll deadline");
+        f.advance(50);
+        check(f.app->healthy() && f.app->shutdown_safe(), "SAFE confirmed by the backend");
+        const auto sample = f.app->telemetry();
+        check(sample && sample->applied_throttle == 0 && sample->applied_steering == 0,
+              "first sample after confirmation is genuine neutral, never unknown defaults");
+        f.locked();
+    }
+    {   // grace exhausted: unchanged retirement, no timer extension
+        AsyncDirect f(120ms); f.control(); f.backend->safe_delay = 1000ms;
+        f.input(protocol::Stop{3, 1}); f.drain();
+        f.advance(100);
+        check(f.app->healthy() && !f.app->last_fault(), "inside grace");
+        f.advance(20);
+        check(!f.app->healthy() && !f.app->telemetry(), "grace exhausted: retired, never extended");
+    }
+    {   // a backend fault is never tolerated
+        AsyncDirect f(1000ms); f.control(); f.backend->safe_delay = 1000ms;
+        f.input(protocol::Stop{3, 1}); f.drain();
+        f.backend->emit(backend::Fault{backend::FaultCode::DeviceFault}); f.app->service(); f.drain();
+        f.advance(100);
+        check(!f.app->healthy(), "fault with an unresolved SAFE retires exactly as before");
+    }
+    {   // default grace 0 is exactly the previous behaviour
+        AsyncDirect f; f.control(); f.backend->safe_delay = 150ms;
+        f.input(protocol::Stop{3, 1}); f.drain();
+        f.advance(100);
+        check(!f.app->healthy() && !f.app->telemetry(), "grace 0: unresolved SAFE at 100 ms retires");
+    }
+    {   // an otherwise valid SAFE ACK at the cap cannot rescue an unresolved fence
+        AsyncDirect f(120ms); f.control(); f.backend->safe_delay = 120ms;
+        f.input(protocol::Stop{3, 1}); f.drain();
+        f.advance(100);
+        f.advance(20);
+        check(!f.app->healthy() && !f.app->telemetry() && !f.app->shutdown_safe() &&
+              f.app->last_fault() == backend::FaultCode::SafeTimeout, "late confirmation cannot pass the hard cap");
+    }
+    {   // a malformed snapshot claiming this pending fence already applied cannot get grace
+        AsyncDirect f(1000ms); f.control(); f.backend->safe_delay = 1000ms;
+        f.input(protocol::Stop{3, 1}); f.drain();
+        f.backend->state.last_safe_request_id = f.backend->safe->request_id;
+        f.advance(100);
+        check(!f.app->healthy() && !f.app->telemetry(), "contradictory SAFE snapshot retires");
+    }
+    {   // the oldest unresolved SAFE keeps its deadline; newer fences do not restart it
+        AsyncDirect f(120ms); f.control(); f.backend->safe_delay = 1000ms;
+        f.input(protocol::Stop{3, 1}); f.drain();
+        for (std::uint32_t seq = 4; seq < 8; ++seq) { f.advance(25); f.input(protocol::Stop{seq, 1}); f.drain(); }
+        check(f.app->healthy(), "within grace after repeated STOPs");
+        f.advance(25);
+        check(!f.app->healthy(), "repeated STOPs do not extend the grace");
+    }
+}
 }
 
 int main(int argc, char** argv) {
@@ -415,7 +479,8 @@ int main(int argc, char** argv) {
                 {"H37 confirmed40/unconfirmed1000 runtime shutdown", shutdown_pending_boundaries},
                 {"H38 unknown runtime shutdown999/1000", unconfirmed_runtime},
                 {"H40 synchronous260ms callback NOT preempted", service_overrun_is_not_preempted},
-                {"H42 delayed sender age remains protocol limitation", actual_fault_recovery}}) {
+                {"H42 delayed sender age remains protocol limitation", actual_fault_recovery},
+                {"H43 opt-in SAFE confirmation grace (proposal)", safe_confirmation_grace}}) {
                 test(); std::cout << "PASS HW01-B " << name << '\n';
             }
         }

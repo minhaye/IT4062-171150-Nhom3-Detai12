@@ -33,6 +33,8 @@ jobs:
         run: |
           mkdir -p /tmp/opencode
           make -j2 CXXFLAGS='-std=c++17 -Wall -Wextra -Wpedantic -Werror -O0 -g' test
+      - name: Firmware native tests and sketch header consistency
+        run: make CXXFLAGS='-std=c++17 -Wall -Wextra -Wpedantic -Werror -O0 -g' test-firmware-native
       - name: Required dashboard and fleet map JS regression
         run: make test-dashboard-js
       - name: Note on exploratory checks

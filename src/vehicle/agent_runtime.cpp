@@ -1,5 +1,6 @@
 #include "vehicle/agent_runtime.hpp"
 
+#include <arpa/inet.h>
 #include <poll.h>
 #include <algorithm>
 #include <charconv>
@@ -20,16 +21,25 @@ bool number(std::string_view text, int& value) noexcept {
 bool parse_runtime_config(int argc, char** argv, RuntimeConfig& config) noexcept {
     try {
         config = RuntimeConfig{};
+        bool bridge_option = false;
         for (int i = 1; i < argc; i += 2) {
             if (i + 1 == argc) return false;
             const std::string_view flag = argv[i], value = argv[i + 1];
             if (flag == "--host") config.network.host = value;
             else if (flag == "--id") config.network.client_id = value;
             else if (flag == "--backend") config.backend = value;
-            else {
+            else if (flag == "--bridge-host") {
+                in_addr address{};
+                config.bridge_host = value;
+                if (::inet_pton(AF_INET, config.bridge_host.c_str(), &address) != 1) return false;
+                bridge_option = true;
+            } else {
                 int n = 0;
                 if (!number(value, n)) return false;
-                if (flag == "--port" && n > 0 && n <= 65535)
+                if (flag == "--bridge-port" && n > 0 && n <= 65535) {
+                    config.bridge_port = static_cast<std::uint16_t>(n);
+                    bridge_option = true;
+                } else if (flag == "--port" && n > 0 && n <= 65535)
                     config.network.port = static_cast<std::uint16_t>(n);
                 else if (flag == "--connect-timeout-ms" && n > 0) config.network.connect_timeout = std::chrono::milliseconds(n);
                 else if (flag == "--auth-timeout-ms" && n > 0) config.network.auth_timeout = std::chrono::milliseconds(n);
@@ -38,13 +48,17 @@ bool parse_runtime_config(int argc, char** argv, RuntimeConfig& config) noexcept
             }
         }
         // Recognized selector is NOT a claim that its implementation exists.
-        return (config.backend == "simulated" || config.backend == "spatial") && valid_network_config(config.network);
+        // --bridge-* options only make sense for the physical backend (never silently ignored).
+        if (bridge_option && config.backend != "physical") return false;
+        return (config.backend == "simulated" || config.backend == "spatial" || config.backend == "physical") &&
+               valid_network_config(config.network);
     } catch (...) { return false; }
 }
 
 AgentRuntime::AgentRuntime(RuntimeConfig config, NetworkObserver& observer,
                            std::unique_ptr<backend::VehicleHardwareInterface> backend)
-    : config_(std::move(config)), application_(std::move(backend)),
+    : config_(std::move(config)), application_(std::move(backend), config_.safe_grace,
+                                               config_.startup_timeout, config_.trace_drive, config_.diagnostics),
       network_(config_.network, observer, &application_) {}
 
 AgentRuntime::~AgentRuntime() {
@@ -62,7 +76,8 @@ bool AgentRuntime::start() {
         !network_.prepare()) {
         exit_code_ = 2; request_shutdown(); return false;
     }
-    if (!network_.connect()) disconnected();
+    if (config_.startup_timeout.count() > 0) startup_deadline_ = Clock::now() + config_.startup_timeout;
+    else if (!network_.connect()) disconnected();
     return !shutdown_deadline_;
 }
 
@@ -105,6 +120,20 @@ void AgentRuntime::step(int max_wait_ms) {
             if (!application_.shutdown_safe() && exit_code_ == 0) exit_code_ = 1;
             application_.finish_shutdown(); finished_ = true;
         } else wait_until(std::max(0, max_wait_ms), *shutdown_deadline_);
+        return;
+    }
+    if (startup_deadline_) {
+        // Stay outside the active VCTL pair until the backend confirms its initial STOP.
+        // This preserves activation status and the telemetry contract for every active peer.
+        application_.service();
+        if (application_.last_fault() || Clock::now() >= *startup_deadline_) {
+            DiagnosticOutput::report(config_.diagnostics, "[agent] startup failed: no confirmed initial STOP\n");
+            exit_code_ = 1;
+            request_shutdown();
+        } else if (application_.startup_ready()) {
+            startup_deadline_.reset();
+            if (!network_.connect()) disconnected();
+        } else wait_until(max_wait_ms, *startup_deadline_);
         return;
     }
     if (retry_) {

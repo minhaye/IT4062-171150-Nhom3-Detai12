@@ -23,11 +23,13 @@
 #include <string>
 #include <vector>
 
+#include "../common/diagnostic_output.hpp"
 #include "command.hpp"
 #include "hmac_sha256.hpp"
 #include "input_authority.hpp"
 #include "state_machine.hpp"
 #include "tx_scheduler.hpp"
+#include "tui_terminal.hpp"
 #include "web_drive.hpp"
 #include "web_drive_server.hpp"
 #include "vctl/frame_parser.hpp"
@@ -83,6 +85,8 @@ struct Config {
     uint16_t    drive_port    = 0;
     std::string drive_allow_origin;   // origin dashboard được phép gọi cross-origin
     std::string drive_token;          // từ biến môi trường VCTL_DRIVE_TOKEN, không nhận qua argv
+    // Terminal UI (--tui): phím mũi tên/R/Space/+-/Q thay cho dòng lệnh; tắt thì hành vi giữ nguyên như trước.
+    bool        tui           = false;
 };
 
 const char* conn_name(vctl::controller::ConnectionState s) {
@@ -147,6 +151,9 @@ static void print_usage(const char* prog) {
         << "  --input-lease-ms <MS>      Lease dau vao Web Drive 100..1000 (mac dinh: 300)\n"
         << "  --drive-port <PORT>        Bật Web Drive (HTTP loopback) ở cổng này (mặc định: tắt)\n"
         << "  --drive-allow-origin <URL> Origin dashboard được gọi cross-origin, vd http://127.0.0.1:8201\n"
+        << "  --tui                      Giao diện terminal: ↑↓←→ lái (giữ phím = sự kiện lặp, lease --input-lease-ms),\n"
+        << "                             R=UNSTOP, SPACE/X=STOP, +/- công suất (khi đứng yên), Q=STOP rồi thoát.\n"
+        << "                             Cần terminal thật (TTY); không dùng cùng --drive-port.\n"
         << "  --help                     Xem hướng dẫn này\n"
         << "\n"
         << "Biến môi trường:\n"
@@ -258,6 +265,8 @@ static bool parse_args(int argc, char* argv[], Config& cfg) {
                 return false;
             }
             cfg.drive_port = static_cast<uint16_t>(p);
+        } else if (arg == "--tui") {
+            cfg.tui = true;
         } else if (arg == "--drive-allow-origin") {
             if (!need_next()) return false;
             cfg.drive_allow_origin = argv[++i];
@@ -274,6 +283,14 @@ static bool parse_args(int argc, char* argv[], Config& cfg) {
     if (!id_given) {
         std::cerr << "[LỖI] Bắt buộc phải có --id <CLIENT_ID>.\n";
         print_usage(argv[0]);
+        return false;
+    }
+    if (cfg.tui && cfg.drive_port != 0) {
+        std::cerr << "[LỖI] --tui không dùng cùng --drive-port (hai nguồn đầu vào lái sẽ tranh quyền).\n";
+        return false;
+    }
+    if (cfg.tui && (::isatty(STDIN_FILENO) != 1 || ::isatty(STDOUT_FILENO) != 1)) {
+        std::cerr << "[LỖI] --tui cần terminal thật (stdin và stdout phải là TTY).\n";
         return false;
     }
     if (cfg.drive_port == 0 && !cfg.drive_allow_origin.empty()) {
@@ -303,6 +320,17 @@ int main(int argc, char* argv[]) {
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
     std::signal(SIGPIPE, SIG_IGN);
+
+    // Terminal UI (--tui): giữ terminal và chuyển cout/cerr vào danh sách sự kiện trên màn hình; mọi nhánh
+    // thoát của main (kể cả `return 1`) đều qua destructor nên terminal luôn được khôi phục.
+    std::optional<vctl::controller::tui::Session> tui;
+    if (cfg.tui) {
+        tui.emplace();
+        if (!tui->ok()) {
+            std::cerr << "Không bật được chế độ terminal thô cho --tui.\n";
+            return 1;
+        }
+    }
 
     std::cout << "=== KHỞI ĐỘNG VCTL CONTROLLER CLI ===\n"
               << "  Định danh : " << cfg.client_id << "\n"
@@ -661,20 +689,129 @@ int main(int argc, char* argv[]) {
                   << "/  (API cần header X-VCTL-Token; không có token thì bị từ chối)\n";
     }
 
-    print_help_menu();
+    // ----- Terminal UI (tùy chọn, --tui) -----
+    // Mọi lệnh vẫn đi qua đúng cổng đã có: STOP/UNSTOP qua apply_command, setpoint qua state machine như `set`.
+    // Terminal thường không báo nhả phím: "giữ phím" = lease có hạn chỉ được gia hạn bởi sự kiện phím mới.
+    namespace tui_ns = vctl::controller::tui;
+    tui_ns::KeyDecoder tui_decoder;
+    tui_ns::DriveIntent tui_intent(std::chrono::milliseconds(cfg.input_lease_ms));
+    bool tui_quitting = false;
+    SteadyClock::time_point tui_quit_deadline{}, tui_next_render{};
+
+    auto tui_render = [&](SteadyClock::time_point now) {
+        tui_ns::ViewModel v;
+        v.client_id = cfg.client_id;
+        v.server = cfg.host + ":" + std::to_string(cfg.port);
+        v.connection = conn_name(state_machine.connection_state());
+        v.peer_online = state_machine.peer_readiness() == vctl::controller::PeerReadiness::Online;
+        v.operator_state = op_name(state_machine.operator_state());
+        v.status_valid = latest_status.valid;
+        if (latest_status.valid) {
+            v.status_mode = latest_status.control_mode;
+            v.status_reason = latest_status.reason;
+            v.status_age_ms = age_ms(latest_status.received, now);
+        }
+        v.telemetry_valid = latest_telemetry.valid;
+        if (latest_telemetry.valid) {
+            v.tel_seq = latest_telemetry.telemetry_seq;
+            v.tel_throttle = latest_telemetry.applied_throttle;
+            v.tel_steering = latest_telemetry.applied_steering;
+            v.tel_control_seq = latest_telemetry.last_applied_control_seq;
+            v.tel_age_ms = age_ms(latest_telemetry.received, now);
+        }
+        v.requested = {state_machine.desired_throttle(), state_machine.desired_steering()};
+        v.power = tui_intent.power();
+        v.direction = tui_intent.direction();
+        v.lease_ms = cfg.input_lease_ms;
+        v.events.assign(tui->log().events().begin(), tui->log().events().end());
+        (void)tui->terminal().write_frame(tui_ns::render(v, tui->terminal().columns()));
+    };
+
+    const char* drive_trace_env = std::getenv("VCTL_DRIVE_TRACE");
+    const bool drive_trace = tui && drive_trace_env && std::string_view(drive_trace_env) == "1";
+    const vctl::DiagnosticOutput drive_output(drive_trace);
+    auto tui_handle_key = [&](tui_ns::Key key, SteadyClock::time_point now) {
+        using tui_ns::Key;
+        if (tui_quitting) return;
+        tui_next_render = SteadyClock::time_point{};   // redraw immediately after a key
+        switch (key) {
+            case Key::Up: case Key::Down: case Key::Left: case Key::Right: {
+                tui_intent.arrow(key, now);
+                const auto axes = tui_intent.axes();
+                if (axes.throttle != state_machine.desired_throttle() ||
+                    axes.steering != state_machine.desired_steering()) tx.discard_unsent_control();
+                // Fresh human key event: refreshes operator-idle; rejected (no effect) unless armed.
+                state_machine.apply_gui_key_activity(static_cast<std::int16_t>(axes.throttle),
+                                                     static_cast<std::int16_t>(axes.steering), now);
+                if (drive_trace)
+                    drive_output.line("[tui] arrow power=%d lease_ms=%u axes=%d,%d publishing=%d\n",
+                                      tui_intent.power(), cfg.input_lease_ms, axes.throttle, axes.steering,
+                                      int(state_machine.should_publish_control()));
+                break;
+            }
+            case Key::Stop:
+                latest_telemetry.valid = false;
+                tui_intent.clear();
+                (void)apply_command(vctl::controller::CmdStop{}, now);
+                break;
+            case Key::Unstop:
+                tui_intent.clear();   // after UNSTOP OK a NEW valid direction is required
+                (void)apply_command(vctl::controller::CmdUnstop{}, now);
+                break;
+            case Key::PowerUp: case Key::PowerDown:
+                if (latest_telemetry.valid && latest_telemetry.applied_throttle == 0 &&
+                    latest_telemetry.applied_steering == 0 &&
+                    age_ms(latest_telemetry.received, now) <= tui_ns::STALE_AFTER_MS &&
+                    tui_intent.change_power(key)) std::cout << "[POWER] " << tui_intent.power() << "%\n";
+                break;
+            case Key::Quit:
+                tui_intent.clear();
+                (void)apply_command(vctl::controller::CmdStop{}, now);
+                std::cout << "[Q] STOP queued; leaving as soon as it is sent.\n";
+                tui_quitting = true;
+                tui_quit_deadline = now + std::chrono::milliseconds(500);
+                break;
+        }
+    };
+
+    auto tui_service = [&](SteadyClock::time_point now) {
+        tui_decoder.tick(now);
+        if (state_machine.operator_state() == vctl::controller::OperatorState::Stopped) tui_intent.clear();
+        if (tui_intent.tick(now)) {   // no fresh key event within the lease: neutral, NOT human activity
+            if (drive_trace) drive_output.line("[tui] direction lease expired; requesting neutral\n");
+            tx.discard_unsent_control();
+            (void)state_machine.handle_user_set(0, 0, now, false);
+        }
+        if (tui_quitting && (tx.empty() || now >= tui_quit_deadline)) running = false;
+        if (now >= tui_next_render) {
+            tui_render(now);
+            tui_next_render = now + std::chrono::milliseconds(100);
+        }
+    };
+
+    if (!tui) print_help_menu();
 
     while (running && !g_stop_requested) {
         const auto now = std::chrono::steady_clock::now();
 
         // 1. Kiểm tra các mốc Timeout
         if (!service_timeouts(now)) break;
+        if (tui) {
+            tui_service(now);
+            if (!running) break;
+        }
 
         // 2. Gửi định kỳ 50ms khi đang PUBLISHING
         publication.synchronize(state_machine.should_publish_control(), now);
         if (publication.take_due(now) && tx.empty()) {
             auto ctrl = state_machine.create_control_state();
             if (!service_sequence_exhaustion()) break;
-            if (ctrl) queue_frame(*ctrl);
+            if (ctrl) {
+                if (drive_trace)
+                    drive_output.line("[tui] CONTROL_STATE seq=%u axes=%d,%d\n",
+                                      ctrl->control_seq, ctrl->throttle, ctrl->steering);
+                queue_frame(*ctrl);
+            }
         }
         if (tx.failed()) break;
 
@@ -698,7 +835,9 @@ int main(int argc, char* argv[]) {
         for (const auto& deadline : {authority.deadline(), tx_deadline, stop_deadline, web_arm_deadline}) {
             if (deadline && (!next_deadline || *deadline < *next_deadline)) next_deadline = deadline;
         }
-        const int wait_ms = publication.poll_timeout_ms(std::chrono::steady_clock::now(), next_deadline);
+        int wait_ms = publication.poll_timeout_ms(std::chrono::steady_clock::now(), next_deadline);
+        // TUI: wake often enough for lease expiry, escape-sequence timeout and a steady redraw.
+        if (tui && (wait_ms < 0 || wait_ms > 25)) wait_ms = 25;
         int poll_res = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), wait_ms);
         if (poll_res < 0) {
             if (errno == EINTR) continue;
@@ -714,7 +853,16 @@ int main(int argc, char* argv[]) {
         if (stdin_active && (pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
             char buf[256];
             ssize_t n = ::read(STDIN_FILENO, buf, sizeof(buf));
-            if (n > 0) {
+            if (n > 0 && tui) {
+                std::vector<tui_ns::Key> keys;
+                tui_decoder.feed(reinterpret_cast<const std::uint8_t*>(buf), static_cast<std::size_t>(n),
+                                 std::chrono::steady_clock::now(), keys);
+                for (const auto key : keys) {
+                    if (!service_timeouts(std::chrono::steady_clock::now())) break;
+                    tui_handle_key(key, std::chrono::steady_clock::now());
+                    if (!service_sequence_exhaustion()) break;
+                }
+            } else if (n > 0) {
                 stdin_buffer.append(buf, static_cast<std::size_t>(n));
                 std::size_t nl_pos;
                 while (running && (nl_pos = stdin_buffer.find('\n')) != std::string::npos) {
@@ -874,7 +1022,7 @@ int main(int argc, char* argv[]) {
                                     clear_vehicle_feedback();
                                 if (m.peer_state == 1) {
                                     state_machine.set_peer_readiness(vctl::controller::PeerReadiness::Online);
-                                    std::cout << "\n[TRẠNG THÁI] Xe đã ONLINE! Gõ 'unstop' để mở khóa an toàn.\n";
+                                    std::cout << "\n[TRẠNG THÁI] Xe đã ONLINE! " << (tui ? "Nhấn R để mở khóa an toàn." : "Gõ 'unstop' để mở khóa an toàn.") << "\n";
                                 } else {
                                     const bool live = tx.on_peer_offline();
                                     std::cout << "\n[TRẠNG THÁI] Xe đã OFFLINE! Tạm ngắt lệnh điều khiển.\n";
@@ -890,14 +1038,16 @@ int main(int argc, char* argv[]) {
                                     m.telemetry_seq <= latest_telemetry.telemetry_seq ||
                                     m.applied_throttle < -100 || m.applied_throttle > 100 ||
                                     m.applied_steering < -100 || m.applied_steering > 100) return;
-                                latest_telemetry.valid = true;
+                                latest_telemetry.valid = !tui ||
+                                    state_machine.operator_state() != vctl::controller::OperatorState::Stopped ||
+                                    (m.applied_throttle == 0 && m.applied_steering == 0);
                                 latest_telemetry.received = SteadyClock::now();
                                 latest_telemetry.telemetry_seq = static_cast<long long>(m.telemetry_seq);
                                 latest_telemetry.applied_throttle = static_cast<long long>(m.applied_throttle);
                                 latest_telemetry.applied_steering = static_cast<long long>(m.applied_steering);
                                 latest_telemetry.last_applied_control_seq = static_cast<long long>(m.last_applied_control_seq);
                                 // Web Drive: 20 dòng/giây/xe sẽ làm ngập log; trạng thái xem qua GET /api/status.
-                                if (!drive.enabled()) {
+                                if (!drive.enabled() && !tui) {   // TUI vẽ telemetry tại chỗ, không nối từng mẫu
                                     std::cout << "[VIỄN TRẮC] seq=" << m.telemetry_seq
                                               << " | ga thực tế=" << m.applied_throttle
                                               << "% | lái thực tế=" << m.applied_steering
@@ -915,7 +1065,7 @@ int main(int argc, char* argv[]) {
                                     if (sampled_arm_pending) authority.arm_sampled(*sampled_arm_pending, SteadyClock::now());
                                     sampled_arm_pending.reset();
                                     std::cout << "\n[MỞ KHÓA THÀNH CÔNG] Xe đã ARMED!\n"
-                                              << "                     Gõ 'set <ga> <lái>' để bắt đầu lái!\n";
+                                              << "                     " << (tui ? "Nhấn một phím mũi tên để bắt đầu lái!" : "Gõ 'set <ga> <lái>' để bắt đầu lái!") << "\n";
                                 } else if (outcome == vctl::controller::ControllerStateMachine::UnstopResultOutcome::Rejected) {
                                     std::cout << "\n[MỞ KHÓA BỊ TỪ CHỐI] Xe báo lỗi (mã: "
                                               << static_cast<unsigned>(m.result_code)

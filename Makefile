@@ -20,7 +20,7 @@ AGENT_NETWORK := src/vehicle/agent_network.cpp
 AGENT_APPLICATION := $(AGENT_NETWORK) src/vehicle/agent_application.cpp src/vehicle/vehicle_safety.cpp
 AGENT_RUNTIME := $(AGENT_APPLICATION) src/vehicle/agent_runtime.cpp
 SIMULATED_BACKEND := src/backends/simulated_backend.cpp
-AGENT_HEADERS := $(wildcard src/vehicle/*.hpp) src/backends/vehicle_hardware_interface.hpp
+AGENT_HEADERS := $(wildcard src/vehicle/*.hpp) src/backends/vehicle_hardware_interface.hpp src/common/diagnostic_output.hpp
 TESTS := test_protocol_metadata test_protocol_encode test_protocol_vectors test_frame_parser test_transport
 TEST_BINS := $(addprefix build/tests/,$(TESTS))
 CONTROLLER_HEADERS := $(wildcard src/controller/*.hpp)
@@ -97,11 +97,12 @@ all: controller $(CONTROLLER_TEST_BINS) build/tests/test_web_drive
 all: build/tests/test_b02_boundaries build/tests/test_b02_conformance
 all: build/tests/test_backend_compatibility
 all: build/tests/test_hw01_async
+all: build/tests/test_physical_backend build/tests/test_tui
 all: build/tests/test_spatial_backend
 
 controller: build/bin/vctl-controller
 
-build/bin/vctl-controller: src/controller/main.cpp $(CONTROLLER_HEADERS) $(COMMON) $(wildcard include/vctl/*.hpp)
+build/bin/vctl-controller: src/controller/main.cpp src/common/diagnostic_output.hpp $(CONTROLLER_HEADERS) $(COMMON) $(wildcard include/vctl/*.hpp)
 	@mkdir -p build/bin
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) src/controller/main.cpp $(COMMON) -o $@ $(LDLIBS)
 
@@ -173,6 +174,48 @@ test-spatial-real: server vehicle controller
 test-fleet-map:
 	@timeout 15s python3 tests/test_fleet_map.py
 
+# Physical-vehicle TCP->BLE bridge: simulated BLE device only (no Bluetooth, no vehicle).
+.PHONY: test-bridge
+test-bridge:
+	@timeout 120s python3 -W error::ResourceWarning -m unittest discover -s bridge/tests
+
+# Controller terminal UI: pure key decoding, lease/power/conflict intent, event capture and rendering.
+.PHONY: test-tui
+build/tests/test_tui: tests/test_tui.cpp src/controller/tui_input.hpp src/controller/tui_view.hpp
+	@mkdir -p build/tests
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_tui.cpp -o $@
+
+test-tui: build/tests/test_tui
+	@timeout 30s ./build/tests/test_tui
+
+# Real Controller --tui in a pty vs real Server + Agent (simulated backend): keys, lease, STOP, terminal restore.
+.PHONY: test-controller-tui
+test-controller-tui: server vehicle controller
+	@timeout 150s python3 tests/test_controller_tui_pty.py build/bin/vctl-server build/bin/vctl-vehicle-agent build/bin/vctl-controller bridge/vctl_ble_bridge.py
+
+# P12: real Server + Agent(--backend physical) + Controller + the real bridge in --mock mode. No BLE, no vehicle.
+.PHONY: test-physical-e2e
+test-physical-e2e: server vehicle controller
+	@timeout 120s python3 tests/test_physical_e2e.py build/bin/vctl-server build/bin/vctl-vehicle-agent build/bin/vctl-controller bridge/vctl_ble_bridge.py
+
+# PhysicalBackend vs a scripted fake bridge over real loopback TCP (no Bluetooth, no vehicle, no Agent).
+.PHONY: test-physical-backend
+build/tests/test_physical_backend: tests/test_physical_backend.cpp src/common/diagnostic_output.hpp src/backends/physical_backend.cpp src/backends/physical_backend.hpp src/backends/vehicle_hardware_interface.hpp include/vctl/transport.hpp src/common/transport.cpp
+	@mkdir -p build/tests
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_physical_backend.cpp src/backends/physical_backend.cpp src/common/transport.cpp -o $@ -pthread
+
+test-physical-backend: build/tests/test_physical_backend
+	@timeout 120s ./build/tests/test_physical_backend
+
+# OBSERVATIONAL (not in `test`): production AgentApplication + PhysicalBackend + delayed fake bridge.
+.PHONY: probe-physical-agent
+build/tests/test_physical_agent: tests/test_physical_agent.cpp tests/fake_physical_bridge.hpp src/backends/physical_backend.cpp src/backends/physical_backend.hpp $(AGENT_APPLICATION) $(AGENT_HEADERS) $(COMMON)
+	@mkdir -p build/tests
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_physical_agent.cpp src/backends/physical_backend.cpp $(AGENT_APPLICATION) $(COMMON) -o $@ -pthread -lcrypto
+
+probe-physical-agent: build/tests/test_physical_agent
+	@timeout 300s ./build/tests/test_physical_agent
+
 test-dashboard-js:
 	@timeout 30s $(NODE) tests/test_dashboard_logic.js
 	@timeout 15s $(NODE) tests/test_map_logic.js
@@ -200,9 +243,9 @@ build/bin/vctl-demo-visualizer: src/backends/demo_visualizer.cpp src/controller/
 vehicle: build/bin/vctl-vehicle-agent
 vehicle-runtime-harness: build/tests/vehicle-runtime-harness
 
-build/bin/vctl-vehicle-agent: src/vehicle/main.cpp $(SIMULATED_BACKEND) src/backends/simulated_backend.hpp src/backends/spatial_backend.hpp $(AGENT_RUNTIME) $(AGENT_HEADERS) $(VIS_SOURCES) $(VIS_HEADERS) $(COMMON) $(wildcard include/vctl/*.hpp)
+build/bin/vctl-vehicle-agent: src/vehicle/main.cpp $(SIMULATED_BACKEND) src/backends/physical_backend.cpp src/backends/physical_backend.hpp src/backends/simulated_backend.hpp src/backends/spatial_backend.hpp $(AGENT_RUNTIME) $(AGENT_HEADERS) $(VIS_SOURCES) $(VIS_HEADERS) $(COMMON) $(wildcard include/vctl/*.hpp)
 	@mkdir -p build/bin
-	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) src/vehicle/main.cpp $(SIMULATED_BACKEND) $(VIS_SOURCES) $(AGENT_RUNTIME) $(COMMON) -o $@ -pthread -lcrypto
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) src/vehicle/main.cpp $(SIMULATED_BACKEND) src/backends/physical_backend.cpp $(VIS_SOURCES) $(AGENT_RUNTIME) $(COMMON) -o $@ -pthread -lcrypto
 
 build/tests/test_simulated_backend: tests/test_simulated_backend.cpp tests/test_vehicle_network.cpp $(SIMULATED_BACKEND) src/backends/simulated_backend.hpp $(AGENT_RUNTIME) $(AGENT_HEADERS) $(COMMON) $(wildcard include/vctl/*.hpp)
 	@mkdir -p build/tests
@@ -411,6 +454,39 @@ test: test-b02
 test: test-backend-compatibility
 test: test-hw01-async
 test: test-spatial-backend test-spatial-real test-fleet-map test-production-endpoints
+test: test-bridge test-physical-backend test-physical-e2e test-tui test-controller-tui
 
 clean:
 	@rm -rf build/
+
+# Native firmware logic only. The separate Arduino compile is in the physical runbook.
+.PHONY: check-firmware-sketches test-firmware-native
+check-firmware-sketches:
+	python3 firmware/sync_drive_headers.py --check
+
+test-firmware-native: check-firmware-sketches build/tests/test_firmware_gate build/tests/test_firmware_outputs build/tests/test_firmware_bench build/tests/test_firmware_usb_frames build/tests/usb_session_harness
+	@./build/tests/test_firmware_gate
+	@./build/tests/test_firmware_outputs
+	@./build/tests/test_firmware_bench
+	@./build/tests/test_firmware_usb_frames
+	@timeout 60s python3 -W error::ResourceWarning firmware/tests/test_usb_integration.py build/tests/usb_session_harness
+
+build/tests/test_firmware_usb_frames: firmware/tests/test_usb_frames.cpp firmware/ESP32_BLE_Car/usb_session.h firmware/ESP32_BLE_Car/usb_frames.h firmware/ESP32_BLE_Car/usb_pulse.h firmware/ESP32_BLE_Car/bench_run.h firmware/ESP32_BLE_Car/drive_mode.h firmware/ESP32_BLE_Car/control_gate.h firmware/ESP32_BLE_Car/src/it4062_drive/motor_outputs.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -Ifirmware/ESP32_BLE_Car $< -o $@
+
+build/tests/usb_session_harness: firmware/tests/usb_session_harness.cpp firmware/ESP32_BLE_Car/usb_session.h firmware/ESP32_BLE_Car/usb_frames.h firmware/ESP32_BLE_Car/usb_pulse.h firmware/ESP32_BLE_Car/bench_run.h firmware/ESP32_BLE_Car/drive_mode.h firmware/ESP32_BLE_Car/control_gate.h firmware/ESP32_BLE_Car/src/it4062_drive/motor_outputs.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -Ifirmware/ESP32_BLE_Car $< -o $@
+
+build/tests/test_firmware_gate: firmware/tests/test_gate.cpp firmware/ESP32_BLE_Car/control_gate.h
+	@mkdir -p build/tests
+	$(CXX) $(CXXFLAGS) -Ifirmware/ESP32_BLE_Car $< -o $@
+
+build/tests/test_firmware_outputs: firmware/tests/test_motor_outputs.cpp $(wildcard firmware/libraries/It4062Drive/src/*.h) firmware/ESP32_BLE_Car/control_gate.h firmware/ESP32_BLE_Car/session_mailbox.h firmware/ESP32_BLE_Car/drive_mode.h
+	@mkdir -p build/tests
+	$(CXX) $(CXXFLAGS) -Ifirmware/ESP32_BLE_Car -Ifirmware/libraries/It4062Drive/src $< -o $@
+
+build/tests/test_firmware_bench: firmware/tests/test_bench_run.cpp firmware/ESP32_BLE_Car/bench_run.h firmware/ESP32_BLE_Car/control_gate.h firmware/ESP32_BLE_Car/src/it4062_drive/motor_outputs.h
+	@mkdir -p build/tests
+	$(CXX) $(CXXFLAGS) -Ifirmware/ESP32_BLE_Car $< -o $@
