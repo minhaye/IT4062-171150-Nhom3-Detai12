@@ -3,6 +3,13 @@
 #include <array>
 #include <cstdint>
 
+#ifndef IT4062_ALT_PINMAP
+#define IT4062_ALT_PINMAP 0
+#endif
+#if IT4062_ALT_PINMAP != 0 && IT4062_ALT_PINMAP != 1
+#error "IT4062_ALT_PINMAP must be 0 or 1"
+#endif
+
 namespace car {
 constexpr int PWM_FREQ = 1000, PWM_RES = 8, MAX_DUTY = 255;
 constexpr std::uint32_t STEP_MS = 10, DEAD_MS = 100;
@@ -16,6 +23,29 @@ struct Motor {
 };
 using Motors = std::array<Motor, 4>;
 using Duties = std::array<int, 4>;
+
+#if IT4062_ALT_PINMAP
+// Alternative ESP32-S3 DevKitC mapping (board variant with RGB LED on GPIO38).
+constexpr int PIN_M1_FWD = 4,  PIN_M1_REV = 5;
+constexpr int PIN_M2_FWD = 13, PIN_M2_REV = 14;
+constexpr int PIN_M3_FWD = 1,  PIN_M3_REV = 2;
+constexpr int PIN_M4_FWD = 48, PIN_M4_REV = 47;
+#else
+// Default ESP32-S3 mapping.
+constexpr int PIN_M1_FWD = 4,  PIN_M1_REV = 5;
+constexpr int PIN_M2_FWD = 6,  PIN_M2_REV = 7;
+constexpr int PIN_M3_FWD = 8,  PIN_M3_REV = 9;
+constexpr int PIN_M4_FWD = 10, PIN_M4_REV = 11;
+#endif
+
+constexpr Motors make_motors(int dir_m1, int dir_m2, int dir_m3, int dir_m4) {
+    return Motors{{
+        {PIN_M1_FWD, PIN_M1_REV, true,  dir_m1}, // M1 left, DRV8833 #1 A
+        {PIN_M2_FWD, PIN_M2_REV, false, dir_m2}, // M2 right, DRV8833 #1 B
+        {PIN_M3_FWD, PIN_M3_REV, true,  dir_m3}, // M3 left, DRV8833 #2 A
+        {PIN_M4_FWD, PIN_M4_REV, false, dir_m4}  // M4 right, DRV8833 #2 B
+    }};
+}
 
 constexpr bool valid_sign(int sign) { return sign == 1 || sign == -1; }
 

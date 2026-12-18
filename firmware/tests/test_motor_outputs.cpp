@@ -7,21 +7,29 @@
 
 namespace {
 using namespace car;
-constexpr Motors CONFIG{{{4, 5, true, 1}, {6, 7, false, -1}, {8, 9, true, -1}, {10, 11, false, 1}}};
-constexpr Motors CALIBRATED{{{4, 5, true, 1}, {6, 7, false, 1},
-                             {8, 9, true, -1}, {10, 11, false, -1}}};
+constexpr Motors CONFIG = make_motors(1, -1, -1, 1);
+constexpr Motors CALIBRATED = make_motors(1, 1, -1, -1);
 
 struct Pwm {
     std::array<int, 8> state{}, attachments{}, writes{}, fallbacks{};
-    int fail_attach = 0, fail_write = 0;
+    int fail_attach = -1, fail_write = -1;
 
-    void gpio_low(int pin) { state.at(pin - 4) = 0; }
+    static std::size_t index_of(int pin) {
+        for (std::size_t i = 0; i < CONFIG.size(); ++i) {
+            if (pin == CONFIG[i].forward_pin) return 2 * i;
+            if (pin == CONFIG[i].reverse_pin) return 2 * i + 1;
+        }
+        assert(false && "unexpected GPIO pin");
+        return 0;
+    }
+
+    void gpio_low(int pin) { state.at(index_of(pin)) = 0; }
     bool attach(int pin) {
-        ++attachments.at(pin - 4);
+        ++attachments.at(index_of(pin));
         return pin != fail_attach;
     }
     bool write(int pin, int duty) {
-        const auto index = static_cast<std::size_t>(pin - 4);
+        const auto index = index_of(pin);
         ++writes.at(index);
         assert(duty >= 0 && duty <= MAX_DUTY);
         if (pin == fail_attach || pin == fail_write) return false;
@@ -30,10 +38,70 @@ struct Pwm {
         return true;
     }
     void fallback_low(int pin) {
-        ++fallbacks.at(pin - 4);
+        ++fallbacks.at(index_of(pin));
         gpio_low(pin);
     }
 };
+
+struct PinRecorderPwm {
+    std::array<int, 64> pin_duty{};
+
+    void gpio_low(int pin) { pin_duty.at(static_cast<std::size_t>(pin)) = 0; }
+    bool attach(int pin) { gpio_low(pin); return true; }
+    bool write(int pin, int duty) {
+        pin_duty.at(static_cast<std::size_t>(pin)) = duty;
+        return true;
+    }
+    void fallback_low(int pin) { gpio_low(pin); }
+};
+
+void test_pinmap() {
+#if IT4062_ALT_PINMAP
+    assert(CALIBRATED[0].forward_pin == 4 && CALIBRATED[0].reverse_pin == 5);
+    assert(CALIBRATED[1].forward_pin == 13 && CALIBRATED[1].reverse_pin == 14);
+    assert(CALIBRATED[2].forward_pin == 1 && CALIBRATED[2].reverse_pin == 2);
+    assert(CALIBRATED[3].forward_pin == 48 && CALIBRATED[3].reverse_pin == 47);
+#else
+    assert(CALIBRATED[0].forward_pin == 4 && CALIBRATED[0].reverse_pin == 5);
+    assert(CALIBRATED[1].forward_pin == 6 && CALIBRATED[1].reverse_pin == 7);
+    assert(CALIBRATED[2].forward_pin == 8 && CALIBRATED[2].reverse_pin == 9);
+    assert(CALIBRATED[3].forward_pin == 10 && CALIBRATED[3].reverse_pin == 11);
+#endif
+    assert(CALIBRATED[0].left && CALIBRATED[0].sign == 1);
+    assert(!CALIBRATED[1].left && CALIBRATED[1].sign == 1);
+    assert(CALIBRATED[2].left && CALIBRATED[2].sign == -1);
+    assert(!CALIBRATED[3].left && CALIBRATED[3].sign == -1);
+
+    std::array<int, 8> used{};
+    for (std::size_t i = 0; i < CALIBRATED.size(); ++i) {
+        used[2 * i] = CALIBRATED[i].forward_pin;
+        used[2 * i + 1] = CALIBRATED[i].reverse_pin;
+    }
+    for (std::size_t i = 0; i < used.size(); ++i) {
+        const int pin = used[i];
+        // Reserved: GPIO19/20 (native USB), GPIO38 (DevKitC RGB LED), GPIO43 (UART0 TX).
+        assert(pin != 19 && pin != 20 && pin != 38 && pin != 43);
+        for (std::size_t j = i + 1; j < used.size(); ++j) assert(used[j] != pin);
+    }
+
+    PinRecorderPwm rec;
+    MotorOutputs<PinRecorderPwm> outputs(rec, CALIBRATED);
+    assert(outputs.begin());
+    assert(outputs.set({10, -20, 30, -40}));
+    assert(rec.pin_duty[static_cast<std::size_t>(CALIBRATED[0].forward_pin)] == 10);
+    assert(rec.pin_duty[static_cast<std::size_t>(CALIBRATED[0].reverse_pin)] == 0);
+    assert(rec.pin_duty[static_cast<std::size_t>(CALIBRATED[1].forward_pin)] == 0);
+    assert(rec.pin_duty[static_cast<std::size_t>(CALIBRATED[1].reverse_pin)] == 20);
+    assert(rec.pin_duty[static_cast<std::size_t>(CALIBRATED[2].forward_pin)] == 30);
+    assert(rec.pin_duty[static_cast<std::size_t>(CALIBRATED[2].reverse_pin)] == 0);
+    assert(rec.pin_duty[static_cast<std::size_t>(CALIBRATED[3].forward_pin)] == 0);
+    assert(rec.pin_duty[static_cast<std::size_t>(CALIBRATED[3].reverse_pin)] == 40);
+#if IT4062_ALT_PINMAP
+    assert(rec.pin_duty[48] == 0 && rec.pin_duty[47] == 40);
+#endif
+    assert(outputs.zero());
+    for (int pin : used) assert(rec.pin_duty[static_cast<std::size_t>(pin)] == 0);
+}
 
 void test_mapping_and_faults() {
     Pwm pwm;
@@ -50,7 +118,7 @@ void test_mapping_and_faults() {
     assert(outputs.set(mapped_duties(CONFIG, 255, -127)));
     assert((pwm.state == std::array<int, 8>{255, 0, 127, 0, 0, 255, 0, 127}));
     const auto before = pwm.writes;
-    pwm.fail_write = 4;
+    pwm.fail_write = CONFIG[0].forward_pin;
     assert(!outputs.zero() && outputs.faulted());
     for (std::size_t i = 0; i < pwm.state.size(); ++i) {
         assert(pwm.writes[i] == before[i] + 1);
@@ -58,19 +126,21 @@ void test_mapping_and_faults() {
     }
     assert(!outputs.set({1, 1, 1, 1}));
 
-    for (int pin = 4; pin <= 11; ++pin) {
-        Pwm partial;
-        partial.fail_attach = pin;
-        MotorOutputs<Pwm> failed(partial, CONFIG);
-        assert(!failed.begin() && failed.faulted());
-        for (std::size_t i = 0; i < partial.state.size(); ++i)
-            assert(partial.attachments[i] == 1 && partial.writes[i] == 1 && partial.state[i] == 0);
+    for (const auto& motor : CONFIG) {
+        for (int pin : {motor.forward_pin, motor.reverse_pin}) {
+            Pwm partial;
+            partial.fail_attach = pin;
+            MotorOutputs<Pwm> failed(partial, CONFIG);
+            assert(!failed.begin() && failed.faulted());
+            for (std::size_t i = 0; i < partial.state.size(); ++i)
+                assert(partial.attachments[i] == 1 && partial.writes[i] == 1 && partial.state[i] == 0);
+        }
     }
 
     Pwm mid_write;
     MotorOutputs<Pwm> third(mid_write, CONFIG);
     assert(third.begin());
-    mid_write.fail_write = 9;
+    mid_write.fail_write = CONFIG[2].reverse_pin;
     assert(!third.set(mapped_duties(CONFIG, 70, 70)));
     assert(third.faulted() && (mid_write.state == std::array<int, 8>{}));
 
@@ -296,11 +366,13 @@ void test_session_and_calibration() {
 } // namespace
 
 int main() {
+    test_pinmap();
     test_mapping_and_faults();
     test_ramp();
     test_full_ble_duty_and_drive_lease();
     test_drive_modes_and_stop();
     test_drive_mode_selection();
     test_session_and_calibration();
-    std::puts("PASS firmware mapping, selectable 2WD/4WD, eight outputs, PWM faults, ramp/dwell, mailbox, calibration");
+    std::printf("PASS firmware mapping (pinmap=%d), selectable 2WD/4WD, eight outputs, PWM faults, ramp/dwell, mailbox, calibration\n",
+                IT4062_ALT_PINMAP);
 }

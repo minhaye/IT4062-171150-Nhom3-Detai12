@@ -99,12 +99,14 @@ A PWM error latches a fault and tries to detach PWM and drive all eight pins LOW
 motor power on a PWM fault, unexpected motion, or uncertain output. A confirmed STOP reports
 accepted zero PWM commands at the device, and the wheels can still coast.
 
-| Motor | Side | Driver | ESP32-S3 inputs |
-|---|---|---|---|
-| M1 | Left | DRV8833 #1 A | GPIO4/GPIO5 |
-| M2 | Right | DRV8833 #1 B | GPIO6/GPIO7 |
-| M3 | Left | DRV8833 #2 A | GPIO8/GPIO9 |
-| M4 | Right | DRV8833 #2 B | GPIO10/GPIO11 |
+| Motor | Side | Driver | Default (`IT4062_ALT_PINMAP=0`) | Alt (`IT4062_ALT_PINMAP=1`) |
+|---|---|---|---|---|
+| M1 | Left | DRV8833 #1 A | GPIO4/GPIO5 | GPIO4/GPIO5 |
+| M2 | Right | DRV8833 #1 B | GPIO6/GPIO7 | GPIO13/GPIO14 |
+| M3 | Left | DRV8833 #2 A | GPIO8/GPIO9 | GPIO1/GPIO2 |
+| M4 | Right | DRV8833 #2 B | GPIO10/GPIO11 | GPIO48/GPIO47 |
+
+`IT4062_ALT_PINMAP=1` targets ESP32-S3 DevKitC boards with the onboard RGB LED on GPIO38 (leaving GPIO48 available). It preserves motor IDs, direction signs (`+1, +1, -1, -1`), X/Y/Z modes, PWM behavior, STOP and watchdogs, and applies to both `ESP32_BLE_Car` and `MotorCalibration`.
 
 Arduino IDE 2.x setup:
 
@@ -166,6 +168,10 @@ If the port changes after upload or reset, rerun the selection block. The separa
 sketch compiles with `arduino-cli compile --fqbn $Board firmware/MotorCalibration`.
 The BLE fallback uses `-DIT4062_BENCH=0` without `IT4062_USB`; the legacy BLE BENCH build uses
 `-DIT4062_BENCH=1` without `IT4062_USB`. Use the explicit BENCH flag to override the local default.
+To select the alternative ESP32-S3 DevKitC GPIO mapping (`IT4062_ALT_PINMAP=1`), add
+`-DIT4062_ALT_PINMAP=1` to `compiler.cpp.extra_flags` for USB, BLE, BENCH, or `MotorCalibration`
+builds (for example, `compiler.cpp.extra_flags=-DIT4062_USB=1 -DIT4062_BENCH=0 -DIT4062_ALT_PINMAP=1`),
+or define `#define IT4062_ALT_PINMAP 1` at the very top of the sketch before `#include` in Arduino IDE.
 
 For motor-control changes, edit the canonical headers in `firmware/libraries/It4062Drive/src/`.
 Run `python3 firmware/sync_drive_headers.py` from the repository root and commit the regenerated

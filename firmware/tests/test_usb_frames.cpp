@@ -12,27 +12,22 @@
 namespace usb = car::usb;
 
 namespace {
-constexpr car::Motors TEST_MOTORS{{
-    {4, 5, true, 1},
-    {6, 7, false, 1},
-    {8, 9, true, -1},
-    {10, 11, false, -1}
-}};
+constexpr car::Motors TEST_MOTORS = car::make_motors(1, 1, -1, -1);
 
 struct FakePwm {
-    std::array<int, 16> duty{};
+    std::array<int, 64> duty{};
     bool fail_write = false;
     int forced_nonzero_pin = -1;
 
-    void gpio_low(int pin) { duty[pin] = 0; }
-    bool attach(int pin) { duty[pin] = 0; return true; }
+    void gpio_low(int pin) { duty.at(static_cast<size_t>(pin)) = 0; }
+    bool attach(int pin) { duty.at(static_cast<size_t>(pin)) = 0; return true; }
     bool write(int pin, int value) {
         if (fail_write) return false;
-        duty[pin] = value;
+        duty.at(static_cast<size_t>(pin)) = value;
         return true;
     }
-    void fallback_low(int pin) { duty[pin] = 0; }
-    int read(int pin) const { return pin == forced_nonzero_pin ? 7 : duty[pin]; }
+    void fallback_low(int pin) { duty.at(static_cast<size_t>(pin)) = 0; }
+    int read(int pin) const { return pin == forced_nonzero_pin ? 7 : duty.at(static_cast<size_t>(pin)); }
 };
 
 struct FakeSerial {
@@ -268,8 +263,7 @@ void test_reply_pressure() {
 }
 
 void test_usb_pulses() {
-    const car::Motors motors{{{4, 5, true, 1}, {6, 7, false, 1},
-                              {8, 9, true, -1}, {10, 11, false, -1}}};
+    const car::Motors motors = car::make_motors(1, 1, -1, -1);
     for (uint8_t mask = 1; mask <= 15; ++mask) {
         usb::Pulse pulse;
         const usb::Frame args{usb::pulse, 2, 3, {mask, 0x10, 0x27, 0, 0, 50, 0}};
@@ -408,7 +402,7 @@ void test_session_wraparound_readback_fault_and_production() {
     assert(pr.size() == 1 && pr[0].kind == usb::pulse_ack);
 
     // LEDC readback mismatch on BENCH_STOP must latch fault and send NO BENCH_STOPPED.
-    host.pwm.forced_nonzero_pin = 4;
+    host.pwm.forced_nonzero_pin = TEST_MOTORS[3].forward_pin;
     auto bs = host.round_trip({usb::bench_stop, token, 4});
     assert(bs.empty());
     assert(host.outputs.faulted());

@@ -5,7 +5,7 @@
 
 namespace {
 using namespace car;
-constexpr Motors CONFIG{{{4, 5, true, 1}, {6, 7, false, 1}, {8, 9, true, -1}, {10, 11, false, -1}}};
+constexpr Motors CONFIG = make_motors(1, 1, -1, -1);
 
 struct FakePwm {
     std::array<int, 8> pins{}, previous{};
@@ -13,19 +13,27 @@ struct FakePwm {
     uint32_t time = 0;
     int bad_read = -1, bad_write = -1;
     bool wait_completed = true;
-    void gpio_low(int pin) { pins.at(pin - 4) = previous.at(pin - 4) = 0; }
+    static size_t index_of(int pin) {
+        for (size_t i = 0; i < CONFIG.size(); ++i) {
+            if (pin == CONFIG[i].forward_pin) return 2 * i;
+            if (pin == CONFIG[i].reverse_pin) return 2 * i + 1;
+        }
+        assert(false && "unexpected GPIO pin");
+        return 0;
+    }
+    void gpio_low(int pin) { pins.at(index_of(pin)) = previous.at(index_of(pin)) = 0; }
     bool attach(int) { return true; }
     bool write(int pin, int value) {
         if (pin == bad_write) return false;
-        assert(!value || !pins.at((pin - 4) ^ 1));
-        const auto index = pin - 4;
+        const auto index = index_of(pin);
+        assert(!value || !pins.at(index ^ 1));
         previous.at(index) = read(pin);
         written_at.at(index) = time;
         pins.at(index) = value == 255 ? 256 : value;
         return true;
     }
     int read(int pin) {
-        const auto index = pin - 4;
+        const auto index = index_of(pin);
         return (time == written_at.at(index) ? previous.at(index) : pins.at(index)) + (pin == bad_read);
     }
     uint32_t now() { return time; }
@@ -130,8 +138,8 @@ void test_stop_faults_and_watchdog() {
         assert(rig.command(DRIVE, 100, 255, 8, 500) == OK);
         assert(rig.step(100));
         assert(rig.pwm.sample() && rig.run.peak[3] == 0);
-        if (readback_failure) rig.pwm.bad_read = 11;
-        else rig.pwm.bad_write = 11;
+        if (readback_failure) rig.pwm.bad_read = CONFIG[3].reverse_pin;
+        else rig.pwm.bad_write = CONFIG[3].reverse_pin;
         assert(!rig.step(110) && rig.outputs.faulted());
         rig.stop(End::pwm_fault, 110);
         assert(!rig.run.stopped);

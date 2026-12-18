@@ -10,6 +10,9 @@
 #if IT4062_USB && IT4062_BENCH
 #error "Select only one of IT4062_USB and IT4062_BENCH"
 #endif
+#ifndef IT4062_ALT_PINMAP
+#define IT4062_ALT_PINMAP 0
+#endif
 
 #if IT4062_USB
 #if !defined(CONFIG_IDF_TARGET_ESP32S3) || !ARDUINO_USB_CDC_ON_BOOT || !ARDUINO_USB_MODE
@@ -41,12 +44,7 @@
 constexpr int DIR_M1 = +1, DIR_M2 = +1, DIR_M3 = -1, DIR_M4 = -1;
 static_assert(car::valid_sign(DIR_M1) && car::valid_sign(DIR_M2) &&
               car::valid_sign(DIR_M3) && car::valid_sign(DIR_M4), "Motor signs must be +1 or -1");
-constexpr car::Motors MOTORS{{
-    {4, 5, true, DIR_M1},    // M1 left, DRV8833 #1 A
-    {6, 7, false, DIR_M2},   // M2 right, DRV8833 #1 B
-    {8, 9, true, DIR_M3},    // M3 left, DRV8833 #2 A
-    {10, 11, false, DIR_M4}  // M4 right, DRV8833 #2 B
-}};
+constexpr car::Motors MOTORS = car::make_motors(DIR_M1, DIR_M2, DIR_M3, DIR_M4);
 
 namespace {
 struct ReadablePwm : car::ArduinoMotorPwm {

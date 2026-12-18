@@ -11,21 +11,16 @@
 namespace usb = car::usb;
 
 namespace {
-constexpr car::Motors MOTORS{{
-    {4, 5, true, 1},
-    {6, 7, false, 1},
-    {8, 9, true, -1},
-    {10, 11, false, -1}
-}};
+constexpr car::Motors MOTORS = car::make_motors(1, 1, -1, -1);
 
 struct HarnessPwm {
-    std::array<int, 16> duty{};
+    std::array<int, 64> duty{};
     bool fault_readback = false;
-    void gpio_low(int pin) { duty[pin] = 0; }
-    bool attach(int pin) { duty[pin] = 0; return true; }
-    bool write(int pin, int value) { duty[pin] = value; return true; }
-    void fallback_low(int pin) { duty[pin] = 0; }
-    int read(int pin) const { return fault_readback && pin == 4 ? 1 : duty[pin]; }
+    void gpio_low(int pin) { duty.at(static_cast<size_t>(pin)) = 0; }
+    bool attach(int pin) { duty.at(static_cast<size_t>(pin)) = 0; return true; }
+    bool write(int pin, int value) { duty.at(static_cast<size_t>(pin)) = value; return true; }
+    void fallback_low(int pin) { duty.at(static_cast<size_t>(pin)) = 0; }
+    int read(int pin) const { return fault_readback && pin == MOTORS[0].forward_pin ? 1 : duty.at(static_cast<size_t>(pin)); }
 };
 
 struct HarnessSerial {

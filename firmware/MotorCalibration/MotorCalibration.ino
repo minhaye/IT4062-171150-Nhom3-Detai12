@@ -1,9 +1,12 @@
+#ifndef IT4062_ALT_PINMAP
+#define IT4062_ALT_PINMAP 0
+#endif
+
 #include "src/it4062_drive/arduino_motor_pwm.h"
 #include "src/it4062_drive/calibration_pulse.h"
 
 // Bench-only raw polarity; leave the wheels lifted. This sketch has no BLE.
-constexpr car::Motors MOTORS{{{4, 5, true, 1}, {6, 7, false, 1},
-                              {8, 9, true, 1}, {10, 11, false, 1}}};
+constexpr car::Motors MOTORS = car::make_motors(1, 1, 1, 1);
 car::ArduinoMotorPwm pwm;
 car::MotorOutputs<car::ArduinoMotorPwm> outputs(pwm, MOTORS);
 car::CalibrationPulse<decltype(outputs)> pulse(outputs);
