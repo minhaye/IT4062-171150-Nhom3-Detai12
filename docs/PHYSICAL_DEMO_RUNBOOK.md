@@ -8,7 +8,7 @@ vehicle end:
 | Proves | Server handles many concurrent authenticated pairs, independent control/telemetry, safe lifecycle | The same control path drives a physical device |
 | Vehicle end | `--backend spatial` (2D physics, **not** a vehicle) | `--backend physical` → TCP bridge on Windows → BLE V1 → ESP32 |
 | Controller | web dashboard (WASD) or CLI | terminal UI (`--tui`) |
-| Status | Existing, unchanged (see [INTEGRATION-02 demo](INTEGRATION02_DEMO.md)) | Software qualified against a **mock** bridge only; real BLE/car **NOT TESTED** (see [report](PHYSICAL_INTEGRATION_REPORT.md)) |
+| Status | Existing, unchanged (see [INTEGRATION-02 demo](INTEGRATION02_DEMO.md)) | Mock end-to-end passed. Hardware UAT confirmed calibration, advertising and Windows discovery. Full real BLE control and STOP require retest. |
 
 VCTL/TCP and the bridge link are **not encrypted and the bridge has no authentication**. Use a private,
 isolated network, bench conditions and per-endpoint random credentials. Never commit credentials.
@@ -91,7 +91,8 @@ Arduino IDE 2.x setup:
    moves each wheel forward relative to the chassis.
 4. Disconnect motor power. Set `DIR_M1` through `DIR_M4` near the top of
    `firmware/ESP32_BLE_Car/ESP32_BLE_Car.ino` to those signs (each must be +1 or -1).
-   All four default to +1 before calibration. Open and upload that production sketch. Close Serial Monitor before handing the port to another app.
+   The demo chassis measured `+1, +1, -1, -1` in M1–M4 order. The production sketch uses those signs.
+   Upload the production sketch. Close Serial Monitor before handing the port to another app.
    The production sketch advertises `IT4062-CAR` after safe GPIO/PWM initialization.
 
 ESP32-S3 has eight LEDC channels. Arduino core 3.x uses `ledcAttach(pin, 1000, 8)` and
@@ -168,35 +169,23 @@ bridge first, then verify `R`, arrows, and `Space` in the TUI. The Windows bridg
 `nc -vz "$bridge_host" 9500` with the mock bridge before the Agent starts. The real bridge serves one
 client, so reserve it for the Agent.
 
-After mock shutdown, Dev1 can check real BLE STOP/PING with this one-shot local check. Use lifted wheels,
-keep the power cutoff ready, and keep the bridge stopped during the check. It uses existing Bleak and
-the existing BLE V1 adapter, sends STOP during startup, then PING, and disconnects.
+After mock shutdown, Dev1 can run the real BLE bench checks with the bridge and any other BLE
+client stopped. Lift all wheels and keep the motor-power cutoff in reach.
 
 ```powershell
-@'
-import asyncio
-import sys
-
-from bleak import BleakClient, BleakScanner
-
-sys.path.insert(0, "bridge")
-from ble_car import BleCar, NAME
-
-async def main():
-    device = await BleakScanner.find_device_by_name(NAME, timeout=10)
-    if device is None:
-        raise SystemExit(f"{NAME} unavailable")
-    async with BleakClient(device) as client:
-        car = BleCar(client)
-        await car.start()
-        ping = await car.ping()
-        if ping.armed:
-            raise RuntimeError("STOP/PING did not confirm disarmed")
-        print(f"STOP/PING acknowledged, disarmed; PING RTT {ping.rtt_ms:.1f} ms")
-
-asyncio.run(main())
-'@ | & $Py -
+& $Py bridge\ble_bench.py
+# After STOP/PING passes, compare each side at the same signed duty, then both sides.
+& $Py bridge\ble_bench.py --side left  --duty 255 --duration-ms 1000
+& $Py bridge\ble_bench.py --side right --duty 255 --duration-ms 1000
+& $Py bridge\ble_bench.py --side both  --duty 255 --duration-ms 1000
 ```
+
+Start the motion checks at a low duty and raise it only after checking wheel direction. Each
+invocation opens a fresh BLE session, confirms startup STOP, and uses the production BLE adapter,
+Gate and SideRamp. It sends finite DRIVE updates for up to the requested window (500–1000 ms),
+leaves room for the final DRIVE ACK, and always attempts STOP before disconnecting. If the final
+STOP cannot be confirmed, the tool returns an error after attempting the fallback STOP. Cut motor
+power if output is uncertain. Use MotorCalibration to isolate a single motor.
 
 Then start the one Windows bridge process. The board should be advertising with no other BLE client
 connected. The bridge first subscribes and confirms STOP.
@@ -224,9 +213,17 @@ VCTL_PSK_HEX="$(<"$demo_dir/veh_01")" build/bin/vctl-vehicle-agent \
   --bridge-host "$bridge_host" --bridge-port 9500
 ```
 
-Wait for `ready=1 faulted=0 known=1 safe_pending=0` in the Agent terminal. In real mode BLE discovery
-and connection can take seconds. Starting the Controller before the initial confirmed STOP can
-produce NOT_READY or retire the Agent if healthy SAFE confirmation cannot be established.
+The current hardware UAT used VM IP `192.168.250.2`, Windows IP `192.168.250.1`, bridge port
+`9500` and Server port `9001`. For that setup use `--port 9001` on all three VM commands. The VM
+Server can still listen on loopback when both clients run inside that VM.
+
+Wait for `ready=1 faulted=0 known=1 safe_pending=0`. On first physical startup the Agent allows up to
+35 s for the bridge and its own STOP fence. The TCP connect attempt still has a 3 s limit. The
+bridge has one 30 s budget for scan, connect/GATT discovery, ACK subscription and its startup STOP.
+Once the bridge is ready the Agent sends its own STOP with the normal 600 ms exchange limit.
+Only after the matching STOP ACK does the Agent connect to the Server. A Controller started early
+sees the Vehicle offline. Look for the failing phase in the bridge and Agent logs. After fixing it,
+restart the Agent and wait for the new STOP confirmation before deliberately rearming.
 
 ```bash
 # Terminal 3
@@ -257,6 +254,28 @@ backend deadline. The network command freshness limit remains 250 ms. At high la
 can expire before serial ARM and DRIVE finish. Fresh eligible input events can keep a deliberate control
 episode active. If ARM alone ages the unsent setpoint to the freshness limit, the physical adapter faults
 and fences it. Recovery requires confirming neutral and deliberately rearming.
+
+#### Trace a short pulse
+
+1. Set `VCTL_DRIVE_TRACE=1` on the Agent and Controller commands. Keep the Controller stdout on
+   its terminal and add `2> >(cat >tui-drive.log)` in Bash to capture the nonblocking trace. Compare TUI arrow/lease events and
+   published CONTROL_STATE sequences against the matching Agent sequence, VCTL freshness,
+   mixed signed duties and request ID. The bridge `DEBUG` log gives this ID, duty and BLE RTT.
+2. For firmware diagnostics, build the BLE sketch with
+   `--build-property "compiler.cpp.extra_flags=-DIT4062_PWM_TRACE=1"` with Arduino CLI, or temporarily add
+   `#define IT4062_PWM_TRACE 1` at the top of the sketch in Arduino IDE. Use Serial Monitor at 115200.
+   Samples show Gate opcode and BLE sequence, status, mailbox age in ms, armed (`a`), fault (`f`),
+   watchdog/lease expiry (`x`), target and the forward/reverse LEDC duty readback for M1–M4 after
+   the ramp. The readback describes the PWM peripheral. Measure driver inputs and supply under load
+   to verify the electrical output.
+3. At Power 100%, fresh straight-ahead input mixes to `255,255`. A single arrow's 300 ms lease
+   includes time spent waiting for BLE ARM, so the motors may only see part of the ramp. The ramp
+   rises by 24 duty counts per 10 ms step and observes a 100 ms neutral dwell where required.
+   Compare repeated fresh TUI input with the bounded BLE bench pulse. If the bench reaches full
+   duty on both sides and TUI does not, check the lease, VCTL freshness and BLE RTT logs. If each
+   side works on its own but both sides stall with the expected PWM, measure loaded voltage at
+   both DRV8833 supplies and check current limiting and ESP32 resets. The hardware observations
+   so far do not establish a cause for the stall.
 
 ### 5. Hardware acceptance (P13, Dev1)
 

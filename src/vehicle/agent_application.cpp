@@ -14,10 +14,14 @@ bool same(backend::Token token, const backend::Command& command) noexcept {
 } // namespace
 
 AgentApplication::AgentApplication(std::unique_ptr<backend::VehicleHardwareInterface> backend,
-                                   std::chrono::milliseconds safe_confirmation_grace)
-    : backend_(std::move(backend)), safe_grace_(safe_confirmation_grace) {
+                                   std::chrono::milliseconds safe_confirmation_grace,
+                                   std::chrono::milliseconds startup_timeout, bool trace_drive,
+                                   const DiagnosticOutput* diagnostics)
+    : backend_(std::move(backend)), safe_grace_(safe_confirmation_grace),
+      trace_drive_(trace_drive), diagnostics_(diagnostics) {
     if (!backend_) throw std::invalid_argument("Agent requires an owned backend");
     const auto now = Clock::now();
+    if (startup_timeout.count() > 0) startup_deadline_ = now + startup_timeout;
     backend_->initialize(now);
     request_safe(backend::SafeCause::Startup, now);
     turn();
@@ -65,6 +69,7 @@ void AgentApplication::request_safe(backend::SafeCause cause, TimePoint now) noe
 }
 
 void AgentApplication::fault(backend::FaultCode code, TimePoint now) noexcept {
+    startup_deadline_.reset();
     last_fault_ = code;
     faulted_ = true; ready_ = false;
     safety_.backend_fault();
@@ -109,6 +114,7 @@ void AgentApplication::status(bool activation) noexcept {
 
 void AgentApplication::tick(TimePoint now) noexcept {
     if (safety_.tick(now)) {
+        if (trace_drive_) DiagnosticOutput::report(diagnostics_, "[agent] VCTL freshness expired (250 ms); requesting STOP\n");
         request_safe(backend::SafeCause::ControlTimeout, now);
         status();
     }
@@ -208,11 +214,12 @@ void AgentApplication::event(const backend::Event& value, TimePoint now) noexcep
         fault(f->code, now);
     } else if (const auto* safe = std::get_if<backend::SafeApplied>(&value)) {
         if (safe->request_id != fence_) return;
-        if (safe_grace_.count() > 0 && !faulted_ && safe_unresolved_since_ &&
-            now - *safe_unresolved_since_ >= safe_grace_) {
+        if (!faulted_ && (startup_deadline_ ? now >= *startup_deadline_ :
+            safe_grace_.count() > 0 && safe_unresolved_since_ && now - *safe_unresolved_since_ >= safe_grace_)) {
             fault(backend::FaultCode::SafeTimeout, now);
             return;
         }
+        startup_deadline_.reset();
         confirmed_fence_ = fence_;
         safe_unresolved_since_.reset();
     } else if (std::holds_alternative<backend::Ready>(value)) {
@@ -350,6 +357,9 @@ bool AgentApplication::dispatch(const protocol::Message& message) noexcept {
     if (!safety_.peer_active() || failed_) return false;
     if (const auto* control = std::get_if<protocol::ControlState>(&message)) {
         const auto decision = safety_.control(*control, now);
+        if (trace_drive_) DiagnosticOutput::report(diagnostics_, "[agent] VCTL seq=%u axes=%d,%d receipt=%d submit=%d armed=%d\n",
+                                      control->control_seq, control->throttle, control->steering,
+                                      int(decision.receipt), int(decision.command.has_value()), int(safety_.armed()));
         if (!decision.receipt) return false;
         // Required receipt admission precedes any submit/service/acceptance.
         if (!enqueue(protocol::ControlReceived{control->control_seq})) return false;

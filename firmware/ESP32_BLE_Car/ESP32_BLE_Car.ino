@@ -6,9 +6,9 @@
 #include "control_gate.h"
 #include "session_mailbox.h"
 
-// Uncalibrated signs. Set each to +1 or -1 from the local lifted-wheel test.
+// Lifted-wheel UAT signs for the demo chassis. Recalibrate if the wiring changes.
 // Both DRV8833 EEP pins are hardwired high. There is no GPIO power cutoff.
-constexpr int DIR_M1 = +1, DIR_M2 = +1, DIR_M3 = +1, DIR_M4 = +1;
+constexpr int DIR_M1 = +1, DIR_M2 = +1, DIR_M3 = -1, DIR_M4 = -1;
 static_assert(car::valid_sign(DIR_M1) && car::valid_sign(DIR_M2) &&
               car::valid_sign(DIR_M3) && car::valid_sign(DIR_M4), "Motor signs must be +1 or -1");
 constexpr car::Motors MOTORS{{
@@ -33,6 +33,40 @@ NimBLECharacteristic* ack_char = nullptr;
 StaticSemaphore_t mailbox_mutex_storage;
 SemaphoreHandle_t mailbox_mutex = nullptr;
 bool started = false, restart_advertising = false;
+
+// Enable with -DIT4062_PWM_TRACE=1 on the bench. Skip a sample when USB/serial is busy.
+#if defined(IT4062_PWM_TRACE) && IT4062_PWM_TRACE
+uint8_t trace_op = 0, trace_status = 0;
+uint16_t trace_seq = 0;
+uint32_t trace_mail_age = 0;
+bool trace_expired = false;
+
+void trace_pwm() {
+    static uint32_t previous = 0;
+    const uint32_t now = millis();
+    if (now - previous < 50) return;
+    previous = now;
+    uint32_t duty[8];
+    for (size_t i = 0; i < MOTORS.size(); ++i) {
+        duty[2 * i] = ledcRead(MOTORS[i].forward_pin);
+        duty[2 * i + 1] = ledcRead(MOTORS[i].reverse_pin);
+    }
+    char line[128];
+    const int size = snprintf(line, sizeof(line),
+        "PWM t=%lu op=%u seq=%u status=%u age=%lu a=%d f=%d x=%d target=%d,%d pins=%lu/%lu,%lu/%lu,%lu/%lu,%lu/%lu\n",
+        static_cast<unsigned long>(now), unsigned(trace_op), unsigned(trace_seq), unsigned(trace_status),
+        static_cast<unsigned long>(trace_mail_age), int(gate.armed), int(gate.fault), int(trace_expired),
+        gate.left, gate.right,
+        static_cast<unsigned long>(duty[0]), static_cast<unsigned long>(duty[1]),
+        static_cast<unsigned long>(duty[2]), static_cast<unsigned long>(duty[3]),
+        static_cast<unsigned long>(duty[4]), static_cast<unsigned long>(duty[5]),
+        static_cast<unsigned long>(duty[6]), static_cast<unsigned long>(duty[7]));
+    if (size > 0 && size < int(sizeof(line)) && Serial.availableForWrite() >= size) {
+        Serial.write(reinterpret_cast<const uint8_t*>(line), size);
+        trace_expired = false;
+    }
+}
+#endif
 
 class MailboxLock {
 public:
@@ -100,6 +134,15 @@ void fault(uint32_t now) {
     force_safe(now);
 }
 
+bool service_gate_timeout(uint32_t now) {
+    if (!gate.tick(now)) return false;
+    force_safe(now);
+#if defined(IT4062_PWM_TRACE) && IT4062_PWM_TRACE
+    trace_expired = true;
+#endif
+    return true;
+}
+
 void service() {
     static uint32_t seen = 0;
     car::SessionMailbox::Batch batch{};
@@ -115,7 +158,7 @@ void service() {
             restart_advertising = batch.owner == car::SessionMailbox::NONE;
         }
         if (batch.overflow) fault(now);
-        if (gate.tick(now)) force_safe(now);
+        service_gate_timeout(now);
         if (!mailbox.current(batch)) return;
         if (!batch.pending) {
             if (!gate.fault && !outputs.faulted() && !ramp.service(now, gate.left, gate.right)) fault(now);
@@ -130,6 +173,12 @@ void service() {
         if (!gate.armed || (!gate.left && !gate.right)) force_safe(now);
         if (outputs.faulted() || batch.overflow) status = car::NOT_READY;
         reply = {batch.mail.data[0], batch.mail.data[1], batch.mail.data[2], status, uint8_t(gate.armed)};
+#if defined(IT4062_PWM_TRACE) && IT4062_PWM_TRACE
+        trace_op = reply[0];
+        trace_seq = car::u16(reply.data() + 1);
+        trace_status = status;
+        trace_mail_age = now - batch.mail.received;
+#endif
     }
 
     // NimBLE calls can take its own locks. Keep notifications outside the
@@ -140,9 +189,7 @@ void service() {
         const auto now = millis();
         if (!notified || !mailbox.current(batch)) {
             fault(now);
-        } else if (gate.tick(now)) {
-            force_safe(now);
-        } else if (!gate.fault && !outputs.faulted() && !ramp.service(now, gate.left, gate.right)) {
+        } else if (!service_gate_timeout(now) && !gate.fault && !outputs.faulted() && !ramp.service(now, gate.left, gate.right)) {
             fault(now);
         }
     }
@@ -199,6 +246,9 @@ void setup() {
 void loop() {
     if (started) {
         service();
+#if defined(IT4062_PWM_TRACE) && IT4062_PWM_TRACE
+        trace_pwm();
+#endif
         if (restart_advertising) {
             restart_advertising = false;
             if (!outputs.faulted() && !NimBLEDevice::startAdvertising())

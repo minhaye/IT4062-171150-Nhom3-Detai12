@@ -124,6 +124,7 @@ void PhysicalBackend::initialize(TimePoint now) noexcept {
     sockaddr_in addr{};
     config_ok_ = parse_ipv4(config_, addr);
     if (!config_ok_) { fault(FaultCode::Initialization); return; }   // permanent: nothing to connect to
+    startup_deadline_ = now + config_.startup_timeout;
     begin_connect(now);
     // Zero numeric defaults are not confirmation. Wait for the Agent startup fence and a real STOP.
 }
@@ -159,9 +160,15 @@ void PhysicalBackend::handle_status(bool ok, std::uint8_t err, bool armed, bool 
                                     TimePoint now) noexcept {
     (void)ok;
     mock_ = mock;
-    if (!ready) { fail_link(FaultCode::DeviceFault, now); return; }
+    if (!ready) {
+        DiagnosticOutput::report(config_.diagnostics, "[physical] bridge STATUS ready=0 err=%u phase=%s\n", unsigned(err),
+                     startup_deadline_ ? "startup" : link_ == Link::AwaitStatus ? "reconnect" : "runtime");
+        fail_link(FaultCode::DeviceFault, now);
+        return;
+    }
     if (link_ == Link::AwaitStatus) {
         if (armed || err != 0) { fail_link(FaultCode::InconsistentAcceptance, now); return; }
+        if (startup_deadline_) DiagnosticOutput::report(config_.diagnostics, "[physical] bridge startup STATUS ready; awaiting fenced STOP\n");
         link_ = Link::Up;                  // the bridge confirmed STOP at session start: fresh sessions are disarmed
         device_armed_ = false;
         return;
@@ -171,16 +178,24 @@ void PhysicalBackend::handle_status(bool ok, std::uint8_t err, bool armed, bool 
 }
 
 void PhysicalBackend::handle_reply(std::uint8_t op, std::uint32_t id, bool ok, std::uint8_t err, bool armed,
-                                   TimePoint now) noexcept {
-    (void)err;
+                                   unsigned ble_rtt_ms, TimePoint now) noexcept {
     if (!out_.active || id != out_.id || op != out_.op) {       // stale, duplicate or foreign reply
         fail_link(FaultCode::InconsistentAcceptance, now);
         return;
     }
     const Out done = out_;
     out_.active = false;
-    if (!ok) { fail_link(FaultCode::DeviceFault, now); return; }
+    if (!ok) {
+        DiagnosticOutput::report(config_.diagnostics, "[physical] bridge rejected op=%u id=%u err=%u\n", unsigned(op), id, unsigned(err));
+        fail_link(FaultCode::DeviceFault, now);
+        return;
+    }
     if ((op == OP_STOP) == armed) { fail_link(FaultCode::InconsistentAcceptance, now); return; }
+    if (config_.trace_drive)
+        DiagnosticOutput::report(config_.diagnostics, "[physical] ACK op=%u id=%u ble_ms=%u total_ms=%lld armed=%d\n",
+                     unsigned(op), id, ble_rtt_ms,
+                     static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(now - done.sent_at).count()),
+                     int(armed));
     if (op == OP_ARM) { device_armed_ = true; return; }
     if (op == OP_DRIVE) {
         device_armed_ = true;
@@ -209,6 +224,10 @@ void PhysicalBackend::handle_reply(std::uint8_t op, std::uint32_t id, bool ok, s
     state_.last_safe_request_id = done.fence;
     safe_timeout_reported_ = false;
     emit(SafeApplied{done.fence});
+    if (startup_deadline_) {
+        DiagnosticOutput::report(config_.diagnostics, "[physical] startup STOP confirmed\n");
+        startup_deadline_.reset();
+    }
     if (first) {
         announced_ = true;
         state_.ready = true;
@@ -227,7 +246,7 @@ void PhysicalBackend::handle_frame(const std::uint8_t* f, TimePoint now) noexcep
         return;
     }
     if (op == OP_STATUS) handle_status(f[6] == 1, err, f[8] == 1, f[9] == 1, f[10] == 1, now);
-    else handle_reply(op, id, f[6] == 1, err, f[8] == 1, now);
+    else handle_reply(op, id, f[6] == 1, err, f[8] == 1, unsigned(f[11]) | unsigned(f[12]) << 8, now);
 }
 
 void PhysicalBackend::read_replies(TimePoint now) noexcept {
@@ -269,8 +288,14 @@ bool PhysicalBackend::send_request(std::uint8_t op, std::int16_t left, std::int1
     for (int i = 0; i < 4; ++i) tx_[2 + i] = static_cast<std::uint8_t>(id >> (8 * i));
     put16(&tx_[6], left); put16(&tx_[8], right);
     tx_len_ = tx_.size(); tx_off_ = 0;
-    out_ = Out{true, id, op, fence, command, now + config_.exchange_timeout};
+    out_ = Out{true, id, op, fence, command, now + config_.exchange_timeout, now};
     flush(now);
+    if (link_ == Link::Up && config_.trace_drive && command) {
+        DiagnosticOutput::report(config_.diagnostics, "[physical] DRIVE id=%u seq=%u epoch=%llu axes=%d,%d duty=%d,%d queued_ms=%lld\n",
+                     id, command->sequence, static_cast<unsigned long long>(command->epoch),
+                     command->throttle, command->steering, left, right,
+                     static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(now - queued_at_).count()));
+    }
     return link_ == Link::Up;
 }
 
@@ -283,6 +308,7 @@ void PhysicalBackend::issue_work(TimePoint now) noexcept {
     // while the Agent continues receiving newer input. Fail closed and fence
     // the now-armed device rather than issue that aged setpoint.
     if (now - queued_at_ >= vehicle::VehicleSafety::CONTROL_TIMEOUT) {
+        DiagnosticOutput::report(config_.diagnostics, "[physical] DRIVE expired before send (ARM/queue age reached 250 ms)\n");
         fault(FaultCode::AcceptanceTimeout);
         return;
     }
@@ -299,6 +325,12 @@ void PhysicalBackend::pump_link(TimePoint now) noexcept {
         if (now >= retry_at_) begin_connect(now);
         break;
     case Link::Connecting: {
+        if (now >= link_deadline_) {
+            DiagnosticOutput::report(config_.diagnostics, "[physical] TCP connect timeout (%lld ms)\n",
+                         static_cast<long long>(config_.connect_timeout.count()));
+            fail_link(FaultCode::LinkLost, now);
+            break;
+        }
         pollfd p{fd_.get(), POLLOUT, 0};
         const int r = ::poll(&p, 1, 0);
         if (r > 0) {
@@ -308,17 +340,22 @@ void PhysicalBackend::pump_link(TimePoint now) noexcept {
             else link_ = Link::AwaitStatus;
         } else if (r < 0 && errno != EINTR) {
             fail_link(FaultCode::LinkLost, now);
-        } else if (now >= link_deadline_) {
-            fail_link(FaultCode::LinkLost, now);
         }
         break;
     }
     case Link::AwaitStatus:
-        read_replies(now);
-        if (link_ == Link::AwaitStatus && now >= link_deadline_) fail_link(FaultCode::LinkLost, now);
+        if (!startup_deadline_ && now >= link_deadline_) {
+            DiagnosticOutput::report(config_.diagnostics, "[physical] runtime reconnect STATUS timeout (%lld ms)\n",
+                         static_cast<long long>(config_.connect_timeout.count()));
+            fail_link(FaultCode::LinkLost, now);
+        } else read_replies(now);
         break;
     case Link::Up:
         if (out_.active && now >= out_.deadline) {
+            DiagnosticOutput::report(config_.diagnostics, "[physical] %s exchange timeout op=%u id=%u (%lld ms)\n",
+                         startup_deadline_ ? "startup" : "runtime", unsigned(out_.op), out_.id,
+                         static_cast<long long>(config_.exchange_timeout.count()));
+            if (startup_deadline_) startup_deadline_.reset();
             fail_link(out_.op == OP_STOP ? FaultCode::SafeTimeout : FaultCode::AcceptanceTimeout, now);
             break;
         }
@@ -347,7 +384,19 @@ void PhysicalBackend::maybe_recover() noexcept {
 void PhysicalBackend::service(TimePoint now) noexcept {
     if (!initialized_ || stopped_) return;
     last_service_ = now;
-    if (need_stop() && !safe_timeout_reported_ && now >= safe_since_ + config_.safe_timeout) {
+    if (startup_deadline_ && now >= *startup_deadline_) {
+        const char* phase = link_ == Link::Up ? "fenced STOP ACK" :
+                            link_ == Link::AwaitStatus ? "bridge STATUS" : "TCP connection";
+        DiagnosticOutput::report(config_.diagnostics, "[physical] startup deadline expired awaiting %s (%lld ms)\n",
+                     phase, static_cast<long long>(config_.startup_timeout.count()));
+        startup_deadline_.reset();
+        safe_timeout_reported_ = true;
+        fail_link(FaultCode::SafeTimeout, now);
+        return;
+    }
+    if (!startup_deadline_ && need_stop() && !safe_timeout_reported_ && now >= safe_since_ + config_.safe_timeout) {
+        DiagnosticOutput::report(config_.diagnostics, "[physical] runtime SAFE fence timeout (%lld ms)\n",
+                     static_cast<long long>(config_.safe_timeout.count()));
         safe_timeout_reported_ = true;     // reported once per unresolved episode; never restarted by newer fences
         fault(FaultCode::SafeTimeout);
         return;                             // report expiry before processing any late reply
@@ -381,7 +430,11 @@ std::optional<TimePoint> PhysicalBackend::next_deadline() const noexcept {
     const auto now = Clock::now();
     switch (link_) {
     case Link::Backoff: add(retry_at_); break;
-    case Link::Connecting: case Link::AwaitStatus: add(now + config_.io_poll); add(link_deadline_); break;
+    case Link::Connecting: add(now + config_.io_poll); add(link_deadline_); break;
+    case Link::AwaitStatus:
+        add(now + config_.io_poll);
+        if (!startup_deadline_) add(link_deadline_);
+        break;
     case Link::Up:
         if (out_.active) { add(now + config_.io_poll); add(out_.deadline); }
         else if (tx_off_ < tx_len_) add(now + config_.io_poll);
@@ -389,7 +442,8 @@ std::optional<TimePoint> PhysicalBackend::next_deadline() const noexcept {
         break;
     case Link::Idle: break;
     }
-    if (need_stop() && !safe_timeout_reported_) add(safe_since_ + config_.safe_timeout);
+    if (startup_deadline_) add(*startup_deadline_);
+    else if (need_stop() && !safe_timeout_reported_) add(safe_since_ + config_.safe_timeout);
     return result;
 }
 

@@ -38,7 +38,7 @@ ERROR_NAMES = {E_OK: "ok", E_MALFORMED: "malformed", E_RANGE: "range", E_NOT_REA
                E_SESSION: "session-closed", E_WATCHDOG: "idle-watchdog", E_START: "start-failed"}
 
 SEND_TIMEOUT = 1.0          # a stalled client must not hold the bridge
-START_TIMEOUT = 30.0        # BLE scan + connect (real mode)
+START_TIMEOUT = 30.0        # one budget: scan, connect/GATT, subscribe and startup STOP
 FENCE_TIMEOUT = 2.0         # bound on the best-effort STOP at teardown
 
 
@@ -90,12 +90,14 @@ class _Request:
 class Session:
     """One TCP client, one BLE session. Created fresh per connection; never reused."""
 
-    def __init__(self, reader, writer, client_factory, mock, idle_stop_s):
+    def __init__(self, reader, writer, client_factory, mock, idle_stop_s, startup_timeout):
         self.reader, self.writer = reader, writer
         self.client_factory, self.mock, self.idle_stop_s = client_factory, mock, idle_stop_s
         self.client = None
         self.car = None
         self.ready = False
+        self.startup_timeout = startup_timeout
+        self.startup_phase = "scan/connect/GATT discovery"
         self.last_id = 0
         self.pending = None        # latest unsent ARM/DRIVE/PING (one slot)
         self.stop_req = None       # latest unsent STOP (priority slot)
@@ -124,17 +126,31 @@ class Session:
         await self._send(encode_reply(req.op, req.id, ok, err, self._armed(), self.ready, self.mock, rtt_ms))
 
     # ---- lifecycle ----------------------------------------------------------------
+    async def _start(self):
+        self.client = await self.client_factory()
+        self.car = ble.BleCar(self.client)
+        self.startup_phase = "ACK subscription"
+        LOG.info("BLE connected and GATT discovery complete; subscribing for ACKs")
+        await self.car.start(on_subscribed=self._start_stop)
+
+    def _start_stop(self):
+        self.startup_phase = "startup STOP ACK"
+        LOG.info("BLE subscription complete; sending startup STOP (%.0f ms ACK budget)", ble.ACK_TIMEOUT * 1000)
+
     async def run(self):
+        started = time.monotonic()
         try:
             try:
-                self.client = await asyncio.wait_for(self.client_factory(), START_TIMEOUT)
-                self.car = ble.BleCar(self.client)
-                await asyncio.wait_for(self.car.start(), START_TIMEOUT)   # subscribe, then confirmed STOP
+                LOG.info("BLE startup beginning (%.0f ms total)", self.startup_timeout * 1000)
+                await asyncio.wait_for(self._start(), self.startup_timeout)
             except Exception as exc:
-                LOG.error("BLE session start failed: %r", exc)
+                elapsed = (time.monotonic() - started) * 1000
+                LOG.error("BLE startup failed phase=%s elapsed=%.0fms budget=%.0fms error=%r",
+                          self.startup_phase, elapsed, self.startup_timeout * 1000, exc)
                 await self._status_quiet(E_START)
                 return
             self.ready = True
+            LOG.info("BLE startup STOP confirmed elapsed=%.0fms", (time.monotonic() - started) * 1000)
             await self._status(E_OK)
             tasks = {asyncio.create_task(self._read_loop()), asyncio.create_task(self._work_loop())}
             done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -258,7 +274,8 @@ class Session:
             else:
                 result = await self.car.ping()
         except Exception as exc:
-            LOG.error("BLE exchange failed (op=%d id=%d): %r", req.op, req.id, exc)
+            LOG.error("BLE exchange failed op=%d id=%d left=%d right=%d ack_budget_ms=%.0f: %r",
+                      req.op, req.id, req.left, req.right, ble.ACK_TIMEOUT * 1000, exc)
             await self._device_fault(req)
             raise _Fatal("device fault")
         if req.op in (ble.ARM, ble.DRIVE):
@@ -297,9 +314,10 @@ class Session:
 
 
 class Bridge:
-    def __init__(self, client_factory, mock=False, idle_stop_s=0.45):
+    def __init__(self, client_factory, mock=False, idle_stop_s=0.45, startup_timeout=START_TIMEOUT):
         self.client_factory, self.mock, self.idle_stop_s = client_factory, mock, idle_stop_s
         self.active = False
+        self.startup_timeout = startup_timeout
 
     async def handle(self, reader, writer):
         if self.active:                       # exactly one authorised VM client/session at a time
@@ -308,7 +326,7 @@ class Bridge:
             return
         self.active = True
         try:
-            await Session(reader, writer, self.client_factory, self.mock, self.idle_stop_s).run()
+            await Session(reader, writer, self.client_factory, self.mock, self.idle_stop_s, self.startup_timeout).run()
         finally:
             self.active = False
 
@@ -362,9 +380,10 @@ class SimBleClient:
             status = 3
         reply_seq = (seq + 1) & 0xffff if self.fault == "wrong_seq" else seq
         raw = ble.REPLY.pack(op, reply_seq, status, int(self.armed))
-        self._callback(None, raw)
-        if self.fault == "duplicate":
+        if self.is_connected and self._callback is not None:
             self._callback(None, raw)
+            if self.fault == "duplicate":
+                self._callback(None, raw)
 
     async def disconnect(self):
         self.is_connected = False
@@ -375,11 +394,20 @@ def real_client_factory(name, address, scan_timeout):
         from bleak import BleakClient, BleakScanner   # imported lazily: tests/mock need no Bluetooth stack
         device = address
         if device is None:
+            LOG.info("BLE name scan started (%.1fs scan timeout)", scan_timeout)
             device = await BleakScanner.find_device_by_name(name, timeout=scan_timeout)
             if device is None:
                 raise RuntimeError(f"BLE device {name!r} not found")
-        client = BleakClient(device, timeout=30)
-        await client.connect()
+        client = BleakClient(device, timeout=START_TIMEOUT)
+        LOG.info("BLE connect/GATT discovery started")
+        try:
+            await client.connect()
+        except BaseException:
+            try:
+                await asyncio.wait_for(client.disconnect(), FENCE_TIMEOUT)
+            except Exception:
+                LOG.debug("BLE cleanup after failed connect", exc_info=True)
+            raise
         return client
     return factory
 
@@ -390,6 +418,7 @@ def main(argv=None):
     parser.add_argument("--listen-port", type=int, default=9500)
     parser.add_argument("--mock", action="store_true", help="no BLE: simulated ACKs, nothing can move")
     parser.add_argument("--mock-ack-ms", type=int, default=90)
+    parser.add_argument("--mock-start-ms", type=int, default=0, help="simulate BLE discovery delay in mock mode")
     parser.add_argument("--ble-name", default=ble.NAME)
     parser.add_argument("--ble-address", default=None, help="optional BLE address instead of name scan")
     parser.add_argument("--scan-timeout", type=float, default=10.0)
@@ -404,8 +433,12 @@ def main(argv=None):
         validate_listen_host(args.listen_host)
     except ValueError as exc:
         parser.error(str(exc))
+    if not 0 <= args.mock_start_ms <= int(START_TIMEOUT * 1000) or (args.mock_start_ms and not args.mock):
+        parser.error("--mock-start-ms requires mock mode and must be within the startup budget")
     if args.mock:
-        factory = lambda: _sim_factory(args.mock_ack_ms / 1000.0)  # noqa: E731
+        async def factory():
+            await asyncio.sleep(args.mock_start_ms / 1000)
+            return SimBleClient(args.mock_ack_ms / 1000)
         print("*** MOCK MODE: no Bluetooth, no vehicle will move ***", flush=True)
     else:
         factory = real_client_factory(args.ble_name, args.ble_address, args.scan_timeout)
@@ -422,10 +455,6 @@ def main(argv=None):
     except KeyboardInterrupt:
         pass
     return 0
-
-
-async def _sim_factory(ack_delay_s):
-    return SimBleClient(ack_delay_s)
 
 
 if __name__ == "__main__":

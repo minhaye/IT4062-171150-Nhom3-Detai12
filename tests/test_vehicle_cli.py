@@ -38,8 +38,8 @@ def main(binary):
                             env=env, capture_output=True, timeout=5)
     # Preserve AgentRuntime::start's existing preparation-failure exit2 policy.
     assert result.returncode == 2 and b'failure=resolution' in result.stderr
-    # Physical backend with NO bridge listening: the Agent still starts and connects, but SAFE can never be
-    # confirmed, so shutdown is not proven safe: it exits 1 within the bounded shutdown (fail closed, no hang).
+    # Without a bridge, the physical Agent waits outside the VCTL session.
+    # An operator shutdown during this wait exits within the bounded shutdown, with hardware state unknown.
     with socket.socket() as listener, socket.socket() as unused:
         unused.bind(('127.0.0.1', 0))          # reserved then left closed: nothing listens on the bridge port
         bridge_port = unused.getsockname()[1]
@@ -49,12 +49,12 @@ def main(binary):
                    str(listener.getsockname()[1]), '--reconnect-ms', '0']
         child = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
-            assert select.select([listener], [], [], 5)[0], 'physical backend Agent did not connect'
-            peer, _ = listener.accept()
-            with peer:
-                child.terminate()
-                out, err = child.communicate(timeout=5)
+            assert not select.select([listener], [], [], 0.4)[0], 'Agent connected without startup STOP'
+            assert child.poll() is None
+            child.terminate()
+            out, err = child.communicate(timeout=5)
             assert child.returncode == 1, child.returncode
+            assert b'ready=0 faulted=0 known=0 safe_pending=1' in err, err
             assert secret.encode() not in out + err and secret.upper().encode() not in out + err
         finally:
             if child.poll() is None:

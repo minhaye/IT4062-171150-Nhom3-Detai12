@@ -20,6 +20,7 @@
 // Not a measurement of motion: duties are commanded power, `applied_known` means "device acknowledged".
 
 #include "backends/vehicle_hardware_interface.hpp"
+#include "common/diagnostic_output.hpp"
 #include "vctl/transport.hpp"
 
 #include <array>
@@ -30,14 +31,19 @@
 
 namespace vctl::backend {
 
+inline constexpr std::chrono::milliseconds PHYSICAL_STARTUP_TIMEOUT{35000};
+
 struct PhysicalConfig {
     std::string host = "127.0.0.1";                    // literal IPv4 address of the bridge host
     std::uint16_t port = 9500;
-    std::chrono::milliseconds connect_timeout{3000};   // TCP connect and wait for the bridge's ready STATUS
+    std::chrono::milliseconds connect_timeout{3000};   // TCP connect; also bounds STATUS on runtime reconnect
+    std::chrono::milliseconds startup_timeout{PHYSICAL_STARTUP_TIMEOUT}; // first STATUS and fenced STOP
     std::chrono::milliseconds reconnect_delay{500};
     std::chrono::milliseconds exchange_timeout{600};   // one bridge exchange (BLE ACK timeout is 350 ms)
     std::chrono::milliseconds safe_timeout{1500};      // oldest unresolved SAFE fence
     std::chrono::milliseconds io_poll{2};              // wake interval only while an exchange/connect is pending
+    bool trace_drive = false;
+    const DiagnosticOutput* diagnostics = nullptr;
 };
 
 struct SideDuty { std::int16_t left = 0, right = 0; };
@@ -73,6 +79,7 @@ private:
         std::uint64_t fence = 0;          // STOP only
         std::optional<Command> command;   // DRIVE only
         TimePoint deadline{};
+        TimePoint sent_at{};
     };
 
     bool need_stop() const noexcept;
@@ -87,7 +94,7 @@ private:
     void handle_frame(const std::uint8_t* frame, TimePoint now) noexcept;
     void handle_status(bool ok, std::uint8_t err, bool armed, bool ready, bool mock, TimePoint now) noexcept;
     void handle_reply(std::uint8_t op, std::uint32_t id, bool ok, std::uint8_t err, bool armed,
-                      TimePoint now) noexcept;
+                      unsigned ble_rtt_ms, TimePoint now) noexcept;
     void issue_work(TimePoint now) noexcept;
     bool send_request(std::uint8_t op, std::int16_t left, std::int16_t right, std::uint64_t fence,
                       std::optional<Command> command, TimePoint now) noexcept;
@@ -98,6 +105,7 @@ private:
     net::UniqueFd fd_;
     Link link_ = Link::Idle;
     TimePoint link_deadline_{}, retry_at_{}, last_service_{}, safe_since_{}, queued_at_{};
+    std::optional<TimePoint> startup_deadline_;
     Snapshot state_{};
     std::optional<Command> next_;          // latest unsent normal command
     std::optional<Command> issued_;        // DRIVE currently outstanding and still current

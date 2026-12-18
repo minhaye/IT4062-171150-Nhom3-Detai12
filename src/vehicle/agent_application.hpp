@@ -1,6 +1,7 @@
 #pragma once
 
 #include "vehicle/agent_network.hpp"
+#include "common/diagnostic_output.hpp"
 #include "backends/vehicle_hardware_interface.hpp"
 
 #include <array>
@@ -28,7 +29,9 @@ public:
     // sample retires the session. A device backend whose SAFE confirmation takes longer than one telemetry
     // period (BLE) may opt in to a bounded grace; see docs/PROPOSAL_SAFE_CONFIRMATION_GRACE.md.
     explicit AgentApplication(std::unique_ptr<backend::VehicleHardwareInterface> backend,
-                              std::chrono::milliseconds safe_confirmation_grace = std::chrono::milliseconds(0));
+                              std::chrono::milliseconds safe_confirmation_grace = std::chrono::milliseconds(0),
+                              std::chrono::milliseconds startup_timeout = std::chrono::milliseconds(0),
+                              bool trace_drive = false, const DiagnosticOutput* diagnostics = nullptr);
     ~AgentApplication() override;
     AgentApplication(const AgentApplication&) = delete;
     AgentApplication& operator=(const AgentApplication&) = delete;
@@ -44,6 +47,7 @@ public:
     bool healthy() const noexcept override { return !failed_; }
     void begin_shutdown() noexcept;
     bool shutdown_safe() const noexcept;
+    bool startup_ready() const noexcept { return ready_ && !faulted_ && confirmed_neutral(); }
     void finish_shutdown() noexcept;
 
     const VehicleSafety& safety() const noexcept { return safety_; }
@@ -67,6 +71,9 @@ private:
 
     std::unique_ptr<backend::VehicleHardwareInterface> backend_;
     std::chrono::milliseconds safe_grace_{0};
+    std::optional<TimePoint> startup_deadline_;
+    bool trace_drive_ = false;
+    const DiagnosticOutput* diagnostics_ = nullptr;
     std::optional<TimePoint> safe_unresolved_since_; // oldest unresolved SAFE; never restarted by newer fences
     VehicleSafety safety_{false};
     std::optional<VehicleSafety::BackendCommand> candidate_;

@@ -57,7 +57,8 @@ bool parse_runtime_config(int argc, char** argv, RuntimeConfig& config) noexcept
 
 AgentRuntime::AgentRuntime(RuntimeConfig config, NetworkObserver& observer,
                            std::unique_ptr<backend::VehicleHardwareInterface> backend)
-    : config_(std::move(config)), application_(std::move(backend), config_.safe_grace),
+    : config_(std::move(config)), application_(std::move(backend), config_.safe_grace,
+                                               config_.startup_timeout, config_.trace_drive, config_.diagnostics),
       network_(config_.network, observer, &application_) {}
 
 AgentRuntime::~AgentRuntime() {
@@ -75,7 +76,8 @@ bool AgentRuntime::start() {
         !network_.prepare()) {
         exit_code_ = 2; request_shutdown(); return false;
     }
-    if (!network_.connect()) disconnected();
+    if (config_.startup_timeout.count() > 0) startup_deadline_ = Clock::now() + config_.startup_timeout;
+    else if (!network_.connect()) disconnected();
     return !shutdown_deadline_;
 }
 
@@ -118,6 +120,20 @@ void AgentRuntime::step(int max_wait_ms) {
             if (!application_.shutdown_safe() && exit_code_ == 0) exit_code_ = 1;
             application_.finish_shutdown(); finished_ = true;
         } else wait_until(std::max(0, max_wait_ms), *shutdown_deadline_);
+        return;
+    }
+    if (startup_deadline_) {
+        // Stay outside the active VCTL pair until the backend confirms its initial STOP.
+        // This preserves activation status and the telemetry contract for every active peer.
+        application_.service();
+        if (application_.last_fault() || Clock::now() >= *startup_deadline_) {
+            DiagnosticOutput::report(config_.diagnostics, "[agent] startup failed: no confirmed initial STOP\n");
+            exit_code_ = 1;
+            request_shutdown();
+        } else if (application_.startup_ready()) {
+            startup_deadline_.reset();
+            if (!network_.connect()) disconnected();
+        } else wait_until(max_wait_ms, *startup_deadline_);
         return;
     }
     if (retry_) {

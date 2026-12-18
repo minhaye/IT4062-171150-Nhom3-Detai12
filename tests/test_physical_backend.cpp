@@ -323,7 +323,7 @@ void test_bridge_not_up_yet() {
     CHECK(f.count<Fault>() == 0 && f.count<SafeApplied>() == 1);
     neutral_ok(f.b->snapshot(), 1);
 
-    Fx g([](PhysicalConfig& c) { c.safe_timeout = 150ms; }, false);   // SAFE never confirmed: reported once
+    Fx g([](PhysicalConfig& c) { c.startup_timeout = 150ms; }, false);   // startup deadline, no initial STOP confirmation
     g.begin();
     g.run(500ms, nullptr);
     CHECK(g.count<Fault>() == 1 && g.all<Fault>()[0].code == FaultCode::SafeTimeout);
@@ -331,7 +331,44 @@ void test_bridge_not_up_yet() {
     CHECK(g.run(3000ms, [&] { return g.count<Recovered>() == 1; }));
     CHECK(g.count<Fault>() == 1 && g.count<SafeApplied>() == 1 && g.count<Ready>() == 0);
     neutral_ok(g.b->snapshot(), 1);
-    std::cout << "PASS P09 bridge started late: silent retry, SafeTimeout once, SafeApplied then Recovered\n";
+    CHECK(g.ops(1) == 0 && g.ops(2) == 0);
+    std::cout << "PASS P09 bridge started late: silent retry, startup deadline fault, SafeApplied then Recovered\n";
+}
+
+void test_startup_status_late() {
+    Fx f([](PhysicalConfig& c) {
+        c.connect_timeout = 40ms;
+        c.startup_timeout = 150ms;
+    });
+    f.bridge.delay = 300ms;
+    f.begin();
+    CHECK(!f.run(80ms, [&] { return f.count<Fault>() != 0; }));
+    CHECK(f.bridge.connected() && f.bridge.log.empty() && !f.b->snapshot().applied_known);
+    CHECK(f.run(150ms, [&] { return f.count<Fault>() == 1; }));
+    CHECK(f.all<Fault>()[0].code == FaultCode::SafeTimeout);
+    CHECK(f.count<SafeApplied>() == 0 && f.count<Ready>() == 0 && !f.b->snapshot().applied_known);
+    f.bridge.delay = 0ms;
+    f.b->request_safe({2, SafeCause::BackendFault}, Clock::now());
+    CHECK(f.run(500ms, [&] { return f.count<Recovered>() == 1; }));
+    neutral_ok(f.b->snapshot(), 2);
+    CHECK(f.ops(3) == 1 && f.ops(1) == 0 && f.ops(2) == 0);
+}
+
+void test_startup_stop_late() {
+    Fx f([](PhysicalConfig& c) { c.exchange_timeout = 60ms; });
+    f.begin();
+    f.bridge.service(Clock::now());   // initial STATUS immediately, then late STOP ACK
+    CHECK(f.bridge.connected());
+    f.bridge.delay = 180ms;
+    CHECK(f.run(300ms, [&] { return f.count<Fault>() == 1; }));
+    CHECK(f.all<Fault>()[0].code == FaultCode::SafeTimeout);
+    CHECK(f.count<SafeApplied>() == 0 && f.count<Ready>() == 0 && !f.b->snapshot().applied_known);
+    CHECK(f.ops(3) == 1 && f.ops(1) == 0 && f.ops(2) == 0);
+    f.bridge.delay = 0ms;
+    f.b->request_safe({2, SafeCause::BackendFault}, Clock::now());
+    CHECK(f.run(500ms, [&] { return f.count<Recovered>() == 1; }));
+    neutral_ok(f.b->snapshot(), 2);
+    CHECK(f.ops(3) == 2 && f.ops(1) == 0 && f.ops(2) == 0);
 }
 
 void test_bad_config_and_shutdown() {
@@ -378,6 +415,8 @@ int main() {
     test_split_frames();
     test_link_loss_and_reconnect();
     test_bridge_not_up_yet();
+    test_startup_status_late();
+    test_startup_stop_late();
     test_bad_config_and_shutdown();
     test_deadline_hint();
     if (failures) { std::cerr << "test_physical_backend: " << failures << " FAILED\n"; return 1; }

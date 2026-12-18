@@ -97,6 +97,32 @@ void test_ramp() {
     assert(ramp.stop(272) && (pwm.state == std::array<int, 8>{}));
 }
 
+void test_full_ble_duty_and_drive_lease() {
+    constexpr Motors calibrated{{{4, 5, true, 1}, {6, 7, false, 1},
+                                 {8, 9, true, -1}, {10, 11, false, -1}}};
+    Pwm pwm;
+    MotorOutputs<Pwm> outputs(pwm, calibrated);
+    SideRamp<decltype(outputs)> ramp(outputs, calibrated);
+    Gate gate;
+    assert(outputs.begin());
+    ramp.start(0);
+    gate.reset(0);
+    const std::uint8_t stop[CMD_SIZE] = {STOP, 1};
+    const std::uint8_t arm[CMD_SIZE] = {ARM, 2};
+    const std::uint8_t drive[CMD_SIZE] = {DRIVE, 3, 0, 255, 0, 255, 0};
+    assert(gate.command(stop, CMD_SIZE, 1, 1) == OK);
+    assert(gate.command(arm, CMD_SIZE, 20, 20) == OK);
+    assert(gate.command(drive, CMD_SIZE, 30, 30) == OK);
+    for (std::uint32_t now = 30; now < 330; now += STEP_MS) {
+        assert(!gate.tick(now));
+        assert(ramp.service(now, gate.left, gate.right));
+        if (now < DEAD_MS) assert((pwm.state == std::array<int, 8>{}));
+        if (now >= 200) assert((pwm.state == std::array<int, 8>{255, 0, 255, 0, 0, 255, 0, 255}));
+    }
+    assert(gate.tick(330) && !gate.armed && gate.fault);
+    assert(ramp.stop(330) && (pwm.state == std::array<int, 8>{}));
+}
+
 void test_session_and_calibration() {
     SessionMailbox box;
     assert(box.connect(7) && !box.connect(8));
@@ -156,6 +182,7 @@ void test_session_and_calibration() {
 int main() {
     test_mapping_and_faults();
     test_ramp();
+    test_full_ble_duty_and_drive_lease();
     test_session_and_calibration();
     std::puts("PASS firmware mapping, eight independent outputs, PWM faults, ramp/dwell, mailbox replacement, calibration");
 }

@@ -44,8 +44,10 @@ class BleCar:
         self.failed = False
         self.armed = False
 
-    async def start(self):
+    async def start(self, *, on_subscribed=None):
         await self.client.start_notify(ACK, self._notification)
+        if on_subscribed is not None:
+            on_subscribed()
         await self.stop()  # startup fence; never assume the hardware is armed
 
     def _notification(self, _sender, data):

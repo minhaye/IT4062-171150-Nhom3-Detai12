@@ -6,9 +6,9 @@ This is NOT a vehicle or Bluetooth test: nothing can move. It shows that the pro
 Agent -> PhysicalBackend -> bridge path carries exact mixed duties to the (mock) device, reports accepted axes
 back as telemetry, STOP disarms the device, and neither a STOP nor a lost bridge ever re-arms or replays motion.
 
-Start order matters and is part of the runbook: Server, bridge, Agent, wait until the backend has confirmed its
-first SAFE fence, THEN the Controller. The physical Agent's bounded grace allows confirmed STOP to cross telemetry
-ticks, with no output sample inferred while awaiting confirmation.
+The physical Agent joins the Server only after the startup STOP confirms. A running Controller sees the Vehicle
+offline during delayed startup. The bounded runtime grace allows confirmed STOP to cross telemetry ticks, with
+no output sample inferred while awaiting confirmation.
 
 Run: python3 tests/test_physical_e2e.py build/bin/vctl-server build/bin/vctl-vehicle-agent \
          build/bin/vctl-controller bridge/vctl_ble_bridge.py
@@ -52,7 +52,7 @@ def wait_until(pred, what, timeout=10.0, step=0.05):
 
 
 class Stack:
-    def __init__(self, directory):
+    def __init__(self, directory, start_stack=True):
         self.dir, self.procs, self.runs = directory, [], {"bridge": 0, "agent": 0, "controller": 0, "server": 0}
         self.keys = [secrets.token_hex(32), secrets.token_hex(32)]
         self.pairs = os.path.join(directory, "pairs.tsv")
@@ -60,6 +60,8 @@ class Stack:
         with os.fdopen(fd, "w") as f:
             f.write(f"pair_01\tctl_01\t{self.keys[0]}\tveh_01\t{self.keys[1]}\n")
         self.srv_port, self.bridge_port, self.drive_port = free_port(), free_port(), free_port()
+        if not start_stack:
+            return
         try:
             self.start_server()
             self.start_bridge()
@@ -94,9 +96,10 @@ class Stack:
         self.runs[kind] += 1
         return f"{kind}{self.runs[kind]}"
 
-    def start_bridge(self):
+    def start_bridge(self, start_ms=0, ack_ms=ACK_MS):
         name = self._run_name("bridge")
-        self.bridge = self.spawn(name, [sys.executable, "-u", BRIDGE, "--mock", "--mock-ack-ms", ACK_MS,
+        self.bridge = self.spawn(name, [sys.executable, "-u", BRIDGE, "--mock", "--mock-ack-ms", str(ack_ms),
+                                        "--mock-start-ms", str(start_ms),
                                         "--listen-port", str(self.bridge_port), "--log-level", "DEBUG"], {})
         self.bridge_log = os.path.join(self.dir, name + ".log")
         # Wait for the banner, never connect to the port: the bridge accepts exactly one client.
@@ -194,6 +197,56 @@ def controlled(s, throttle=None):
     vs, t = s.get("vehicle_status", {}), s.get("telemetry", {})
     return bool(vs.get("valid") and vs["control_mode"] == 1 and t.get("valid") and
                 (throttle is None or t["applied_throttle"] == throttle))
+
+
+def test_slow_startup_fence(d):
+    st = Stack(d, start_stack=False)
+    try:
+        st.start_server()
+        st.start_controller()
+        st.start_bridge(start_ms=4500)
+        st.start_agent()
+        wait_until(lambda: "BLE startup beginning" in Path(st.bridge_log).read_text(), "BLE startup began")
+        for delay in (1.6, 1.55):
+            time.sleep(delay)
+            state = st.status()
+            assert st.agent.poll() is None and state.get("peer") != "online", state
+            assert not safe(state) and not state.get("telemetry", {}).get("valid"), state
+            assert not st.exchanges(), st.exchanges()
+        st.wait_backend_ready()
+        st.wait(lambda state: safe(state) and state.get("telemetry", {}).get("valid"), "confirmed neutral telemetry")
+        assert {e[0] for e in st.exchanges()} == {3}, st.exchanges()
+        st.arm()
+        st.drive_for(0.8, 100)
+        st.wait(lambda state: controlled(state, 100), "fresh full duty")
+        assert (2, 255, 255) in [(op, left, right) for op, _, left, right, _ in st.exchanges()]
+        st.api("/api/drive", {"action": "stop"})
+        st.wait(lambda state: safe(state) and state["telemetry"].get("applied_throttle") == 0, "neutral after STOP")
+        assert st.agent.poll() is None
+    finally:
+        st.close()
+
+
+def test_failed_startup_fence(d):
+    st = Stack(d, start_stack=False)
+    try:
+        st.start_server()
+        st.start_controller()
+        st.start_bridge(ack_ms=400)   # startup STOP ACK misses the real BLE adapter's 350 ms cap
+        st.start_agent()
+        assert st.agent.wait(timeout=6) == 1
+        state = st.status()
+        assert state.get("peer") != "online" and not safe(state), state
+        assert not state.get("telemetry", {}).get("valid") and not st.exchanges()
+        assert "phase=startup STOP ACK" in Path(st.bridge_log).read_text()
+        st.stop_bridge()
+        st.start_bridge()
+        st.start_agent()
+        st.wait_backend_ready()
+        st.wait(lambda state: safe(state) and state.get("telemetry", {}).get("valid"), "recovered neutral")
+        assert {e[0] for e in st.exchanges()} == {3}, st.exchanges()
+    finally:
+        st.close()
 
 
 def test_exact_duties_telemetry_stop_and_rearm(d):
@@ -329,7 +382,8 @@ def test_process_loss(d, victim):
 
 
 def main():
-    cases = [(test_exact_duties_telemetry_stop_and_rearm, ()), (test_bridge_loss_fails_closed_and_never_resumes, ())]
+    cases = [(test_slow_startup_fence, ()), (test_failed_startup_fence, ())]
+    cases += [(test_exact_duties_telemetry_stop_and_rearm, ()), (test_bridge_loss_fails_closed_and_never_resumes, ())]
     cases += [(test_process_loss, (victim,)) for victim in ("controller", "agent", "server")]
     logs = os.environ.get("PHYSICAL_E2E_LOGS")
     for test, args in cases:

@@ -8,6 +8,9 @@ struct RuntimeConfig {
     std::chrono::milliseconds reconnect{1000};
     // Opt-in SAFE confirmation grace for slow device backends (0 = unchanged HW01 behaviour).
     std::chrono::milliseconds safe_grace{0};
+    std::chrono::milliseconds startup_timeout{0};
+    bool trace_drive = false;
+    const DiagnosticOutput* diagnostics = nullptr;
     std::string backend;
     // Only for --backend physical: private TCP link to bridge/vctl_ble_bridge.py (literal IPv4 address).
     std::string bridge_host = "127.0.0.1";
@@ -37,6 +40,7 @@ private:
     RuntimeConfig config_;
     AgentApplication application_;
     AgentNetwork network_;
+    std::optional<VehicleSafety::TimePoint> startup_deadline_;
     std::optional<VehicleSafety::TimePoint> retry_;
     std::optional<VehicleSafety::TimePoint> shutdown_deadline_;
     bool started_ = false, finished_ = false;

@@ -20,7 +20,7 @@ AGENT_NETWORK := src/vehicle/agent_network.cpp
 AGENT_APPLICATION := $(AGENT_NETWORK) src/vehicle/agent_application.cpp src/vehicle/vehicle_safety.cpp
 AGENT_RUNTIME := $(AGENT_APPLICATION) src/vehicle/agent_runtime.cpp
 SIMULATED_BACKEND := src/backends/simulated_backend.cpp
-AGENT_HEADERS := $(wildcard src/vehicle/*.hpp) src/backends/vehicle_hardware_interface.hpp
+AGENT_HEADERS := $(wildcard src/vehicle/*.hpp) src/backends/vehicle_hardware_interface.hpp src/common/diagnostic_output.hpp
 TESTS := test_protocol_metadata test_protocol_encode test_protocol_vectors test_frame_parser test_transport
 TEST_BINS := $(addprefix build/tests/,$(TESTS))
 CONTROLLER_HEADERS := $(wildcard src/controller/*.hpp)
@@ -102,7 +102,7 @@ all: build/tests/test_spatial_backend
 
 controller: build/bin/vctl-controller
 
-build/bin/vctl-controller: src/controller/main.cpp $(CONTROLLER_HEADERS) $(COMMON) $(wildcard include/vctl/*.hpp)
+build/bin/vctl-controller: src/controller/main.cpp src/common/diagnostic_output.hpp $(CONTROLLER_HEADERS) $(COMMON) $(wildcard include/vctl/*.hpp)
 	@mkdir -p build/bin
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) src/controller/main.cpp $(COMMON) -o $@ $(LDLIBS)
 
@@ -200,7 +200,7 @@ test-physical-e2e: server vehicle controller
 
 # PhysicalBackend vs a scripted fake bridge over real loopback TCP (no Bluetooth, no vehicle, no Agent).
 .PHONY: test-physical-backend
-build/tests/test_physical_backend: tests/test_physical_backend.cpp src/backends/physical_backend.cpp src/backends/physical_backend.hpp src/backends/vehicle_hardware_interface.hpp include/vctl/transport.hpp src/common/transport.cpp
+build/tests/test_physical_backend: tests/test_physical_backend.cpp src/common/diagnostic_output.hpp src/backends/physical_backend.cpp src/backends/physical_backend.hpp src/backends/vehicle_hardware_interface.hpp include/vctl/transport.hpp src/common/transport.cpp
 	@mkdir -p build/tests
 	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(LDFLAGS) tests/test_physical_backend.cpp src/backends/physical_backend.cpp src/common/transport.cpp -o $@ -pthread
 

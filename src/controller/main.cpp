@@ -23,6 +23,7 @@
 #include <string>
 #include <vector>
 
+#include "../common/diagnostic_output.hpp"
 #include "command.hpp"
 #include "hmac_sha256.hpp"
 #include "input_authority.hpp"
@@ -726,6 +727,9 @@ int main(int argc, char* argv[]) {
         (void)tui->terminal().write_frame(tui_ns::render(v, tui->terminal().columns()));
     };
 
+    const char* drive_trace_env = std::getenv("VCTL_DRIVE_TRACE");
+    const bool drive_trace = tui && drive_trace_env && std::string_view(drive_trace_env) == "1";
+    const vctl::DiagnosticOutput drive_output(drive_trace);
     auto tui_handle_key = [&](tui_ns::Key key, SteadyClock::time_point now) {
         using tui_ns::Key;
         if (tui_quitting) return;
@@ -739,6 +743,10 @@ int main(int argc, char* argv[]) {
                 // Fresh human key event: refreshes operator-idle; rejected (no effect) unless armed.
                 state_machine.apply_gui_key_activity(static_cast<std::int16_t>(axes.throttle),
                                                      static_cast<std::int16_t>(axes.steering), now);
+                if (drive_trace)
+                    drive_output.line("[tui] arrow power=%d lease_ms=%u axes=%d,%d publishing=%d\n",
+                                      tui_intent.power(), cfg.input_lease_ms, axes.throttle, axes.steering,
+                                      int(state_machine.should_publish_control()));
                 break;
             }
             case Key::Stop:
@@ -770,6 +778,7 @@ int main(int argc, char* argv[]) {
         tui_decoder.tick(now);
         if (state_machine.operator_state() == vctl::controller::OperatorState::Stopped) tui_intent.clear();
         if (tui_intent.tick(now)) {   // no fresh key event within the lease: neutral, NOT human activity
+            if (drive_trace) drive_output.line("[tui] direction lease expired; requesting neutral\n");
             tx.discard_unsent_control();
             (void)state_machine.handle_user_set(0, 0, now, false);
         }
@@ -797,7 +806,12 @@ int main(int argc, char* argv[]) {
         if (publication.take_due(now) && tx.empty()) {
             auto ctrl = state_machine.create_control_state();
             if (!service_sequence_exhaustion()) break;
-            if (ctrl) queue_frame(*ctrl);
+            if (ctrl) {
+                if (drive_trace)
+                    drive_output.line("[tui] CONTROL_STATE seq=%u axes=%d,%d\n",
+                                      ctrl->control_seq, ctrl->throttle, ctrl->steering);
+                queue_frame(*ctrl);
+            }
         }
         if (tx.failed()) break;
 

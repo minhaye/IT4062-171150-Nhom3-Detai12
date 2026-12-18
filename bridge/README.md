@@ -11,9 +11,8 @@ one BLE V1 exchange and returns exactly one reply. It never retries, replays or 
 Linux VM: Agent / PhysicalBackend --TCP (this file)--> Windows: vctl_ble_bridge.py --BLE V1--> ESP32 car
 ```
 
-`ble_car.py` is the unmodified BLE V1 baseline supplied by Dev1 (SHA-256
-`a302b4c02bfd143bedefaab12de1137de7d111c0d17a63066082bc8c4843689a`). Its device contract is in
-Dev1's `PROTOCOL.md` (7-byte command, 5-byte ACK, 350 ms ACK timeout, one exchange in flight).
+`ble_car.py` implements the BLE V1 device contract in [firmware/PROTOCOL.md](../firmware/PROTOCOL.md)
+with 7-byte commands, 5-byte ACKs, a 350 ms ACK timeout and one exchange in flight.
 
 ## Run
 
@@ -29,7 +28,12 @@ python vctl_ble_bridge.py --listen-host <private-IP> --listen-port 9500
 * `--listen-host` must be a literal IP of the interface reachable from the VM (host-only/NAT/bridged
   adapter). Bind candidates are loopback and RFC 1918 private IPv4. The bridge endpoint has no authentication.
   Restrict the Windows firewall rule to the VM's IP. Default is loopback.
-* One client at a time. A second connection is closed immediately.
+* One client at a time. A second connection is closed immediately. The bridge uses one 30 s startup
+  budget for discovery, connection/GATT, subscription and its confirmed STOP. Startup logs record
+  the phase and elapsed time. The Agent confirms a separate STOP before joining the VCTL pair.
+* `--mock-start-ms 4500` simulates slow discovery without Bluetooth.
+* With the bridge stopped, `python ble_bench.py` runs STOP/PING from Windows. See the
+  [runbook](../docs/PHYSICAL_DEMO_RUNBOOK.md) for bounded left/right/both-side motion and PWM diagnostics.
 * `--idle-stop-ms` (default 450, range 50–599): if the device is armed and no fresh ARM/DRIVE arrives
   for this long, the bridge sends STOP and reports `err=8`. It never re-sends the last duty.
 * `--ble-name`, `--ble-address`, `--scan-timeout` select the device; no MAC is hard-coded.
