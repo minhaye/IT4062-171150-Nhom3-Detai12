@@ -25,10 +25,13 @@ public:
         if (sink && (::fstat(sink.get(), &info) != 0 ||
             (!S_ISFIFO(info.st_mode) && ::isatty(sink.get()) != 1))) sink.reset();
     }
-    template<class... Args> void line(const char* format, Args... args) const noexcept {
+    void line(const char* message) const noexcept { line("%s", message); }
+
+    template<class Arg, class... Args>
+    void line(const char* format, Arg arg, Args... args) const noexcept {
         if (!sink) return;
         std::array<char, 512> buffer{};
-        const int length = std::snprintf(buffer.data(), buffer.size(), format, args...);
+        const int length = std::snprintf(buffer.data(), buffer.size(), format, arg, args...);
         if (length > 0 && static_cast<std::size_t>(length) < buffer.size()) {
             const auto written = ::write(sink.get(), buffer.data(), static_cast<std::size_t>(length));
             (void)written; // best effort: no wait/retry/diagnostic FIFO on saturation
