@@ -1,16 +1,37 @@
 #include <Arduino.h>
+#include "control_gate.h"
+
+#ifndef IT4062_USB
+#define IT4062_USB 0
+#endif
+#ifndef IT4062_BENCH
+#define IT4062_BENCH 0
+#endif
+#if IT4062_USB && IT4062_BENCH
+#error "Select only one of IT4062_USB and IT4062_BENCH"
+#endif
+
+#if IT4062_USB
+#if !defined(CONFIG_IDF_TARGET_ESP32S3) || !ARDUINO_USB_CDC_ON_BOOT || !ARDUINO_USB_MODE
+#error "USB production requires ESP32-S3 Hardware CDC and JTAG with USB CDC On Boot enabled"
+#endif
+#include <esp_random.h>
+#include <esp_system.h>
+#include "usb_pulse.h"
+#else
 #include <NimBLEDevice.h>
 #include <esp_system.h>
 #include <freertos/semphr.h>
 #include <freertos/queue.h>
+#endif
 #include "src/it4062_drive/arduino_motor_pwm.h"
-#include "control_gate.h"
 #include "session_mailbox.h"
 #include "bench_run.h"
-
-#ifndef IT4062_BENCH
-#define IT4062_BENCH 0
+#include "drive_mode.h"
+#if IT4062_USB
+#include "usb_session.h"
 #endif
+
 #ifndef IT4062_PWM_TRACE
 #define IT4062_PWM_TRACE 0
 #endif
@@ -44,24 +65,35 @@ constexpr size_t ACK_SIZE = car::BENCH_ACK_SIZE;
 car::BenchRun bench;
 car::BenchPwm<ReadablePwm> pwm(bench, MOTORS);
 #else
+#if !IT4062_USB
 constexpr char NAME[] = "IT4062-CAR";
 constexpr char SERVICE[] = "a1f40620-4b12-4a01-8b01-000000000001";
 constexpr char CMD[] = "a1f40620-4b12-4a01-8b01-000000000002";
 constexpr char ACK[] = "a1f40620-4b12-4a01-8b01-000000000003";
 constexpr size_t ACK_SIZE = car::ACK_SIZE;
+#endif
 ReadablePwm pwm;
+car::DriveMode drive_mode = car::DEFAULT_DRIVE_MODE;
+#if IT4062_USB
+car::usb::Session usb_session;
+#else
+uint32_t pwm_zero_at_us = 0;
+#endif
 #endif
 
 car::MotorOutputs<decltype(pwm)> outputs(pwm, MOTORS);
 car::SideRamp<decltype(outputs)> ramp(outputs, MOTORS);
 car::Gate gate;
+bool started = false;
+bool target_pending = false, pwm_fault_logged = false;
+uint16_t drive_seq = 0;
+
+#if !IT4062_USB
 car::SessionMailbox mailbox;
 NimBLECharacteristic* ack_char = nullptr;
 StaticSemaphore_t mailbox_mutex_storage;
 SemaphoreHandle_t mailbox_mutex = nullptr;
-bool started = false, restart_advertising = false;
-bool target_pending = false, pwm_fault_logged = false;
-uint16_t drive_seq = 0;
+bool restart_advertising = false;
 
 // USB can stall independently of the motor loop. Drop diagnostics if the
 // bounded queue fills. The BLE STOP report does not depend on this queue.
@@ -147,6 +179,12 @@ class AckCallbacks : public NimBLECharacteristicCallbacks {
 ServerCallbacks server_callbacks;
 CommandCallbacks command_callbacks;
 AckCallbacks ack_callbacks;
+#else
+// No diagnostics are written to the framed CDC channel.
+template<class... Args>
+void log_event(const char*, Args...) {}
+const char* end_name(car::End) { return ""; }
+#endif
 
 void force_safe(uint32_t now, car::End reason = car::End::none) {
     target_pending = false;
@@ -156,6 +194,10 @@ void force_safe(uint32_t now, car::End reason = car::End::none) {
         outputs.latch_fault();
         zeroed = false;
     }
+#elif IT4062_USB
+    if (zeroed) usb_session.mark_zero_written(micros());
+#else
+    if (zeroed) pwm_zero_at_us = micros();
 #endif
     if (!zeroed) {
         gate.fail();
@@ -200,20 +242,40 @@ bool service_gate_timeout(uint32_t now) {
     return false;
 }
 
+car::DriveTarget current_target() {
+#if IT4062_BENCH
+    return {gate.left, gate.right, bench.mask};
+#else
+#if IT4062_USB
+    if (usb_session.pulse_limit) return {gate.left, gate.right, usb_session.pulse.mask};
+#endif
+    return car::drive_target(drive_mode, gate.left, gate.right);
+#endif
+}
+
+#if !IT4062_BENCH && !IT4062_USB
+bool motor_outputs_zero() {
+    // LEDC readback may lag a duty write. Allow two periods without delaying the loop.
+    constexpr uint32_t settle_us = 2000000 / car::PWM_FREQ;
+    if (outputs.faulted() || !ramp.reached(0, 0) || micros() - pwm_zero_at_us < settle_us)
+        return false;
+    for (const auto& motor : MOTORS) {
+        if (pwm.read(motor.forward_pin) != 0 || pwm.read(motor.reverse_pin) != 0) return false;
+    }
+    return true;
+}
+#endif
+
 void service_ramp(uint32_t now) {
     if (gate.fault || outputs.faulted()) return;
-#if IT4062_BENCH
-    const unsigned mask = bench.mask;
-#else
-    const unsigned mask = 15;
-#endif
-    if (!ramp.service(now, gate.left, gate.right, mask)) {
+    const auto target = current_target();
+    if (!ramp.service(now, target.left, target.right, target.mask)) {
         fault(now, car::End::pwm_fault);
         return;
     }
-    if (!target_pending || !ramp.reached(gate.left, gate.right)) return;
+    if (!target_pending || !ramp.reached(target.left, target.right)) return;
     if (IT4062_BENCH || IT4062_PWM_TRACE) {
-        const auto duties = car::mapped_duties(MOTORS, gate.left, gate.right, mask);
+        const auto duties = car::mapped_duties(MOTORS, target.left, target.right, target.mask);
 #if IT4062_BENCH
         if (!bench.reached(duties)) return;
 #endif
@@ -228,8 +290,102 @@ void service_ramp(uint32_t now) {
     target_pending = false;
 }
 
+std::array<uint8_t, car::ACK_SIZE> apply_command(const car::Mail& mail, uint32_t now) {
+    const auto& data = mail.data;
+    const auto op = data[0];
+    const auto seq = car::u16(data.data() + 1);
+    const bool was_armed = gate.armed;
+    const int old_left = gate.left, old_right = gate.right;
+#if IT4062_BENCH
+    auto status = bench.command(gate, data.data(), mail.size, now, mail.received);
+#else
+    auto status = gate.command(data.data(), mail.size, now, mail.received);
+#endif
+    bool force_zero = !gate.armed || (!gate.left && !gate.right);
+#if IT4062_USB
+    // A repeated valid neutral DRIVE refreshes the Gate without rewriting
+    // eight already-neutral channels. STOP always writes and verifies zero.
+    if (status == car::OK && op == car::DRIVE && !old_left && !old_right)
+        force_zero = false;
+#endif
+    if (force_zero) {
+        const auto reason = status != car::OK ? car::End::fault :
+            op == car::STOP && (was_armed || IT4062_PWM_TRACE) ? car::End::stop : car::End::none;
+        force_safe(now, reason);
+    }
+    if (outputs.faulted()) status = car::NOT_READY;
+    if (status == car::OK && op == car::ARM && (IT4062_BENCH || IT4062_PWM_TRACE))
+        log_event("ARM seq=%u t=%lu", unsigned(seq), (unsigned long)now);
+    if (status == car::OK && op == car::DRIVE && (gate.left != old_left || gate.right != old_right)) {
+        drive_seq = seq;
+        target_pending = gate.left || gate.right;
+        if (IT4062_BENCH || IT4062_PWM_TRACE) {
+            const auto target = current_target();
+            log_event("DRIVE seq=%u t=%lu age=%lu left=%d right=%d mask=%u",
+                      unsigned(seq), (unsigned long)now, (unsigned long)(now - mail.received),
+                      target.left, target.right, target.mask);
+        }
+    }
+    return {op, data[1], data[2], status, uint8_t(gate.armed)};
+}
+
+#if IT4062_USB
+// Separate UART0 TX; this never writes to the framed USB Serial/JTAG channel.
+void usb_log(const char* event, uint32_t request, unsigned detail = 0,
+             unsigned pressure = 0, unsigned short_writes = 0) {
+    char line[144];
+    const int n = snprintf(line, sizeof(line), "USB %s req=%lu detail=%u pressure=%u short=%u\n",
+                           event, (unsigned long)request, detail, pressure, short_writes);
+    if (n > 0 && n < int(sizeof(line)) && Serial0.availableForWrite() >= n)
+        Serial0.write(reinterpret_cast<const uint8_t*>(line), n);
+}
+
+struct UsbHost {
+    uint32_t now_ms() const { return millis(); }
+    uint32_t now_us() const { return micros(); }
+    bool is_plugged() { return Serial.isPlugged(); }
+    int read_byte() { return Serial.read(); }
+    auto& serial() { return Serial; }
+    uint64_t random_token() {
+        uint64_t token = 0;
+        esp_fill_random(&token, sizeof(token));
+        return token;
+    }
+    car::Gate& gate() { return ::gate; }
+    car::DriveMode& drive_mode() { return ::drive_mode; }
+    bool target_pending() const { return ::target_pending; }
+    bool outputs_faulted() const { return ::outputs.faulted(); }
+    void latch_outputs_fault() { ::outputs.latch_fault(); }
+    bool ramp_at_zero() const { return ::ramp.reached(0, 0); }
+    bool read_all_pwm_zero() const {
+        for (const auto& motor : MOTORS) {
+            if (pwm.read(motor.forward_pin) != 0 || pwm.read(motor.reverse_pin) != 0) return false;
+        }
+        return true;
+    }
+    void force_safe(uint32_t now, car::End reason = car::End::none) { ::force_safe(now, reason); }
+    void fault(uint32_t now, car::End reason = car::End::fault) { ::fault(now, reason); }
+    bool service_gate_timeout(uint32_t now) { return ::service_gate_timeout(now); }
+    void service_ramp(uint32_t now) { ::service_ramp(now); }
+    std::array<uint8_t, car::ACK_SIZE> apply_command(const car::Mail& mail, uint32_t now) {
+        return ::apply_command(mail, now);
+    }
+    void log(const char* event, uint32_t request, unsigned detail, unsigned pressure, unsigned short_writes) {
+        usb_log(event, request, detail, pressure, short_writes);
+    }
+};
+
+void service_usb() {
+    UsbHost host;
+    usb_session.service(host);
+}
+#else
 void service() {
     static uint32_t seen = 0;
+#if !IT4062_BENCH
+    // Read at most one byte per loop, outside the BLE mailbox lock.
+    const auto requested_mode = car::parse_drive_mode(Serial.read());
+#endif
     car::SessionMailbox::Batch batch{};
     std::array<uint8_t, ACK_SIZE> reply{};
     {
@@ -254,6 +410,15 @@ void service() {
 #endif
         if (batch.overflow) fault(now, car::End::ack_fault);
         service_gate_timeout(now);
+#if !IT4062_BENCH
+        if (requested_mode != car::DriveMode::none) {
+            if (car::select_drive_mode(drive_mode, requested_mode, batch, gate,
+                                       target_pending, motor_outputs_zero))
+                log_event("Motor mode: %c", char(drive_mode));
+            else
+                log_event("Motor mode %c rejected; current mode: %c", char(requested_mode), char(drive_mode));
+        }
+#endif
         if (!mailbox.current(batch)) return;
         if (!batch.pending) {
             service_ramp(now);
@@ -265,39 +430,9 @@ void service() {
             return;
         }
 
-        const auto& data = batch.mail.data;
-        const auto op = data[0];
-        const auto seq = car::u16(data.data() + 1);
-        const bool was_armed = gate.armed;
-        const int old_left = gate.left, old_right = gate.right;
-#if IT4062_BENCH
-        auto status = bench.command(gate, data.data(), batch.mail.size, now, batch.mail.received);
-#else
-        auto status = gate.command(data.data(), batch.mail.size, now, batch.mail.received);
-#endif
-        if (!gate.armed || (!gate.left && !gate.right)) {
-            const auto reason = status != car::OK ? car::End::fault :
-                op == car::STOP && (was_armed || IT4062_PWM_TRACE) ? car::End::stop : car::End::none;
-            force_safe(now, reason);
-        }
-        if (outputs.faulted() || batch.overflow) status = car::NOT_READY;
-        if (status == car::OK && op == car::ARM && (IT4062_BENCH || IT4062_PWM_TRACE))
-            log_event("ARM seq=%u t=%lu", unsigned(seq), (unsigned long)now);
-        if (status == car::OK && op == car::DRIVE && (gate.left != old_left || gate.right != old_right)) {
-            drive_seq = seq;
-            target_pending = gate.left || gate.right;
-            if (IT4062_BENCH || IT4062_PWM_TRACE)
-                log_event("DRIVE seq=%u t=%lu age=%lu left=%d right=%d mask=%u",
-                          unsigned(seq), (unsigned long)now, (unsigned long)(now - batch.mail.received),
-                          gate.left, gate.right,
-#if IT4062_BENCH
-                          unsigned(bench.mask)
-#else
-                          15U
-#endif
-                );
-        }
-        reply = {op, data[1], data[2], status, uint8_t(gate.armed)};
+        const auto command_ack = apply_command(batch.mail, now);
+        for (size_t i = 0; i < command_ack.size(); ++i) reply[i] = command_ack[i];
+        if (batch.overflow) reply[3] = car::NOT_READY;
 #if IT4062_BENCH
         bench.append_report(reply.data());
 #endif
@@ -322,13 +457,30 @@ void service() {
         }
     }
 }
+#endif
 } // namespace
 
 void setup() {
     const bool pwm_ready = outputs.begin();
     ramp.start(millis());
     Serial.begin(115200);
+#if IT4062_USB
+    Serial.setDebugOutput(false);
+    Serial.setTxTimeoutMs(0);
+    Serial0.setTxBufferSize(512);
+    Serial0.begin(115200, SERIAL_8N1, -1, 43);
+    const unsigned reset_reason = unsigned(esp_reset_reason());
+    usb_session.init_boot(reset_reason);
+    usb_session.mark_zero_written(micros());
+    usb_log(pwm_ready ? "boot" : "pwm-init-failed", 0, reset_reason);
+    started = pwm_ready;
+#else
+#if IT4062_BENCH
     Serial.printf("%s 4WD | reset reason=%d\n", NAME, int(esp_reset_reason()));
+#else
+    pwm_zero_at_us = micros();
+    Serial.printf("%s | Motor mode: %c | reset reason=%d\n", NAME, char(drive_mode), int(esp_reset_reason()));
+#endif
     if (!pwm_ready) {
         Serial.println("PWM INIT FAILED. Cut motor power.");
         return;
@@ -373,16 +525,21 @@ void setup() {
     started = advertising->addServiceUUID(SERVICE) && advertising->setName(NAME) && advertising->start();
     if (started) Serial.printf("BLE advertising: %s\n", NAME);
     else Serial.println("Advertising failed; reset to retry.");
+#endif
 }
 
 void loop() {
     if (started) {
+#if IT4062_USB
+        service_usb();
+#else
         service();
         if (restart_advertising) {
             restart_advertising = false;
             if (!outputs.faulted() && !NimBLEDevice::startAdvertising())
                 log_event("%s", "FAULT advertising restart");
         }
+#endif
     }
     delay(2);
 }

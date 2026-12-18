@@ -1,5 +1,5 @@
 #include "calibration_pulse.h"
-#include "session_mailbox.h"
+#include "drive_mode.h"
 
 #include <algorithm>
 #include <cassert>
@@ -8,6 +8,8 @@
 namespace {
 using namespace car;
 constexpr Motors CONFIG{{{4, 5, true, 1}, {6, 7, false, -1}, {8, 9, true, -1}, {10, 11, false, 1}}};
+constexpr Motors CALIBRATED{{{4, 5, true, 1}, {6, 7, false, 1},
+                             {8, 9, true, -1}, {10, 11, false, -1}}};
 
 struct Pwm {
     std::array<int, 8> state{}, attachments{}, writes{}, fallbacks{};
@@ -98,11 +100,9 @@ void test_ramp() {
 }
 
 void test_full_ble_duty_and_drive_lease() {
-    constexpr Motors calibrated{{{4, 5, true, 1}, {6, 7, false, 1},
-                                 {8, 9, true, -1}, {10, 11, false, -1}}};
     Pwm pwm;
-    MotorOutputs<Pwm> outputs(pwm, calibrated);
-    SideRamp<decltype(outputs)> ramp(outputs, calibrated);
+    MotorOutputs<Pwm> outputs(pwm, CALIBRATED);
+    SideRamp<decltype(outputs)> ramp(outputs, CALIBRATED);
     Gate gate;
     assert(outputs.begin());
     ramp.start(0);
@@ -115,12 +115,128 @@ void test_full_ble_duty_and_drive_lease() {
     assert(gate.command(drive, CMD_SIZE, 30, 30) == OK);
     for (std::uint32_t now = 30; now < 330; now += STEP_MS) {
         assert(!gate.tick(now));
-        assert(ramp.service(now, gate.left, gate.right));
+        const auto target = drive_target(DEFAULT_DRIVE_MODE, gate.left, gate.right);
+        assert(ramp.service(now, target.left, target.right, target.mask));
         if (now < DEAD_MS) assert((pwm.state == std::array<int, 8>{}));
         if (now >= 200) assert((pwm.state == std::array<int, 8>{255, 0, 255, 0, 0, 255, 0, 255}));
     }
     assert(gate.tick(330) && !gate.armed && gate.fault);
     assert(ramp.stop(330) && (pwm.state == std::array<int, 8>{}));
+}
+
+void test_drive_modes_and_stop() {
+    struct Motion {
+        int left, right;
+        Duties x, y, z;
+    };
+    const Motion cases[] = {
+        {48, 48, {48, 48, 0, 0}, {0, 0, -48, -48}, {48, 48, -48, -48}},
+        {-48, -48, {-48, -48, 0, 0}, {0, 0, 48, 48}, {-48, -48, 48, 48}},
+        {-48, 48, {0, 48, 0, 0}, {0, 0, 0, -48}, {-48, 48, 48, -48}},
+        {48, -48, {48, 0, 0, 0}, {0, 0, -48, 0}, {48, -48, -48, 48}},
+        {-48, 24, {-48, 24, 0, 0}, {0, 0, 48, -24}, {-48, 24, 48, -24}},
+        {0, -48, {0, -48, 0, 0}, {0, 0, 0, 48}, {0, -48, 0, 48}},
+    };
+    assert(DEFAULT_DRIVE_MODE == DriveMode::z);
+    for (const auto& motion : cases) {
+        struct Selection { DriveMode mode; unsigned mask; Duties expected; };
+        const Selection selections[] = {
+            {DriveMode::x, 0x03, motion.x}, {DriveMode::y, 0x0c, motion.y},
+            {DEFAULT_DRIVE_MODE, 0x0f, motion.z},
+        };
+        for (const auto& selection : selections) {
+            Pwm pwm;
+            MotorOutputs<Pwm> outputs(pwm, CALIBRATED);
+            SideRamp<decltype(outputs)> ramp(outputs, CALIBRATED);
+            assert(outputs.begin());
+            ramp.start(0);
+            Gate gate;
+            const uint8_t arm[CMD_SIZE] = {ARM, 1};
+            const uint8_t stop[CMD_SIZE] = {STOP, 3};
+            const auto left = static_cast<uint16_t>(motion.left);
+            const auto right = static_cast<uint16_t>(motion.right);
+            const uint8_t drive[CMD_SIZE] = {DRIVE, 2, 0,
+                uint8_t(left), uint8_t(left >> 8), uint8_t(right), uint8_t(right >> 8)};
+            assert(gate.command(arm, CMD_SIZE, 1, 1) == OK);
+            assert(gate.command(drive, CMD_SIZE, 2, 2) == OK);
+            const auto target = drive_target(selection.mode, gate.left, gate.right);
+            assert(target.mask == selection.mask);
+            assert(mapped_duties(CALIBRATED, target.left, target.right, target.mask) == selection.expected);
+            for (uint32_t now = DEAD_MS; now <= DEAD_MS + STEP_MS; now += STEP_MS) {
+                assert(ramp.service(now, target.left, target.right, target.mask));
+                for (std::size_t i = 0; i < CALIBRATED.size(); ++i) {
+                    if (!(selection.mask & (1U << i)))
+                        assert(pwm.state[2 * i] == 0 && pwm.state[2 * i + 1] == 0);
+                }
+            }
+            assert(ramp.reached(target.left, target.right));
+            for (std::size_t i = 0; i < CALIBRATED.size(); ++i) {
+                const int duty = selection.expected[i];
+                assert(pwm.state[2 * i] == std::max(0, duty));
+                assert(pwm.state[2 * i + 1] == std::max(0, -duty));
+            }
+            const auto writes = pwm.writes;
+            assert(gate.command(stop, CMD_SIZE, 120, 120) == OK && !gate.armed);
+            assert(ramp.stop(120) && (pwm.state == std::array<int, 8>{}));
+            for (std::size_t i = 0; i < writes.size(); ++i) assert(pwm.writes[i] == writes[i] + 1);
+        }
+    }
+}
+
+void test_drive_mode_selection() {
+    assert(parse_drive_mode('x') == DriveMode::x && parse_drive_mode('X') == DriveMode::x);
+    assert(parse_drive_mode('y') == DriveMode::y && parse_drive_mode('Y') == DriveMode::y);
+    assert(parse_drive_mode('z') == DriveMode::z && parse_drive_mode('Z') == DriveMode::z);
+    assert(parse_drive_mode(-1) == DriveMode::none && parse_drive_mode('\n') == DriveMode::none);
+
+    SessionMailbox box;
+    Gate gate;
+    Pwm pwm;
+    MotorOutputs<Pwm> outputs(pwm, CALIBRATED);
+    SideRamp<decltype(outputs)> ramp(outputs, CALIBRATED);
+    assert(outputs.begin());
+    ramp.start(0);
+    auto mode = DEFAULT_DRIVE_MODE;
+    const auto zero = [&] {
+        return !outputs.faulted() && ramp.reached(0, 0) && pwm.state == std::array<int, 8>{};
+    };
+    const auto select = [&](DriveMode requested, bool target_pending = false) {
+        return select_drive_mode(mode, requested, box.take(), gate, target_pending, zero);
+    };
+
+    assert(!select(DriveMode::x, true) && mode == DriveMode::z);
+    pwm.state[7] = 1;
+    assert(!select(DriveMode::x) && mode == DriveMode::z);
+    pwm.state[7] = 0;
+    const uint8_t arm[CMD_SIZE] = {ARM, 1};
+    const uint8_t drive[CMD_SIZE] = {DRIVE, 2, 0, 48, 0, 48, 0};
+    assert(gate.command(arm, CMD_SIZE, 1, 1) == OK);
+    assert(!select(DriveMode::x) && gate.armed && mode == DriveMode::z);
+    gate.stop();
+    assert(select(DriveMode::x) && mode == DriveMode::x);
+    assert(!gate.armed && !gate.left && !gate.right && gate.expected == 2 && zero());
+    assert(gate.command(drive, CMD_SIZE, 2, 2) == NOT_READY && gate.fault && zero());
+    assert(select(DriveMode::y) && mode == DriveMode::y && gate.fault);
+
+    assert(box.connect(7));
+    const auto connected = box.take();
+    gate.reset(3);
+    assert(!select(DriveMode::z) && !gate.armed && mode == DriveMode::y);
+    assert(gate.command(arm, CMD_SIZE, 4, 4) == OK);
+    assert(gate.command(drive, CMD_SIZE, 5, 5) == OK);
+    const auto target = drive_target(mode, gate.left, gate.right);
+    assert(ramp.service(100, target.left, target.right, target.mask) && !zero());
+    assert(!select(DriveMode::z));
+
+    box.disconnect(7);
+    assert(!box.current(connected));
+    assert(!select(DriveMode::z) && gate.armed);
+    gate.reset(101);
+    assert(!select(DriveMode::z) && !zero());
+    assert(ramp.stop(101) && select(DriveMode::z));
+    assert(mode == DriveMode::z && zero() && !gate.armed && gate.expected == 1);
+    outputs.latch_fault();
+    assert(!select(DriveMode::x) && mode == DriveMode::z && outputs.faulted());
 }
 
 void test_session_and_calibration() {
@@ -183,6 +299,8 @@ int main() {
     test_mapping_and_faults();
     test_ramp();
     test_full_ble_duty_and_drive_lease();
+    test_drive_modes_and_stop();
+    test_drive_mode_selection();
     test_session_and_calibration();
-    std::puts("PASS firmware mapping, eight independent outputs, PWM faults, ramp/dwell, mailbox replacement, calibration");
+    std::puts("PASS firmware mapping, selectable 2WD/4WD, eight outputs, PWM faults, ramp/dwell, mailbox, calibration");
 }

@@ -1,4 +1,4 @@
-# Production BLE V1 and diagnostic BENCH
+# Production USB Serial, BLE V1 and diagnostic BENCH
 
 Service `a1f40620-4b12-4a01-8b01-000000000001`.
 Command characteristic ends in `0002` (write with response); ACK ends in `0003` (notify). Full UUIDs in [ble_car.py](../bridge/ble_car.py). BLE advertised name `IT4062-CAR`.
@@ -24,6 +24,81 @@ so coast depends on the outputs and the operator retains a physical power cutoff
 24 counts per 10 ms with at least 100 ms of neutral before reversal. ACKs describe accepted
 commands and the armed bit. They do not measure wheel motion. Use this unpaired service on
 the private, supervised bench described in the [runbook](../docs/PHYSICAL_DEMO_RUNBOOK.md).
+
+## USB production and maintenance framing
+
+Build for ESP32-S3 native **Hardware CDC and JTAG** with **USB CDC On Boot** enabled,
+`IT4062_USB=1` and `IT4062_BENCH=0`. USB uses no BLE services or firmware text diagnostics
+on the CDC port. Open it at 115200, 8N1, without flow control. Close the Serial Monitor first.
+The existing TCP bridge and VCTL wire formats are independent of this framing.
+
+Each record is `!` + lowercase ASCII hex (two characters per byte) + LF (`0x0a`, no CR).
+The decoded bytes are `type:u8 | identity:u64 | request:u32 | payload | crc:u16`, little-endian.
+CRC-16/CCITT-FALSE (polynomial `0x1021`, initial `0xffff`, no reflection or final XOR) covers the
+header and payload. The type determines the exact length; maximum is 23 decoded bytes or
+48 wire bytes. CRC detects corruption and the tokens identify sessions; neither authenticates a peer.
+
+| Type | Direction | Identity and request | Exact payload |
+|---|---|---|---|
+| `01` HELLO | Host → board | Nonzero host nonce; request 0 | Empty |
+| `02` CHALLENGE | Board → host | Echo HELLO identity and request | Nonzero board-generated token u64 |
+| `03` CONFIG | Host → board | Board token; request 1 | Mode ASCII `X`, `Y`, `Z`, `B` or `E` |
+| `04` CONFIG_ACK | Board → host | Echo CONFIG identity and request | Selected mode, one byte |
+| `05` COMMAND | Host → board | Board token; request 2 onward | Existing 7-byte command |
+| `06` ACK | Board → host | Echo COMMAND identity and request | Existing 5-byte ACK |
+| `07` PULSE | Host → board | Board token; next request | Motor mask u8, duration ms u32, signed duty i16 |
+| `08` PULSE_ACK | Board → host | Echo PULSE identity and request | Exact PULSE payload |
+| `09` BENCH_STOP | Host → board | Board token; next request or one beyond it | Empty |
+| `0a` BENCH_STOPPED | Board → host | Echo BENCH_STOP identity and request | Empty; confirms settled zero duty |
+
+On COM open the bridge purges host buffers. HELLO retires the previous device session, disarms,
+resets the device sequence to 1 and requires settled zero duty on all eight LEDC inputs
+before CHALLENGE. A new token prevents queued frames from a prior session or a previous boot
+from completing startup. CONFIG is allowed once, while disarmed and zero-verified. `X` selects
+M1/M2, `Y` selects M3/M4, and `Z` selects all four. X/Y retain one-wheel turns; Z retains the
+existing four-motor mapping. The next command must be STOP, sequence 1. A successful STOP ACK
+also requires settled zero readback. Only then can the bridge announce TCP ready. No automatic ARM
+or motion replay occurs.
+
+Only one ordinary exchange may be outstanding. Request IDs advance without wrap; the existing 16-bit
+command sequence advances independently and wraps. Every ACK must match the outer type/token/ID
+and inner opcode/sequence/status/armed state. Malformed, wrong or additional replies fault the
+bridge session. Invalid incoming device frames, wrong session/sequence and live CONFIG cause
+neutral output and retire the session. A new `!` abandons an unfinished frame without allowing it
+to complete; the firmware stops on malformed or expired partial input and can parse the next HELLO.
+Normal STOP disarms and permits a later explicit ARM in the same healthy session. A
+valid neutral DRIVE stays armed and refreshes the Gate; repeated neutral does not rewrite PWM.
+
+The exchange budget remains 350 ms. The firmware services one framed reply without waiting for
+the USB TX buffer, retaining its unsent suffix for at most 100 ms from serialization. An expired
+reply retires the session and fences the output. A deadline is a failed exchange; the firmware
+never retries a received command. TX pressure and short writes are logged once per affected reply
+on a separate UART0 (GPIO43 TX, 115200 baud), along with bounded fault events. A successful buffer
+write indicates acceptance by the driver; only the correlated reply at the host confirms delivery.
+Firmware applies the existing 100 ms freshness limit from
+the observed start of a frame; the 300 ms nonzero DRIVE lease and 600 ms armed watchdog run
+independently of the host. A USB unplug seen by firmware also retires the session. On fault or
+graceful bridge exit, the bridge attempts STOP before closing COM. If Windows or the USB link
+cannot deliver it, the firmware deadlines are the fallback. PWM readback measures duty, not
+wheel position or brake effectiveness.
+
+`B` and `E` select exclusive USB maintenance sessions. The serial OS handle is exclusive
+between the bridge and tester; changing the firmware session type requires a fresh HELLO,
+configuration and confirmed startup STOP. The board accepts PULSE only while confirmed
+neutral and disarmed in maintenance. Every nonzero mask from `0x01` to `0x0f` is allowed
+(bit 0 selects M1). Duty must be nonzero with magnitude at most 255. The host chooses a
+finite maximum; the board caps duration at 1000 ms in `B` and 10000 ms in `E`.
+PULSE arms nothing. Explicit ARM and the first valid DRIVE follow; both DRIVE duty
+fields must equal the prepared signed duty. The board starts its absolute timer on
+the first accepted DRIVE and later DRIVE frames only refresh the motion lease.
+On expiry the board disarms, writes zero and refuses further DRIVE for that pulse.
+
+BENCH_STOP cuts PWM before waiting on a preceding reply and invalidates the pulse.
+It may skip one request ID for a command whose write was canceled. The host can discard
+only that canceled command's correlated reply while awaiting BENCH_STOPPED. Once STOP is
+confirmed both sides restart the inner command sequence at 1; the outer request count
+continues. The next pulse requires a new operator command. On any unconfirmed STOP, the
+tester reports the failure and exits; the lease and watchdog still apply.
 
 ## Dedicated BENCH build
 

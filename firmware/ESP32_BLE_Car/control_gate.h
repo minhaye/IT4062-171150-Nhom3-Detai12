@@ -1,3 +1,6 @@
+#ifndef IT4062_BENCH
+#define IT4062_BENCH 1
+#endif
 #pragma once
 #include <stdint.h>
 #include <stddef.h>

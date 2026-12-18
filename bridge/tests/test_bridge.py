@@ -237,8 +237,8 @@ class SessionTests(Base):
         await client.recv_reply()
         await client.close()
         self.assertTrue(await self.wait_for(lambda: self.h.clients[0].writes[-1][1] == ble.STOP
-                                            and len(self.h.clients[0].writes) >= 4))
-        self.assertFalse(self.h.clients[0].armed)
+                                            and len(self.h.clients[0].writes) >= 4
+                                            and not self.h.clients[0].armed))
 
     async def test_second_client_rejected_then_new_session_after_first_ends(self):
         await self.start()

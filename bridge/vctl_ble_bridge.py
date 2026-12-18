@@ -1,9 +1,9 @@
-"""VCTL physical-vehicle bridge: private TCP link (VM) -> BLE V1 car (Windows host).
+"""VCTL physical-vehicle bridge: private TCP link (VM) -> USB or BLE car (Windows host).
 
 This process is NOT a VCTL peer. It does no authentication, sequencing or epoch logic;
 the Linux Vehicle Agent (PhysicalBackend) owns all of that. The bridge only:
   * accepts exactly one TCP client at a time on a private interface,
-  * turns each request into exactly one BLE V1 exchange (one in flight, no pipelining),
+  * turns each forwarded request into one device exchange (one in flight, no pipelining),
   * returns exactly one reply per request (success, rejection or "superseded"),
   * attempts STOP and closes everything on any uncertainty. It never retries or replays motion.
 
@@ -88,16 +88,18 @@ class _Request:
 
 
 class Session:
-    """One TCP client, one BLE session. Created fresh per connection; never reused."""
+    """One TCP client, one device session. Created fresh per connection; never reused."""
 
-    def __init__(self, reader, writer, client_factory, mock, idle_stop_s, startup_timeout):
+    def __init__(self, reader, writer, client_factory, mock, idle_stop_s, startup_timeout,
+                 car_type, transport):
         self.reader, self.writer = reader, writer
         self.client_factory, self.mock, self.idle_stop_s = client_factory, mock, idle_stop_s
         self.client = None
         self.car = None
         self.ready = False
         self.startup_timeout = startup_timeout
-        self.startup_phase = "scan/connect/GATT discovery"
+        self.car_type, self.transport = car_type, transport
+        self.startup_phase = "scan/connect/GATT discovery" if transport == "BLE" else "COM open"
         self.last_id = 0
         self.pending = None        # latest unsent ARM/DRIVE/PING (one slot)
         self.stop_req = None       # latest unsent STOP (priority slot)
@@ -128,41 +130,45 @@ class Session:
     # ---- lifecycle ----------------------------------------------------------------
     async def _start(self):
         self.client = await self.client_factory()
-        self.car = ble.BleCar(self.client)
-        self.startup_phase = "ACK subscription"
-        LOG.info("BLE connected and GATT discovery complete; subscribing for ACKs")
-        await self.car.start(on_subscribed=self._start_stop)
+        self.car = self.car_type(self.client)
+        self.car.on_link_lost = self.wake.set
+        self.startup_phase = "ACK subscription" if self.transport == "BLE" else "USB challenge/motor mode"
+        LOG.info("%s connected; starting %s", self.transport, self.startup_phase)
+        await self.car.start(on_startup_stop=self._start_stop)
 
     def _start_stop(self):
         self.startup_phase = "startup STOP ACK"
-        LOG.info("BLE subscription complete; sending startup STOP (%.0f ms ACK budget)", ble.ACK_TIMEOUT * 1000)
+        LOG.info("%s sending startup STOP (%.0f ms ACK budget)", self.transport, ble.ACK_TIMEOUT * 1000)
 
     async def run(self):
         started = time.monotonic()
+        tasks = set()
         try:
             try:
-                LOG.info("BLE startup beginning (%.0f ms total)", self.startup_timeout * 1000)
-                await asyncio.wait_for(self._start(), self.startup_timeout)
+                LOG.info("%s startup beginning (%.0f ms total)", self.transport, self.startup_timeout * 1000)
+                async with asyncio.timeout(self.startup_timeout):
+                    await self._start()
             except Exception as exc:
                 elapsed = (time.monotonic() - started) * 1000
-                LOG.error("BLE startup failed phase=%s elapsed=%.0fms budget=%.0fms error=%r",
-                          self.startup_phase, elapsed, self.startup_timeout * 1000, exc)
+                LOG.error("%s startup failed phase=%s elapsed=%.0fms budget=%.0fms error=%r",
+                          self.transport, self.startup_phase, elapsed, self.startup_timeout * 1000, exc)
                 await self._status_quiet(E_START)
                 return
             self.ready = True
-            LOG.info("BLE startup STOP confirmed elapsed=%.0fms", (time.monotonic() - started) * 1000)
+            LOG.info("%s startup STOP confirmed elapsed=%.0fms", self.transport,
+                     (time.monotonic() - started) * 1000)
             await self._status(E_OK)
             tasks = {asyncio.create_task(self._read_loop()), asyncio.create_task(self._work_loop())}
-            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 if task.exception() and not isinstance(task.exception(), _Fatal):
                     LOG.error("session task failed: %r", task.exception())
         except _Fatal as exc:
             LOG.warning("session ended: %s", exc)
         finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
             await self._teardown()
 
     async def _status_quiet(self, err):
@@ -234,7 +240,7 @@ class Session:
             self.pending = req
         self.wake.set()
 
-    # ---- execution (one BLE exchange at a time) -------------------------------------
+    # ---- execution (one device exchange at a time) ----------------------------------
     def _next(self):
         if self.stop_req:
             req, self.stop_req = self.stop_req, None
@@ -249,6 +255,11 @@ class Session:
             if req is not None:
                 await self._execute(req)
                 continue
+            if self.car.link_error is not None:
+                LOG.error("%s link fault: %r", self.transport, self.car.link_error)
+                self.ready = False
+                await self._status_quiet(E_DEVICE)
+                raise _Fatal("device fault")
             timeout = None
             if self._armed() and self.last_motion is not None:
                 timeout = max(0.0, self.last_motion + self.idle_stop_s - time.monotonic())
@@ -274,8 +285,8 @@ class Session:
             else:
                 result = await self.car.ping()
         except Exception as exc:
-            LOG.error("BLE exchange failed op=%d id=%d left=%d right=%d ack_budget_ms=%.0f: %r",
-                      req.op, req.id, req.left, req.right, ble.ACK_TIMEOUT * 1000, exc)
+            LOG.error("%s exchange failed op=%d id=%d left=%d right=%d ack_budget_ms=%.0f: %r",
+                      self.transport, req.op, req.id, req.left, req.right, ble.ACK_TIMEOUT * 1000, exc)
             await self._device_fault(req)
             raise _Fatal("device fault")
         if req.op in (ble.ARM, ble.DRIVE):
@@ -314,21 +325,24 @@ class Session:
 
 
 class Bridge:
-    def __init__(self, client_factory, mock=False, idle_stop_s=0.45, startup_timeout=START_TIMEOUT):
+    def __init__(self, client_factory, mock=False, idle_stop_s=0.45, startup_timeout=START_TIMEOUT,
+                 *, car_type=ble.BleCar, transport="BLE"):
         self.client_factory, self.mock, self.idle_stop_s = client_factory, mock, idle_stop_s
-        self.active = False
+        self.active = None
         self.startup_timeout = startup_timeout
+        self.car_type, self.transport = car_type, transport
 
     async def handle(self, reader, writer):
         if self.active:                       # exactly one authorised VM client/session at a time
             LOG.warning("rejecting second client")
             writer.close()
             return
-        self.active = True
+        self.active = asyncio.current_task()
         try:
-            await Session(reader, writer, self.client_factory, self.mock, self.idle_stop_s, self.startup_timeout).run()
+            await Session(reader, writer, self.client_factory, self.mock, self.idle_stop_s,
+                          self.startup_timeout, self.car_type, self.transport).run()
         finally:
-            self.active = False
+            self.active = None
 
     async def serve(self, host, port):
         validate_listen_host(host)
@@ -413,10 +427,14 @@ def real_client_factory(name, address, scan_timeout, *, disconnected_callback=No
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="VCTL TCP -> BLE V1 bridge (one client, bench use only)")
+    parser = argparse.ArgumentParser(description="VCTL TCP -> USB Serial or BLE V1 bridge (one client)")
     parser.add_argument("--listen-host", default="127.0.0.1", help="private interface IP (wildcards refused)")
     parser.add_argument("--listen-port", type=int, default=9500)
-    parser.add_argument("--mock", action="store_true", help="no BLE: simulated ACKs, nothing can move")
+    device = parser.add_mutually_exclusive_group()
+    device.add_argument("--mock", action="store_true", help="simulated ACKs, nothing can move")
+    device.add_argument("--usb-port", type=str.strip, help="Serial port for the ESP32-S3 native USB connector")
+    parser.add_argument("--motor-mode", type=str.upper, choices=("X", "Y", "Z"),
+                        help="USB motor mode (default: Z)")
     parser.add_argument("--mock-ack-ms", type=int, default=90)
     parser.add_argument("--mock-start-ms", type=int, default=0, help="simulate BLE discovery delay in mock mode")
     parser.add_argument("--ble-name", default=ble.NAME)
@@ -435,7 +453,21 @@ def main(argv=None):
         parser.error(str(exc))
     if not 0 <= args.mock_start_ms <= int(START_TIMEOUT * 1000) or (args.mock_start_ms and not args.mock):
         parser.error("--mock-start-ms requires mock mode and must be within the startup budget")
-    if args.mock:
+    if args.usb_port == "":
+        parser.error("--usb-port must name the ESP32-S3 serial port")
+    if args.motor_mode and args.usb_port is None:
+        parser.error("--motor-mode requires --usb-port")
+    car_type, transport = ble.BleCar, "BLE"
+    if args.usb_port is not None:
+        import usb_car
+        try:
+            import serial
+        except ImportError:
+            parser.error('USB mode requires pyserial: python -m pip install "pyserial>=3.5,<4"')
+        factory = usb_car.client_factory(args.usb_port, args.motor_mode or "Z", serial)
+        car_type, transport = usb_car.UsbCar, "USB"
+        print(f"REAL USB MODE: {args.usb_port}, motor mode {args.motor_mode or 'Z'}", flush=True)
+    elif args.mock:
         async def factory():
             await asyncio.sleep(args.mock_start_ms / 1000)
             return SimBleClient(args.mock_ack_ms / 1000)
@@ -443,13 +475,19 @@ def main(argv=None):
     else:
         factory = real_client_factory(args.ble_name, args.ble_address, args.scan_timeout)
         print("REAL BLE MODE: bench only, wheels lifted, physical power cutoff within reach", flush=True)
-    bridge = Bridge(factory, mock=args.mock, idle_stop_s=args.idle_stop_ms / 1000.0)
+    bridge = Bridge(factory, mock=args.mock, idle_stop_s=args.idle_stop_ms / 1000.0,
+                    car_type=car_type, transport=transport)
 
     async def run():
         server = await bridge.serve(args.listen_host, args.listen_port)
         print(f"listening on {args.listen_host}:{args.listen_port}", flush=True)
         async with server:
-            await server.serve_forever()
+            try:
+                await server.serve_forever()
+            finally:
+                if bridge.active is not None:
+                    bridge.active.cancel()
+                    await asyncio.gather(bridge.active, return_exceptions=True)
     try:
         asyncio.run(run())
     except KeyboardInterrupt:

@@ -464,16 +464,26 @@ clean:
 check-firmware-sketches:
 	python3 firmware/sync_drive_headers.py --check
 
-test-firmware-native: check-firmware-sketches build/tests/test_firmware_gate build/tests/test_firmware_outputs build/tests/test_firmware_bench
+test-firmware-native: check-firmware-sketches build/tests/test_firmware_gate build/tests/test_firmware_outputs build/tests/test_firmware_bench build/tests/test_firmware_usb_frames build/tests/usb_session_harness
 	@./build/tests/test_firmware_gate
 	@./build/tests/test_firmware_outputs
 	@./build/tests/test_firmware_bench
+	@./build/tests/test_firmware_usb_frames
+	@timeout 60s python3 -W error::ResourceWarning firmware/tests/test_usb_integration.py build/tests/usb_session_harness
+
+build/tests/test_firmware_usb_frames: firmware/tests/test_usb_frames.cpp firmware/ESP32_BLE_Car/usb_session.h firmware/ESP32_BLE_Car/usb_frames.h firmware/ESP32_BLE_Car/usb_pulse.h firmware/ESP32_BLE_Car/bench_run.h firmware/ESP32_BLE_Car/drive_mode.h firmware/ESP32_BLE_Car/control_gate.h firmware/ESP32_BLE_Car/src/it4062_drive/motor_outputs.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -Ifirmware/ESP32_BLE_Car $< -o $@
+
+build/tests/usb_session_harness: firmware/tests/usb_session_harness.cpp firmware/ESP32_BLE_Car/usb_session.h firmware/ESP32_BLE_Car/usb_frames.h firmware/ESP32_BLE_Car/usb_pulse.h firmware/ESP32_BLE_Car/bench_run.h firmware/ESP32_BLE_Car/drive_mode.h firmware/ESP32_BLE_Car/control_gate.h firmware/ESP32_BLE_Car/src/it4062_drive/motor_outputs.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -Ifirmware/ESP32_BLE_Car $< -o $@
 
 build/tests/test_firmware_gate: firmware/tests/test_gate.cpp firmware/ESP32_BLE_Car/control_gate.h
 	@mkdir -p build/tests
 	$(CXX) $(CXXFLAGS) -Ifirmware/ESP32_BLE_Car $< -o $@
 
-build/tests/test_firmware_outputs: firmware/tests/test_motor_outputs.cpp $(wildcard firmware/libraries/It4062Drive/src/*.h) firmware/ESP32_BLE_Car/control_gate.h firmware/ESP32_BLE_Car/session_mailbox.h
+build/tests/test_firmware_outputs: firmware/tests/test_motor_outputs.cpp $(wildcard firmware/libraries/It4062Drive/src/*.h) firmware/ESP32_BLE_Car/control_gate.h firmware/ESP32_BLE_Car/session_mailbox.h firmware/ESP32_BLE_Car/drive_mode.h
 	@mkdir -p build/tests
 	$(CXX) $(CXXFLAGS) -Ifirmware/ESP32_BLE_Car -Ifirmware/libraries/It4062Drive/src $< -o $@
 

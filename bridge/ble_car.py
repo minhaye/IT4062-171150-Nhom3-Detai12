@@ -35,10 +35,8 @@ def encode(op, seq, left=0, right=0):
     return COMMAND.pack(op, seq, left, right)
 
 
-class BleCar:
+class DeviceCar:
     """One connection, one in-flight command, no reconnect or queued motion."""
-    cmd_uuid = CMD
-    ack_uuid = ACK
     ack_timeout = ACK_TIMEOUT
     encode_command = staticmethod(encode)
 
@@ -50,38 +48,25 @@ class BleCar:
     def __init__(self, client):
         self.client = client
         self.seq = 1
-        self.waiter = None
+        self.in_flight = False
         self.failed = False
         self.armed = False
-
-    async def start(self, *, on_subscribed=None):
-        await self.client.start_notify(self.ack_uuid, self._notification)
-        if on_subscribed is not None:
-            on_subscribed()
-        await self.stop()  # startup fence; never assume the hardware is armed
-
-    def _notification(self, _sender, data):
-        if self.waiter is not None and not self.waiter.done():
-            self.waiter.set_result(bytes(data))
-        else:
-            self.failed = True  # unexpected/duplicate reply
+        self.link_error = None
+        self.on_link_lost = None
 
     async def exchange(self, op, left=0, right=0):
         if self.failed or not self.client.is_connected:
             raise ProtocolError("link/session unavailable; reconnect manually")
-        if self.waiter is not None:
+        if self.in_flight:
             raise ProtocolError("only one command may be in flight")
         seq = self.seq
         payload = self.encode_command(op, seq, left, right)
-        self.waiter = asyncio.get_running_loop().create_future()
+        self.in_flight = True
         start = time.monotonic()
 
-        async def send_and_wait():
-            await self.client.write_gatt_char(self.cmd_uuid, payload, response=True)
-            return await self.waiter
-
         try:
-            raw = await asyncio.wait_for(send_and_wait(), self.ack_timeout)
+            async with asyncio.timeout(self.ack_timeout):
+                raw = await self._transact(payload)
             ack_op, ack_seq, status, armed = self.decode_ack(raw, op, seq)
             if (ack_op, ack_seq) != (op, seq) or armed not in (0, 1):
                 raise ProtocolError("invalid ACK identity/state")
@@ -101,9 +86,7 @@ class BleCar:
             self.armed = False
             raise
         finally:
-            if not self.waiter.done():
-                self.waiter.cancel()
-            self.waiter = None
+            self.in_flight = False
 
     async def arm(self):
         return await self.exchange(ARM)
@@ -124,7 +107,7 @@ class BleCar:
         """
         if not self.client.is_connected:
             return
-        if not self.failed and self.waiter is None:
+        if not self.failed and not self.in_flight:
             try:
                 await self.stop()
                 return
@@ -133,8 +116,40 @@ class BleCar:
         self.failed = True
         self.armed = False
         try:
-            await asyncio.wait_for(self.client.write_gatt_char(
-                self.cmd_uuid, self.encode_command(STOP, self.seq, 0, 0),
-                response=True), self.ack_timeout)
+            await asyncio.wait_for(self._send_stop(self.encode_command(STOP, self.seq, 0, 0)),
+                                   self.ack_timeout)
         except Exception:
             pass
+
+
+class BleCar(DeviceCar):
+    cmd_uuid = CMD
+    ack_uuid = ACK
+
+    def __init__(self, client):
+        super().__init__(client)
+        self.waiter = None
+
+    async def start(self, *, on_startup_stop=None):
+        await self.client.start_notify(self.ack_uuid, self._notification)
+        if on_startup_stop is not None:
+            on_startup_stop()
+        await self.stop()  # startup fence; never assume the hardware is armed
+
+    def _notification(self, _sender, data):
+        if self.waiter is not None and not self.waiter.done():
+            self.waiter.set_result(bytes(data))
+        else:
+            self.failed = True  # unexpected/duplicate reply
+
+    async def _transact(self, payload):
+        self.waiter = asyncio.get_running_loop().create_future()
+        try:
+            await self.client.write_gatt_char(self.cmd_uuid, payload, response=True)
+            return await self.waiter
+        finally:
+            self.waiter.cancel()
+            self.waiter = None
+
+    async def _send_stop(self, payload):
+        await self.client.write_gatt_char(self.cmd_uuid, payload, response=True)
