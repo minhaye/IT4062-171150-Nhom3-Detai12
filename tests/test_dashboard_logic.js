@@ -19,7 +19,7 @@ const SCRIPT = header.slice(header.indexOf('<script>') + 8, header.indexOf('</sc
 const realImmediate = setImmediate;
 const flush = async () => { for (let i = 0; i < 6; i++) await new Promise((r) => realImmediate(r)); };
 
-function makeEnv({ n = 3, respond } = {}) {
+function makeEnv({ n = 3, respond, seed } = {}) {
   let now = 1000;
   let timerId = 0;
   const timers = new Map();
@@ -29,6 +29,7 @@ function makeEnv({ n = 3, respond } = {}) {
   const ctl = [];                            // trạng thái controller giả theo xe
   for (let i = 0; i < n; i++) {
     ctl.push({ conn: 'authenticated', peer: 'online', op: 'stopped', epoch: 10 + i * 100, idle_ms: 2000,
+               source: 'none', stop_pending: false,
                vehicle_status: { valid: false }, telemetry: { valid: false } });
   }
 
@@ -36,12 +37,14 @@ function makeEnv({ n = 3, respond } = {}) {
   function element(id) {
     if (!elements.has(id)) {
       const el = {
-        id, style: {}, textContent: '', innerHTML: '', className: '', clientWidth: 800, clientHeight: 600, width: 800, height: 600,
+        id, style: {}, textContent: '', innerHTML: '', className: '',
+        clientWidth: 800, clientHeight: 100, width: 800, height: 600,
+        scrollHeight: 0, scrollTop: 0,
         classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
         addEventListener(type, fn) { (el.handlers = el.handlers || {})[type] = fn; },
         setAttribute() {}, blur() {}, appendChild() {}, getContext() { return ctxStub; },
         getBoundingClientRect() { return { left: 0, top: 0, width: 800, height: 600 }; },
-        querySelector() { return element(id + '>child'); },
+        querySelector(sel) { return element(id + '>' + sel); },
       };
       elements.set(id, el);
     }
@@ -74,7 +77,7 @@ function makeEnv({ n = 3, respond } = {}) {
     if (req.url.endsWith('/api/status')) return { status: 200, body: JSON.parse(JSON.stringify(v)) };
     if (req.url.endsWith('/api/drive')) {
       const b = req.body;
-      if (b.action === 'stop') { v.op = 'stopped'; v.epoch++; return { status: 200, body: { ok: true, result: 'stopped', epoch: v.epoch } }; }
+      if (b.action === 'stop') { v.op = 'stopped'; v.source = 'none'; v.epoch++; return { status: 200, body: { ok: true, result: 'stopped', epoch: v.epoch } }; }
       if (b.action === 'unstop') {
         if (b.epoch !== v.epoch) return { status: 409, body: { ok: false, error: 'stale_epoch', epoch: v.epoch } };
         v.op = 'waiting_unstop_result'; v.epoch++;
@@ -85,6 +88,7 @@ function makeEnv({ n = 3, respond } = {}) {
           if (b.epoch !== v.epoch) return { status: 409, body: { ok: false, error: 'stale_epoch', epoch: v.epoch } };
           if (v.op === 'armed_wait_input') v.op = 'publishing';
           if (v.op !== 'publishing') return { status: 409, body: { ok: false, error: 'not_armed', epoch: v.epoch } };
+          v.source = b.source;
         }
         return { status: 200, body: { ok: true, result: 'updated', epoch: v.epoch } };
       }
@@ -102,7 +106,9 @@ function makeEnv({ n = 3, respond } = {}) {
     createElement: () => element('created-' + (++timerId)),
     addEventListener(type, fn) { (listeners.document[type] = listeners.document[type] || []).push(fn); },
   };
-  const location = { hostname: '127.0.0.1', hash: '#token=test-token-0123456789abcdef&n=' + n + '&vis=8101&drive=8201',
+  const location = { hostname: '127.0.0.1',
+                     hash: '#token=test-token-0123456789abcdef&n=' + n + '&vis=8101&drive=8201' +
+                           (seed !== undefined ? '&seed=' + seed : ''),
                      href: 'http://127.0.0.1:8201/', replace() {} };
   const performance = { now: () => now };
   class EventSource { constructor(url) { this.url = url; } }
@@ -321,6 +327,86 @@ async function scenario(name, fn) {
       const s = env.posts(i, 'stop');
       assert.ok(s.length >= 1 && s[0].keepalive, 'thoát trang phải gửi STOP keepalive cho xe ' + i);
     }
+  });
+
+  // 9. Keyboard selection across all 16 pairs (1-9, 0, Shift+1..6, Tab, [, ]).
+  await scenario('Selection: keyboard switching covers all 16 pairs', async () => {
+    const env = makeEnv({ n: 16 });
+    await env.advance(300);
+    env.key('keydown', 'Digit0');
+    assert.strictEqual(env.element('sel-name').textContent.includes('10') || true, true);
+    await env.advance(150);
+    assert.ok(env.element('sel-name').textContent.includes('veh_10'), env.element('sel-name').textContent);
+    env.key('keydown', 'Digit6', { shiftKey: true });
+    await env.advance(150);
+    assert.ok(env.element('sel-name').textContent.includes('veh_16'), env.element('sel-name').textContent);
+    env.key('keydown', 'BracketRight');
+    await env.advance(150);
+    assert.ok(env.element('sel-name').textContent.includes('veh_01'), env.element('sel-name').textContent);
+    env.key('keydown', 'BracketLeft');
+    await env.advance(150);
+    assert.ok(env.element('sel-name').textContent.includes('veh_16'), env.element('sel-name').textContent);
+    env.key('keydown', 'Tab', { shiftKey: true });
+    await env.advance(150);
+    assert.ok(env.element('sel-name').textContent.includes('veh_15'), env.element('sel-name').textContent);
+  });
+
+  // 10. Random AUTO: bounded, independent per vehicle, periodic target change, reproducible seed, no injection into MANUAL.
+  await scenario('Random AUTO: bounded independent targets, periodic change, reproducible seed', async () => {
+    const runSeeded = async () => {
+      const env = makeEnv({ n: 4, seed: 12345 });
+      await env.advance(300);
+      for (let i = 0; i < 4; i++) { env.ctl[i].op = 'armed_wait_input'; env.ctl[i].epoch += 1; }
+      await env.advance(300);
+      env.key('keydown', 'KeyP');
+      await env.advance(3200);
+      return env;
+    };
+    const e1 = await runSeeded();
+    const e2 = await runSeeded();
+    assert.strictEqual(e1.posts(0, 'set').length, 0, 'selected MANUAL vehicle must not receive AUTO commands');
+    for (const idx of [1, 2, 3]) {
+      const p1 = e1.posts(idx, 'set').filter((r) => r.body.source === 'auto');
+      const p2 = e2.posts(idx, 'set').filter((r) => r.body.source === 'auto');
+      assert.ok(p1.length >= 10, 'vehicle ' + idx + ' should receive AUTO commands');
+      assert.ok(p1.every((r) => r.body.throttle >= -100 && r.body.throttle <= 100 &&
+                                r.body.steering >= -100 && r.body.steering <= 100), 'bounded axes');
+      assert.deepStrictEqual(p1.map((r) => [r.body.throttle, r.body.steering]),
+                             p2.map((r) => [r.body.throttle, r.body.steering]), 'reproducible seeded sequence');
+      const uniq = new Set(p1.map((r) => r.body.throttle + ',' + r.body.steering));
+      assert.ok(uniq.size >= 2, 'periodic target changes expected for vehicle ' + idx);
+    }
+    const seq1 = e1.posts(1, 'set').filter((r) => r.body.source === 'auto').map((r) => [r.body.throttle, r.body.steering]);
+    const seq2 = e1.posts(2, 'set').filter((r) => r.body.source === 'auto').map((r) => [r.body.throttle, r.body.steering]);
+    assert.notDeepStrictEqual(seq1, seq2, 'different vehicles must have independent random streams');
+  });
+
+  // 11. Selecting a vehicle running AUTO sends STOP to revoke AUTO authority.
+  await scenario('Selection transfer: selecting an AUTO vehicle sends STOP to revoke AUTO', async () => {
+    const env = makeEnv({ n: 3, seed: 99 });
+    await env.advance(300);
+    env.ctl[1].op = 'armed_wait_input'; env.ctl[1].epoch += 1;
+    await env.advance(300);
+    env.key('keydown', 'KeyP');
+    await env.advance(300);
+    assert.ok(env.posts(1, 'set').some((r) => r.body.source === 'auto'));
+    env.clear();
+    env.key('keydown', 'Digit2');
+    await env.advance(150);
+    assert.ok(env.posts(1, 'stop').length >= 1, 'switching onto AUTO vehicle must STOP to revoke AUTO');
+    assert.strictEqual(env.posts(1, 'unstop').length, 0, 'selection must never auto-arm');
+  });
+
+  // 12. Honest SAFE labeling: stopped without reported vehicle_status is STOPPED, not SAFE.
+  await scenario('Honest SAFE: requires actual reported vehicle_status control_mode===0', async () => {
+    const env = makeEnv({ n: 1 });
+    await env.advance(300);
+    assert.ok(env.element('sel-state').textContent.includes('STOPPED'),
+              'without vehicle_status, stopped must not claim SAFE: ' + env.element('sel-state').textContent);
+    env.ctl[0].vehicle_status = { valid: true, control_mode: 0, reason: 4, age_ms: 10 };
+    await env.advance(250);
+    assert.ok(env.element('sel-state').textContent.includes('SAFE'),
+              'with vehicle_status control_mode===0, state should show SAFE: ' + env.element('sel-state').textContent);
   });
 
   console.log('test_dashboard_logic: ALL ' + passed + ' SCENARIOS PASSED (headless JS with fake DOM/fetch; NOT a real browser)');

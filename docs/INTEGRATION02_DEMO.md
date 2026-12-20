@@ -31,12 +31,14 @@ Server backpressure remains separate. Test credentials are ephemeral.
 umask 077
 export VCTL_FLEET_DIR="$(mktemp -d)"
 export VCTL_MAP_PORT=8301
-N=3                                           # alternatively 1 or 16
+export VCTL_AUTO_SEED=2026                    # optional reproducible seed for Random AUTO
+N=3                                           # alternatively 1, 8, or 16
 bash scripts/dev/vctl-fleet.sh start "$N"
 bash scripts/dev/vctl-fleet.sh status
 # Open the private URL in "$VCTL_FLEET_DIR/dashboard_url.txt" in a local browser.
+# (For Windows host via SSH: ssh -L 8201:127.0.0.1:8201 ... -L 8301:127.0.0.1:8301 user@VM-IP)
 # Open http://127.0.0.1:8301/ for the read-only map.
-# After STOP ALL and verifying current SAFE/standing still:
+# After STOP ALL (Escape) and verifying current SAFE/standing still:
 bash scripts/dev/vctl-fleet.sh stop
 ```
 

@@ -25,7 +25,7 @@ The GUI supplies local input to the Controller; the CLI is an alternative input 
 | Backend | Status and role |
 |---|---|
 | `SimulatedBackend` | **Implemented and integrated.** Logical/reference targets and SAFE behavior for network/safety regression. No spatial motion; preserve existing behavior. |
-| `PhysicsBackend` | **Planned; model already exists.** Adapt `Physics2DModel` to the same interface and provide actual simulated position, heading and velocity. Required for the final software demo; Agent and map integration is pending. |
+| `SpatialBackend` | **Implemented and integrated.** Combines `SimulatedBackend` + `Physics2DModel` under `--backend spatial` with optional read-only `WebVisualizer` (`VCTL_VISUALIZER_PORT`) and `scripts/dev/vctl-map.py`. |
 | Linux ESP32 backend | **Optional, deferred (HW02–HW06).** A future implementation within the Linux Agent process talks to firmware over a separate device protocol (e.g. UART/USB). The VCTL path stays the same. Merged HW01 is software readiness for asynchronous acceptance and SAFE confirmation, not device or hardware evidence. |
 
 ## Operating modes

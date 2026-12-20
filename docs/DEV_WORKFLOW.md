@@ -65,6 +65,9 @@ make demo-mocks
 | `make test-vehicle-network` | Actual Agent network core, deterministic fake clock/syscalls/Server, partial I/O/deadlines/session cleanup |
 | `make test-vehicle-network-real` | Canonical `vctl-server` + actual Agent networking via harness; Python **mock Controller** for readiness; no safety/backend/E2E |
 | `make test-routing-backpressure` | Stress quan sát, chạy riêng; không thuộc stable regression |
+| `make qualify-spatial-sixteen` | 16 real spatial pairs / 32 TCP endpoints + Fleet Map qualification |
+| `python3 tests/test_demo_fleet_e2e.py` | Real-binary Demo 1 (1 pair) & Demo 2 (3 pairs + Map) E2E via `vctl-fleet.sh` |
+| `python3 tests/benchmark_server_tcp.py` | Reproducible `vctl-server` TCP benchmark (1, 3, 8, 16 pairs); see [SERVER_BENCHMARK_REPORT.md](SERVER_BENCHMARK_REPORT.md) |
 | `make demo-mocks` | Demo 5 bước tự tạo credentials tạm, khởi động/dừng router trên localhost |
 
 See [mock demo limits](M3_SERVER_MOCK_DEMO.md) and [backpressure evidence](M4_BACKPRESSURE_EVIDENCE.md).

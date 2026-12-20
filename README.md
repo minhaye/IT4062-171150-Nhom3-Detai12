@@ -27,7 +27,8 @@ Reviewed baseline: `5de39b45de5c911c2ebb2b9e14e7494a105005c1` (PR #23). Inventor
 | Production Controller: CLI, TCP client, sequencing and telemetry | [`src/controller/`](src/controller/); `make controller` → `build/bin/vctl-controller` |
 | Production Agent: client session, VehicleSafety and logical backend | [`src/vehicle/`](src/vehicle/) and [`src/backends/`](src/backends/); `make vehicle` → `build/bin/vctl-vehicle-agent --backend simulated` (plus normal identity/credential args) |
 | Standalone `Physics2DModel` (not linked into Agent) | [`src/backends/physics_2d_model.cpp`](src/backends/physics_2d_model.cpp); `make test-physics-2d` |
-| Spatial Agent, Controller GUI and supported map/Demo GUI | Planned. Legacy web visualizer source is unbuilt by standard targets and not integrated. |
+| Spatial Agent, Controller Web Drive dashboard, Fleet Map | Implemented (`--backend spatial`, `--drive-port`, `scripts/dev/vctl-fleet.sh`, `scripts/dev/vctl-map.py`). See [INTEGRATION-02 demo](docs/INTEGRATION02_DEMO.md). |
+| Server TCP benchmark | [`tests/benchmark_server_tcp.py`](tests/benchmark_server_tcp.py) and [`docs/SERVER_BENCHMARK_REPORT.md`](docs/SERVER_BENCHMARK_REPORT.md) |
 | Physical vehicle path (BLE V1 car): `--backend physical`, Windows bridge, Controller `--tui` | [`src/backends/physical_backend.cpp`](src/backends/physical_backend.cpp), [`bridge/`](bridge/), [`src/controller/tui_*.hpp`](src/controller/); `make test-bridge test-physical-backend test-physical-e2e test-tui test-controller-tui`. Mock evidence only; the car is NOT TESTED. |
 | Linux ESP32 backend and firmware | Optional; HW02–HW06 deferred. No hardware prerequisite for software acceptance. |
 

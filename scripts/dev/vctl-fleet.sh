@@ -7,7 +7,8 @@
 #
 # Biến môi trường tùy chọn: VCTL_BIN_DIR (build/bin), VCTL_FLEET_DIR (thư mục chạy),
 #   VCTL_SERVER_PORT (9000), VCTL_VIS_BASE (8101), VCTL_DRIVE_BASE (8201),
-#   VCTL_MAP_PORT (unset = individual viewers only; e.g. 8301 starts one fleet map).
+#   VCTL_MAP_PORT (unset = individual viewers only; e.g. 8301 starts one fleet map),
+#   VCTL_AUTO_SEED (optional non-negative integer seed appended to dashboard URL for reproducible Random AUTO).
 # Mọi cổng HTTP chỉ bind 127.0.0.1. PSK và token sinh ngẫu nhiên mỗi lần start, nằm trong
 # thư mục chạy (chmod 700/600, ngoài git). URL có token chỉ ghi vào dashboard_url.txt.
 # Backend mô phỏng không gian (--backend spatial): KHÔNG phải xe/hardware thật; mỗi Agent chỉ mô phỏng xe của mình
@@ -23,9 +24,21 @@ SERVER_PORT="${VCTL_SERVER_PORT:-9000}"
 VIS_BASE="${VCTL_VIS_BASE:-8101}"
 DRIVE_BASE="${VCTL_DRIVE_BASE:-8201}"
 MAP_PORT="${VCTL_MAP_PORT:-}"
+AUTO_SEED="${VCTL_AUTO_SEED:-}"
 MAX_N=16
 
 die() { echo "[vctl-fleet] LỖI: $*" >&2; exit 1; }
+
+die_port_busy() {
+  local p="$1" info=""
+  if command -v ss >/dev/null 2>&1; then
+    info="$(ss -H -ltnp "sport = :$p" 2>/dev/null || true)"
+  fi
+  if [[ -n "$info" ]]; then
+    die "cổng $p đang bị chiếm ($info). Không tự ý kill tiến trình đang chạy; hãy đổi cổng bằng: VCTL_SERVER_PORT=<port> VCTL_VIS_BASE=<port> VCTL_DRIVE_BASE=<port>"
+  fi
+  die "cổng $p đang bị chiếm. Hãy đổi cổng bằng: VCTL_SERVER_PORT=<port> VCTL_VIS_BASE=<port> VCTL_DRIVE_BASE=<port>"
+}
 
 rand_hex() { head -c "$1" /dev/urandom | od -An -tx1 | tr -d ' \n'; }
 
@@ -140,6 +153,9 @@ start() {
   (( VIS_BASE + n - 1 < DRIVE_BASE || DRIVE_BASE + n - 1 < VIS_BASE )) || die "dải cổng visualizer và drive bị chồng nhau"
   (( (SERVER_PORT < VIS_BASE || SERVER_PORT >= VIS_BASE + n) &&
      (SERVER_PORT < DRIVE_BASE || SERVER_PORT >= DRIVE_BASE + n) )) || die "cổng server bị chồng nhau"
+  if [[ -n "$AUTO_SEED" ]]; then
+    [[ "$AUTO_SEED" =~ ^[0-9]{1,10}$ ]] || die "VCTL_AUTO_SEED phải là số nguyên không âm (0..9999999999)"
+  fi
   for b in vctl-server vctl-vehicle-agent vctl-controller; do
     [[ -x "$BIN/$b" ]] || die "thiếu $BIN/$b — chạy 'make all' (cần libssl-dev) trước"
   done
@@ -151,13 +167,13 @@ start() {
   # Cổng phải trống: nếu không, một tiến trình lạ có thể trả lời thay (hoặc start lỗi khó hiểu).
   local p
   for p in "$SERVER_PORT" $(seq "$VIS_BASE" $((VIS_BASE + n - 1))) $(seq "$DRIVE_BASE" $((DRIVE_BASE + n - 1))); do
-    ! port_open "$p" || die "cổng $p đang bị chiếm"
+    ! port_open "$p" || die_port_busy "$p"
   done
   if [[ -n "$MAP_PORT" ]]; then
     is_port "$MAP_PORT" || die "cổng map không hợp lệ"
     (( MAP_PORT != SERVER_PORT && (MAP_PORT < VIS_BASE || MAP_PORT >= VIS_BASE + n) &&
        (MAP_PORT < DRIVE_BASE || MAP_PORT >= DRIVE_BASE + n) )) || die "cổng map bị chồng nhau"
-    ! port_open "$MAP_PORT" || die "cổng $MAP_PORT đang bị chiếm"
+    ! port_open "$MAP_PORT" || die_port_busy "$MAP_PORT"
   fi
 
   cat /proc/sys/kernel/random/boot_id > "$RUN/boot-id"
@@ -211,34 +227,103 @@ start() {
       > "$RUN/controller_$id.log" 2>&1 < /dev/null 9>&- &
     record_child "$!" "controller_$id"
   done
-  # Chờ mọi cổng HTTP mở; nếu tiến trình chết sớm thì báo ngay thay vì treo.
-  local deadline=$((SECONDS + 15)) pid role stamp
-  for p in $(seq "$VIS_BASE" $((VIS_BASE + n - 1))) $(seq "$DRIVE_BASE" $((DRIVE_BASE + n - 1))); do
-    until port_open "$p"; do
-      (( SECONDS < deadline )) || die "cổng $p không mở sau 15 giây (xem log trong $RUN)"
-      (( ! interrupted )) || exit 130
-      while read -r pid role stamp; do is_ours "$pid" "$stamp" || die "$role đã thoát sớm (xem $RUN/${role}.log)"; done < "$RUN/pids"
-      sleep 0.2
-    done
-  done
-  # Sẵn sàng thật: mỗi Controller đã xác thực với Server VÀ thấy Vehicle online (cổng mở chưa đủ).
-  local resp
-  for ((i = 0; i < n; i++)); do
-    until resp="$(http_status $((DRIVE_BASE + i)) "$token")" &&
-          python3 -c 'import json, sys
-head, _, body = sys.stdin.read().partition("\r\n\r\n")
-try:
-    status = json.loads(body)
-    ready = head.startswith("HTTP/1.1 200 ") and status.get("conn") == "authenticated" and status.get("peer") == "online"
-except (ValueError, AttributeError):
-    ready = False
-sys.exit(not ready)' <<< "$resp"; do
-      (( SECONDS < deadline + 15 )) || die "cặp $((i + 1)) chưa sẵn sàng (xác thực/peer online) sau 30 giây (xem $RUN/controller_$(printf '%02d' $((i + 1))).log)"
-      (( ! interrupted )) || exit 130
-      while read -r pid role stamp; do is_ours "$pid" "$stamp" || die "$role đã thoát sớm (xem $RUN/${role}.log)"; done < "$RUN/pids"
-      sleep 0.3
-    done
-  done
+  # Chờ mọi cổng HTTP mở và mỗi Controller xác thực + thấy Vehicle online trong một tiến trình Python duy nhất
+  # (tránh fork hàng trăm subprocess bash/python gây nghẽn trên CI khi N=16). Token đọc từ file, không qua argv.
+  python3 - "$RUN" "$n" "$VIS_BASE" "$DRIVE_BASE" <<'PY' || exit $?
+import http.client
+import json
+from pathlib import Path
+import signal
+import socket
+import sys
+import time
+
+run = Path(sys.argv[1])
+n = int(sys.argv[2])
+vis_base = int(sys.argv[3])
+drive_base = int(sys.argv[4])
+
+interrupted = False
+def on_sig(_sig, _frame):
+    global interrupted
+    interrupted = True
+signal.signal(signal.SIGINT, on_sig)
+signal.signal(signal.SIGTERM, on_sig)
+
+boot_id = (run / "boot-id").read_text().strip()
+token = (run / "token").read_text().strip()
+children = []
+for line in (run / "pids").read_text().splitlines():
+    parts = line.split()
+    if len(parts) == 3:
+        children.append((int(parts[0]), parts[1], parts[2]))
+
+def check_children():
+    if interrupted:
+        sys.exit(130)
+    if Path("/proc/sys/kernel/random/boot_id").read_text().strip() != boot_id:
+        sys.exit(1)
+    for pid, role, stamp in children:
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+            if fields[0] in ("Z", "X") or fields[19] != stamp:
+                raise FileNotFoundError
+        except (FileNotFoundError, IndexError, ProcessLookupError):
+            print(f"[vctl-fleet] LỖI: {role} đã thoát sớm (xem {run}/{role}.log)", file=sys.stderr)
+            sys.exit(1)
+
+start_ts = time.monotonic()
+port_deadline = start_ts + 15.0
+ready_deadline = start_ts + 30.0
+
+pending_ports = [vis_base + i for i in range(n)] + [drive_base + i for i in range(n)]
+while pending_ports:
+    check_children()
+    still = []
+    for p in pending_ports:
+        try:
+            with socket.create_connection(("127.0.0.1", p), timeout=0.25):
+                pass
+        except OSError:
+            still.append(p)
+    pending_ports = still
+    if pending_ports:
+        if time.monotonic() >= port_deadline:
+            print(f"[vctl-fleet] LỖI: cổng {pending_ports[0]} không mở sau 15 giây (xem log trong {run})", file=sys.stderr)
+            sys.exit(1)
+        time.sleep(0.05)
+
+pending_pairs = list(range(n))
+while pending_pairs:
+    check_children()
+    still = []
+    for i in pending_pairs:
+        port = drive_base + i
+        ready = False
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1.5)
+            try:
+                conn.request("GET", "/api/status", headers={"X-VCTL-Token": token})
+                resp = conn.getresponse()
+                body = resp.read()
+                if resp.status == 200:
+                    st = json.loads(body)
+                    ready = st.get("conn") == "authenticated" and st.get("peer") == "online"
+            finally:
+                conn.close()
+        except (OSError, ValueError, http.client.HTTPException):
+            ready = False
+        if not ready:
+            still.append(i)
+    pending_pairs = still
+    if pending_pairs:
+        if time.monotonic() >= ready_deadline:
+            i = pending_pairs[0]
+            print(f"[vctl-fleet] LỖI: cặp {i + 1} chưa sẵn sàng (xác thực/peer online) sau 30 giây (xem {run}/controller_{i + 1:02d}.log)", file=sys.stderr)
+            sys.exit(1)
+        time.sleep(0.1)
+PY
+  local deadline=$((SECONDS + 3)) pid role stamp
   local dashboard_vis="$VIS_BASE"
   if [[ -n "$MAP_PORT" ]]; then
     # Dashboard WASD đọc vị trí xe từ viewer của từng Agent (SSE), nên vẫn cần cổng VIS_BASE khi bật map.
@@ -258,6 +343,9 @@ sys.exit(not ready)' <<< "$resp"; do
     echo "[vctl-fleet] Map: $(<"$RUN/map_url.txt")"
   fi
   local url="http://127.0.0.1:$DRIVE_BASE/#token=$token&n=$n&vis=$dashboard_vis&drive=$DRIVE_BASE"
+  if [[ -n "$AUTO_SEED" ]]; then
+    url+="&seed=$AUTO_SEED"
+  fi
   printf '%s\n' "$url" > "$RUN/dashboard_url.txt"; chmod 600 "$RUN/dashboard_url.txt"
   (( ! interrupted )) || exit 130
   trap - EXIT INT TERM HUP

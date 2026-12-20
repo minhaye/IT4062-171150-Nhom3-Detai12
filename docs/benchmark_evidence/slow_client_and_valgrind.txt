@@ -1,0 +1,98 @@
+=== NATIVE SLOW-CLIENT ISOLATION (test_routing_sustained_tcp.py --mode native --edge 5 --stall 10) ===
+pair16: bad magic => boundary EOF/FAILED; offline control rejected; old seq=1 rejected; new Vehicle got only fresh seq=3; orderly Vehicle EOF => DISCONNECTED
+pressure {'active': [9, 10, 11, 12, 13, 14, 15], 'attempts': {9: 8421, 10: 8421, 11: 8421, 12: 8421, 13: 8421, 14: 8421, 15: 8421}, 'slow_read_bytes': {9: 0, 10: 0, 11: 0, 12: 0, 13: 1274, 14: 1274, 15: 1280}}
+shutdown pid=3316073 launcher_exit=0 proc_gone=True
+before control n=800 median=0.197 p95=0.305 max=1.373 ms
+before receipt_submission n=800 median=0.204 p95=0.312 max=1.381 ms
+before telemetry n=800 median=0.335 p95=0.455 max=1.682 ms
+during control n=1592 median=0.148 p95=0.286 max=0.703 ms
+during receipt_submission n=1592 median=0.156 p95=0.294 max=0.721 ms
+during telemetry n=1592 median=0.291 p95=0.513 max=0.920 ms
+after control n=800 median=0.204 p95=0.307 max=0.402 ms
+after receipt_submission n=800 median=0.211 p95=0.320 max=0.409 ms
+after telemetry n=800 median=0.341 p95=0.482 max=0.799 ms
+PASS bounded sustained TCP workload and isolation (mock peers)
+
+--- Server /proc & ss FD/RSS snapshots (native) ---
+startup-idle	monotonic_ns=1076505568338409	unix_ns=1797694001916596237	pid=3316073	fds=4	uticks=0	sticks=0	CLK_TCK=100
+VmHWM:	    5260 kB
+VmRSS:	    5260 kB
+ss exit=0: State  Recv-Q Send-Q Local Address:Port  Peer Address:PortProcess
+VmHWM:	    5260 kB
+VmRSS:	    5260 kB
+ss exit=0: State  Recv-Q Send-Q Local Address:Port  Peer Address:PortProcess
+all-16-active	monotonic_ns=1076507898155652	unix_ns=1797694004246412918	pid=3316073	fds=36	uticks=0	sticks=0	CLK_TCK=100
+VmHWM:	    7748 kB
+VmRSS:	    7748 kB
+ss exit=0: State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          
+VmHWM:	    7748 kB
+VmRSS:	    7748 kB
+ss exit=0: State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  
+VmHWM:	    7748 kB
+VmRSS:	    7748 kB
+ss exit=0: State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          
+VmHWM:	    7748 kB
+VmRSS:	    7748 kB
+ss exit=0: State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          
+VmHWM:	    7748 kB
+VmRSS:	    7748 kB
+ss exit=0: State     Recv-Q Send-Q Local Address:Port  Peer Address:Port Process                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             
+VmHWM:	    7748 kB
+VmRSS:	    7748 kB
+ss exit=0: State     Recv-Q Send-Q Local Address:Port  Peer Address:Port Process                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               
+VmHWM:	    7748 kB
+VmRSS:	    7748 kB
+ss exit=0: State     Recv-Q Send-Q Local Address:Port  Peer Address:Port Process                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  
+VmHWM:	    7748 kB
+VmRSS:	    7748 kB
+ss exit=0: State     Recv-Q Send-Q Local Address:Port  Peer Address:Port Process                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             
+VmHWM:	    7748 kB
+VmRSS:	    7748 kB
+ss exit=0: State     Recv-Q Send-Q Local Address:Port  Peer Address:Port Process                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             
+VmHWM:	    7748 kB
+VmRSS:	    7748 kB
+ss exit=0: State     Recv-Q Send-Q Local Address:Port  Peer Address:Port Process                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            
+post-load-idle	monotonic_ns=1076527963396816	unix_ns=1797694024311655185	pid=3316073	fds=4	uticks=36	sticks=61	CLK_TCK=100
+VmHWM:	    7748 kB
+VmRSS:	    7748 kB
+ss exit=0: State     Recv-Q Send-Q Local Address:Port  Peer Address:Port Process                                                                                                 
+VmHWM:	    7748 kB
+VmRSS:	    7748 kB
+ss exit=0: State     Recv-Q Send-Q Local Address:Port  Peer Address:Port Process                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  
+VmHWM:	    7748 kB
+VmRSS:	    7748 kB
+ss exit=0: State     Recv-Q Send-Q Local Address:Port  Peer Address:Port Process                                                                                                 
+VmHWM:	    7748 kB
+VmRSS:	    7748 kB
+ss exit=0: State     Recv-Q Send-Q Local Address:Port  Peer Address:Port Process                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  
+VmHWM:	    7748 kB
+VmRSS:	    7748 kB
+ss exit=0: State     Recv-Q Send-Q Local Address:Port  Peer Address:Port Process                                                                                                 
+churn-3-32-connected	monotonic_ns=1076532009384967	unix_ns=1797694028357642214	pid=3316073	fds=36	uticks=37	sticks=63	CLK_TCK=100
+VmHWM:	    7748 kB
+VmRSS:	    7748 kB
+ss exit=0: State     Recv-Q Send-Q Local Address:Port  Peer Address:Port Process                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 
+churn-3-idle	monotonic_ns=1076532043379803	unix_ns=1797694028391637400	pid=3316073	fds=4	uticks=37	sticks=63	CLK_TCK=100
+VmHWM:	    7748 kB
+VmRSS:	    7748 kB
+ss exit=0: State     Recv-Q Send-Q Local Address:Port  Peer Address:Port Process                                                                                                 
+VmHWM:	    7748 kB
+VmRSS:	    7748 kB
+ss exit=0: State     Recv-Q Send-Q Local Address:Port  Peer Address:Port Process                                                                                                 
+
+=== VALGRIND MEMCHECK (test_routing_sustained_tcp.py --mode memcheck --edge 3 --stall 6) ===
+shutdown pid=3316646 launcher_exit=0 proc_gone=True
+before control n=480 median=1.010 p95=1.359 max=2.143 ms
+before receipt_submission n=480 median=1.022 p95=1.370 max=2.149 ms
+before telemetry n=480 median=1.748 p95=2.285 max=3.633 ms
+during control n=952 median=0.808 p95=1.280 max=3.364 ms
+during receipt_submission n=952 median=0.816 p95=1.289 max=3.372 ms
+during telemetry n=952 median=1.631 p95=2.343 max=4.261 ms
+after control n=480 median=0.952 p95=1.411 max=2.145 ms
+after receipt_submission n=480 median=0.964 p95=1.420 max=2.153 ms
+after telemetry n=480 median=1.639 p95=2.215 max=2.704 ms
+PASS bounded sustained TCP workload and isolation (mock peers)
+
+--- Valgrind report ---
+==3316646== FILE DESCRIPTORS: 3 open (3 std) at exit.
+==3316646== ERROR SUMMARY: 0 errors from 0 contexts (suppressed: 0 from 0)

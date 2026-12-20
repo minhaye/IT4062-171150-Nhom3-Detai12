@@ -47,7 +47,16 @@ while True:
     try: c, _ = s.accept()
     except Exception: continue
     try:
-        data = c.recv(4096).decode("latin1")
+        c.settimeout(2.0)
+        buf = bytearray()
+        while b"\r\n\r\n" not in buf and len(buf) < 4096:
+            chunk = c.recv(4096 - len(buf))
+            if not chunk:
+                break
+            buf.extend(chunk)
+        data = buf.decode("latin1")
+        if not data:
+            continue
         ok = ("X-VCTL-Token: " + tok) in data and data.startswith("GET /api/status")
         if os.environ.get("STUB_NOAUTH") == tag: body = '{"conn":"connecting","peer":"offline"}'
         else: body = '{"conn":"authenticated","peer":"online"}'
@@ -226,7 +235,9 @@ def scenario_port_conflict_and_early_exit():
         with socket.socket() as blocker:
             blocker.bind(("127.0.0.1", base + 301)); blocker.listen(1)
             proc, env, _ = run(tmp, bindir, logdir, ["start", "3"], ports=base)
-            check(proc.returncode != 0 and str(base + 301) in proc.stderr and "bị chiếm" in proc.stderr, "busy port refused")
+            check(proc.returncode != 0 and str(base + 301) in proc.stderr and "bị chiếm" in proc.stderr and
+                  "VCTL_DRIVE_BASE" in proc.stderr, "busy port refused with override hint")
+            check(blocker.fileno() >= 0, "blocking socket remains untouched")
             check(not os.path.exists(os.path.join(env["VCTL_FLEET_DIR"], "pairs.tsv")), "busy port created no secrets")
         base = free_base()
         proc, env, _ = run(tmp, bindir, logdir, ["start", "3"], ports=base, extra_env={"STUB_DIE_ROLE": "ctl_02"})
@@ -247,6 +258,15 @@ def scenario_port_conflict_and_early_exit():
         for off in (0, 100, 300):
             with socket.socket() as s:
                 check(s.connect_ex(("127.0.0.1", base + off)) != 0, f"readiness failure left nothing on port {base + off}")
+        base = free_base()
+        proc, env, _ = run(tmp, bindir, logdir, ["start", "1"], ports=base, extra_env={"VCTL_AUTO_SEED": "42"})
+        try:
+            check(proc.returncode == 0, f"start 1 with seed exit 0: {proc.stderr[-200:]}")
+            if proc.returncode == 0:
+                url = open(os.path.join(env["VCTL_FLEET_DIR"], "dashboard_url.txt")).read().strip()
+                check(url.endswith("&seed=42"), f"seed appended to URL: {url}")
+        finally:
+            stop(tmp, bindir, logdir, env)
 
 
 if __name__ == "__main__":

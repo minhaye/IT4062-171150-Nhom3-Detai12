@@ -1,0 +1,7 @@
+git_sha=656578c
+uname=Linux-6.8.0-149-generic-x86_64-with-glibc2.39
+cpu_count=2
+compiler=g++ (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0
+build_flags=-std=c++17 -Wall -Wextra -Wpedantic -O2 -g
+workload=warmup 2.0s + measure 10.0s @ 20 Hz/pair, reps=3
+command=tests/benchmark_server_tcp.py build/bin/vctl-server docs/benchmark_evidence

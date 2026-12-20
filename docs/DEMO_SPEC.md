@@ -26,6 +26,8 @@ Start with three pairs on localhost, then run the three-pair graphical demo on t
 
 Show real movement, correlated target and identity-keyed pose, sustained and released keys, safe selection, independent AUTO, deliberate STOP/rearm, faults and actual LAN loss/recovery. Capture process/socket cleanup and isolate failures as specified in [B05–B08](DEVELOPMENT_ROADMAP.md#implementation-packages). Verify the actual A desktop and B rendering environment; Python/Tk with local Xorg/X11 and a browser on B are proposals.
 
+- **Current candidate implementation:** Use `scripts/dev/vctl-fleet.sh start N` (`N = 1..16`, optional `VCTL_MAP_PORT=8301`, `VCTL_AUTO_SEED=<int>`) for the unified Web Drive dashboard (`src/controller/web_dashboard_assets.hpp`) supporting 1–16 pairs, keyboard selection (`1–9`, `0`, `Shift+1..6`, `[` / `]`, `Tab`), per-vehicle `U` arming, bounded smooth Random AUTO (`P` / per-row `A`), and read-only Fleet Map (`scripts/dev/vctl-map.py`). See [INTEGRATION02_DEMO.md](INTEGRATION02_DEMO.md) and [SERVER_BENCHMARK_REPORT.md](SERVER_BENCHMARK_REPORT.md).
+
 ## Outside the minimum software scope
 
 Physical ESP32 demonstration, HW02–HW06, authoritative intervehicle collision (vehicles may overlap on the map), shared world stepper, route planning, remote map relay and browser control. Wall/static-obstacle collision and latched fault remain in scope. No new VCTL pose fields, STOP ACK, dynamic pairing, instantaneous remote stop claim or new GUI networking client. Separate academic requirements or commitments need explicit confirmation.
