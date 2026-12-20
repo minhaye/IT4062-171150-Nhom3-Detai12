@@ -8,7 +8,8 @@
 # Biến môi trường tùy chọn: VCTL_BIN_DIR (build/bin), VCTL_FLEET_DIR (thư mục chạy),
 #   VCTL_SERVER_PORT (9000), VCTL_VIS_BASE (8101), VCTL_DRIVE_BASE (8201),
 #   VCTL_MAP_PORT (unset = individual viewers only; e.g. 8301 starts one fleet map),
-#   VCTL_AUTO_SEED (optional non-negative integer seed appended to dashboard URL for reproducible Random AUTO).
+#   VCTL_AUTO_SEED (optional non-negative integer seed appended to dashboard URL for reproducible Random AUTO),
+#   VCTL_DEMO_AUTO (0|1, mặc định 0; 1 = chế độ trình diễn mô phỏng tự khởi tạo AUTO cho xe phụ và chuyển quyền tự động giữa xe khỏe mạnh).
 # Mọi cổng HTTP chỉ bind 127.0.0.1. PSK và token sinh ngẫu nhiên mỗi lần start, nằm trong
 # thư mục chạy (chmod 700/600, ngoài git). URL có token chỉ ghi vào dashboard_url.txt.
 # Backend mô phỏng không gian (--backend spatial): KHÔNG phải xe/hardware thật; mỗi Agent chỉ mô phỏng xe của mình
@@ -25,6 +26,7 @@ VIS_BASE="${VCTL_VIS_BASE:-8101}"
 DRIVE_BASE="${VCTL_DRIVE_BASE:-8201}"
 MAP_PORT="${VCTL_MAP_PORT:-}"
 AUTO_SEED="${VCTL_AUTO_SEED:-}"
+DEMO_AUTO="${VCTL_DEMO_AUTO:-0}"
 MAX_N=16
 
 die() { echo "[vctl-fleet] LỖI: $*" >&2; exit 1; }
@@ -155,6 +157,9 @@ start() {
      (SERVER_PORT < DRIVE_BASE || SERVER_PORT >= DRIVE_BASE + n) )) || die "cổng server bị chồng nhau"
   if [[ -n "$AUTO_SEED" ]]; then
     [[ "$AUTO_SEED" =~ ^[0-9]{1,10}$ ]] || die "VCTL_AUTO_SEED phải là số nguyên không âm (0..9999999999)"
+  fi
+  if [[ "$DEMO_AUTO" != "0" && "$DEMO_AUTO" != "1" ]]; then
+    die "VCTL_DEMO_AUTO phải là 0 hoặc 1 (nhận '$DEMO_AUTO')"
   fi
   for b in vctl-server vctl-vehicle-agent vctl-controller; do
     [[ -x "$BIN/$b" ]] || die "thiếu $BIN/$b — chạy 'make all' (cần libssl-dev) trước"
@@ -346,10 +351,19 @@ PY
   if [[ -n "$AUTO_SEED" ]]; then
     url+="&seed=$AUTO_SEED"
   fi
+  if [[ "$DEMO_AUTO" == "1" ]]; then
+    local demo_session
+    demo_session="$(rand_hex 16)"
+    url+="&demo=1&demo_session=$demo_session"
+  fi
   printf '%s\n' "$url" > "$RUN/dashboard_url.txt"; chmod 600 "$RUN/dashboard_url.txt"
   (( ! interrupted )) || exit 130
   trap - EXIT INT TERM HUP
-  echo "[vctl-fleet] đã chạy $n xe (backend mô phỏng). URL riêng: $RUN/dashboard_url.txt"
+  if [[ "$DEMO_AUTO" == "1" ]]; then
+    echo "[vctl-fleet] đã chạy $n xe (backend mô phỏng, VCTL_DEMO_AUTO=1). URL riêng: $RUN/dashboard_url.txt"
+  else
+    echo "[vctl-fleet] đã chạy $n xe (backend mô phỏng). URL riêng: $RUN/dashboard_url.txt"
+  fi
   echo "[vctl-fleet] Dừng: bash $0 stop"
 }
 

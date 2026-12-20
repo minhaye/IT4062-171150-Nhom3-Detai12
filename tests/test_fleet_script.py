@@ -269,9 +269,34 @@ def scenario_port_conflict_and_early_exit():
             stop(tmp, bindir, logdir, env)
 
 
+def scenario_demo_auto():
+    with tempfile.TemporaryDirectory() as tmp:
+        bindir, logdir = setup(tmp)
+        base = free_base()
+        proc, env, _ = run(tmp, bindir, logdir, ["start", "2"], ports=base, extra_env={"VCTL_DEMO_AUTO": "1"})
+        try:
+            check(proc.returncode == 0, f"start 2 with VCTL_DEMO_AUTO=1 exit 0: {proc.stderr[-200:]}")
+            if proc.returncode == 0:
+                url = open(os.path.join(env["VCTL_FLEET_DIR"], "dashboard_url.txt")).read().strip()
+                m = re.search(r"&demo=1&demo_session=([0-9a-f]{32})$", url)
+                check(m is not None, f"demo=1 and 32-hex demo_session appended to URL: {url}")
+                if m:
+                    check(m.group(1) not in proc.stdout + proc.stderr, "demo_session never printed")
+                check("VCTL_DEMO_AUTO=1" in proc.stdout, "demo mode noted in launcher output")
+        finally:
+            stop(tmp, bindir, logdir, env)
+
+        base = free_base()
+        proc_bad, env_bad, _ = run(tmp, bindir, logdir, ["start", "2"], ports=base, extra_env={"VCTL_DEMO_AUTO": "2"})
+        check(proc_bad.returncode != 0 and "VCTL_DEMO_AUTO" in proc_bad.stderr, "invalid VCTL_DEMO_AUTO rejected")
+        check(not os.path.exists(os.path.join(env_bad["VCTL_FLEET_DIR"], "pairs.tsv")),
+              "invalid VCTL_DEMO_AUTO created no secrets")
+
+
 if __name__ == "__main__":
     scenario_validation()
     scenario_port_conflict_and_early_exit()
+    scenario_demo_auto()
     for n in (1, 4, 16):
         scenario_start_stop(n)
     if failures:
