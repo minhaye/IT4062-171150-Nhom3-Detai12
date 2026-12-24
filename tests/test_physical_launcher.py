@@ -366,6 +366,9 @@ def test_ps1_and_config_template():
     assert "pkill" not in ps1 and "killall" not in ps1
     assert "IT4062-CAR" in ps1 and "IT4062-BENCH" in ps1
     assert "vctl-physical.sh" in ps1 and "vctl_ble_bridge.py" in ps1
+    assert "'\\\\''" not in ps1, "double-escaped backslash in single-quote replacement"
+    assert "$ErrorActionPreference = 'Continue'" in ps1
+    assert "teardown STOP not confirmed" in ps1
 
 
 if __name__ == "__main__":

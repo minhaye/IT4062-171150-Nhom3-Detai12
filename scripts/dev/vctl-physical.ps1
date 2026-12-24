@@ -34,6 +34,39 @@ function Write-WarnLine {
     Write-Host "[vctl-physical] WARNING: $Message" -ForegroundColor Yellow
 }
 
+function Invoke-NativeCaptured {
+    param(
+        [string]$Exe,
+        [string[]]$ArgList
+    )
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $raw = & $Exe @ArgList 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    $lines = @()
+    if ($null -ne $raw) {
+        foreach ($item in $raw) {
+            if ($null -ne $item) { $lines += $item.ToString() }
+        }
+    }
+    return [PSCustomObject]@{
+        ExitCode = $code
+        Lines = $lines
+    }
+}
+
+function Format-ProcessArg {
+    param([string]$Value)
+    if ($Value -match '[\s"]') {
+        return '"' + $Value.Replace('"', '\"') + '"'
+    }
+    return $Value
+}
+
 function Test-PrivateIPv4 {
     param([string]$Value)
     if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
@@ -234,20 +267,23 @@ try {
     $localHead = ''
     $gitCmd = Get-Command 'git' -ErrorAction SilentlyContinue
     if ($null -ne $gitCmd) {
-        $localHead = (& git -C $RepoRoot rev-parse HEAD 2>$null).Trim()
+        $gitRes = Invoke-NativeCaptured -Exe 'git' -ArgList @('-C', $RepoRoot, 'rev-parse', 'HEAD')
+        if ($gitRes.ExitCode -eq 0 -and $gitRes.Lines.Count -gt 0) {
+            $localHead = $gitRes.Lines[0].Trim()
+        }
     }
-    $remoteRepoEsc = $cfg.remoteRepo.Replace("'", "'\\''")
+    $remoteRepoEsc = $cfg.remoteRepo.Replace("'", "'\''")
     $remoteCheckCmd = "cd '$remoteRepoEsc' && git rev-parse HEAD && bash $VmScriptRel --bridge-host $($cfg.windowsBridgeIp) --bridge-port $($cfg.bridgePort) --server-port $($cfg.serverPort) --check-only"
     Write-Info "Checking SSH connectivity and VM readiness ($($cfg.sshHost))..."
-    $sshOut = & ssh -o BatchMode=yes -o ConnectTimeout=8 $cfg.sshHost $remoteCheckCmd 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        $joined = ($sshOut | Out-String).Trim()
+    $sshRes = Invoke-NativeCaptured -Exe 'ssh' -ArgList @('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', $cfg.sshHost, $remoteCheckCmd)
+    if ($sshRes.ExitCode -ne 0) {
+        $joined = ($sshRes.Lines -join "`n").Trim()
         if ($joined -match 'Permission denied|Authentication failed|Host key verification') {
             throw "SSH authentication failed for $($cfg.sshHost). Configure SSH key access (do not commit credentials). Details: $joined"
         }
         throw "SSH/VM preflight failed for $($cfg.sshHost): $joined"
     }
-    $remoteHead = ($sshOut | Select-Object -First 1).Trim()
+    $remoteHead = if ($sshRes.Lines.Count -gt 0) { $sshRes.Lines[0].Trim() } else { '' }
     if (-not $SkipRevisionCheck -and $localHead -ne '' -and $remoteHead -ne $localHead) {
         throw "Repository revision mismatch: Windows HEAD=$localHead vs VM HEAD=$remoteHead. Pull the same commit on both machines (or pass -SkipRevisionCheck)."
     }
@@ -257,14 +293,14 @@ try {
         if (-not $Mock) {
             Write-Info "Scanning BLE for '$($cfg.bleDevice)' ($($cfg.scanTimeoutSec)s)..."
             $scanCode = "import asyncio, sys; from bleak import BleakScanner; devs = asyncio.run(BleakScanner.discover(timeout=float(sys.argv[1]))); names = sorted({d.name for d in devs if d.name}); print('FOUND:' + ','.join(names)); sys.exit(0 if sys.argv[2] in names else (3 if 'IT4062-BENCH' in names else 2))"
-            $scanOut = & $PythonExe -c $scanCode $cfg.scanTimeoutSec $cfg.bleDevice 2>&1
-            $scanRc = $LASTEXITCODE
-            Write-Info ($scanOut | Out-String).Trim()
-            if ($scanRc -eq 3) {
+            $scanRes = Invoke-NativeCaptured -Exe $PythonExe -ArgList @('-c', $scanCode, "$($cfg.scanTimeoutSec)", $cfg.bleDevice)
+            $scanOutText = ($scanRes.Lines -join "`n").Trim()
+            if ($scanOutText) { Write-Info $scanOutText }
+            if ($scanRes.ExitCode -eq 3) {
                 throw "ESP32 is advertising IT4062-BENCH instead of IT4062-CAR. Flash production BLE firmware (IT4062_USB=0, IT4062_BENCH=0)."
-            } elseif ($scanRc -eq 2) {
+            } elseif ($scanRes.ExitCode -eq 2) {
                 throw "BLE device '$($cfg.bleDevice)' not found. Ensure ESP32 is powered independently and in range."
-            } elseif ($scanRc -ne 0) {
+            } elseif ($scanRes.ExitCode -ne 0) {
                 throw "Bluetooth scan failed (adapter unavailable or Bleak error)."
             }
             Write-Info "BLE device '$($cfg.bleDevice)' is advertising."
@@ -281,7 +317,7 @@ try {
     }
 
     $bridgeArgs = @(
-        '-u', $BridgeScript,
+        '-u', (Format-ProcessArg $BridgeScript),
         '--listen-host', $cfg.windowsBridgeIp,
         '--listen-port', "$($cfg.bridgePort)",
         '--log-level', 'DEBUG'
@@ -289,7 +325,7 @@ try {
     if ($Mock) {
         $bridgeArgs += '--mock'
     } else {
-        $bridgeArgs += @('--ble-name', $cfg.bleDevice, '--scan-timeout', "$($cfg.scanTimeoutSec)")
+        $bridgeArgs += @('--ble-name', (Format-ProcessArg $cfg.bleDevice), '--scan-timeout', "$($cfg.scanTimeoutSec)")
         if (-not [string]::IsNullOrWhiteSpace($BleAddress)) {
             $bridgeArgs += @('--ble-address', $BleAddress)
         }
@@ -354,6 +390,11 @@ try {
             Write-WarnLine "Detected IT4062-BENCH advertising instead of IT4062-CAR. Reflash production BLE firmware."
         } elseif ($diag -match 'not found') {
             Write-WarnLine "ESP32 BLE device '$($cfg.bleDevice)' was not found. Check vehicle power and range."
+        } elseif ($diag -match 'Bluetooth|adapter') {
+            Write-WarnLine "Bluetooth adapter or Bleak error detected in Bridge log."
+        }
+        if ($diag -match 'teardown STOP not confirmed|device fault|link lost') {
+            $StopConfirmedClean = $false
         }
     }
     if (-not $StopConfirmedClean -and -not $Diagnose) {
