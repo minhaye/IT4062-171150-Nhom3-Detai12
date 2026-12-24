@@ -10,9 +10,6 @@
 #if IT4062_USB && IT4062_BENCH
 #error "Select only one of IT4062_USB and IT4062_BENCH"
 #endif
-#ifndef IT4062_ALT_PINMAP
-#define IT4062_ALT_PINMAP 0
-#endif
 
 #if IT4062_USB
 #if !defined(CONFIG_IDF_TARGET_ESP32S3) || !ARDUINO_USB_CDC_ON_BOOT || !ARDUINO_USB_MODE
@@ -39,12 +36,10 @@
 #define IT4062_PWM_TRACE 0
 #endif
 
-// Lifted-wheel UAT signs for the demo chassis. Recalibrate if the wiring changes.
+// Centralized pinmap (IT4062_PINMAP) and motor direction signs (DIR_M1..DIR_M4)
+// live in firmware/libraries/It4062Drive/src/motor_outputs.h.
 // Both DRV8833 EEP pins are hardwired high. There is no GPIO power cutoff.
-constexpr int DIR_M1 = +1, DIR_M2 = +1, DIR_M3 = -1, DIR_M4 = -1;
-static_assert(car::valid_sign(DIR_M1) && car::valid_sign(DIR_M2) &&
-              car::valid_sign(DIR_M3) && car::valid_sign(DIR_M4), "Motor signs must be +1 or -1");
-constexpr car::Motors MOTORS = car::make_motors(DIR_M1, DIR_M2, DIR_M3, DIR_M4);
+constexpr car::Motors MOTORS = car::make_default_motors();
 
 namespace {
 struct ReadablePwm : car::ArduinoMotorPwm {

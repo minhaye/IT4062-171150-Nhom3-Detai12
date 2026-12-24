@@ -46,7 +46,7 @@ public:
     }
 
 private:
-    enum class State : std::uint8_t { Ground, Esc, Csi, Ss3 };
+    enum class State : std::uint8_t { Ground, Esc, Csi, CsiDiscard, Ss3 };
 
     void reset() noexcept { state_ = State::Ground; csi_len_ = 0; csi_plain_ = true; }
 
@@ -56,6 +56,10 @@ private:
         case State::Ground:
             if (b == 0x1b) { state_ = State::Esc; since_ = now; return; }
             switch (b) {
+            case 'w': case 'W': out.push_back(Key::Up); break;
+            case 's': case 'S': out.push_back(Key::Down); break;
+            case 'a': case 'A': out.push_back(Key::Left); break;
+            case 'd': case 'D': out.push_back(Key::Right); break;
             case 'r': case 'R': out.push_back(Key::Unstop); break;
             case ' ': case 'x': case 'X': out.push_back(Key::Stop); break;
             case '+': case '=': out.push_back(Key::PowerUp); break;
@@ -79,11 +83,18 @@ private:
                 // Only an UNMODIFIED arrow (no parameters) is a command; "1;5A" (Ctrl+Up) etc. are ignored.
                 if (csi_plain_) if (const auto arrow = arrow_for(b)) out.push_back(*arrow);
                 reset();
-            } else if ((b >= 0x20 && b <= 0x3f) && ++csi_len_ <= MAX_CSI_BYTES) {
-                csi_plain_ = false;                            // parameter/intermediate byte seen
+            } else if (b >= 0x20 && b <= 0x3f) {
+                if (++csi_len_ <= MAX_CSI_BYTES) csi_plain_ = false;
+                else state_ = State::CsiDiscard;               // over-long: consume until final byte, never act
+            } else if (b == 0x1b) {
+                reset(); state_ = State::Esc; since_ = now;
             } else {
-                reset();                                       // invalid or over-long: abandon, never act on it
+                reset();                                       // invalid: abandon, never act on it
             }
+            return;
+        case State::CsiDiscard:
+            if (b == 0x1b) { reset(); state_ = State::Esc; since_ = now; }
+            else if ((b >= 0x40 && b <= 0x7e) || b < 0x20 || b == 0x7f) reset();
             return;
         }
     }
@@ -115,7 +126,7 @@ enum class Direction : std::uint8_t { None, Forward, Reverse, Left, Right, Confl
 // The request is non-neutral only while a fresh arrow event keeps the lease alive.
 class DriveIntent {
 public:
-    static constexpr int MIN_POWER = 30, MAX_POWER = 100, POWER_STEP = 5, DEFAULT_POWER = 70;
+    static constexpr int MIN_POWER = 30, MAX_POWER = 100, POWER_STEP = 5, DEFAULT_POWER = 30;
 
     explicit DriveIntent(std::chrono::milliseconds lease = std::chrono::milliseconds(300), int power = DEFAULT_POWER)
         : lease_(lease), power_(std::clamp(power, MIN_POWER, MAX_POWER)) {}

@@ -36,7 +36,7 @@ CONTROLLER_TEST_BINS := build/tests/test_controller
 .PHONY: test-b02
 .PHONY: test-backend-compatibility
 .PHONY: test-hw01-async
-.PHONY: test-spatial-backend test-spatial-real test-dashboard-js test-fleet-map
+.PHONY: test-spatial-backend test-spatial-real test-dashboard-js test-fleet-map test-physical-launcher
 .PHONY: test-production-endpoints qualify-spatial-sixteen
 
 help:
@@ -133,6 +133,9 @@ test-controller-web-drive: controller
 # Launcher script vs STUB binaries (no OpenSSL needed): args, pairs.tsv, PSK/token handling, cleanup.
 test-fleet-script:
 	@python3 tests/test_fleet_script.py
+
+test-physical-launcher: server vehicle controller
+	@timeout 90s python3 tests/test_physical_launcher.py
 
 build/tests/test_physics_2d: tests/test_physics_2d.cpp src/backends/physics_2d_model.cpp src/backends/physics_2d_model.hpp $(COMMON)
 	@mkdir -p build/tests
@@ -454,7 +457,7 @@ test: test-b02
 test: test-backend-compatibility
 test: test-hw01-async
 test: test-spatial-backend test-spatial-real test-fleet-map test-production-endpoints
-test: test-bridge test-physical-backend test-physical-e2e test-tui test-controller-tui
+test: test-bridge test-physical-backend test-physical-e2e test-tui test-controller-tui test-physical-launcher
 
 clean:
 	@rm -rf build/
@@ -464,12 +467,14 @@ clean:
 check-firmware-sketches:
 	python3 firmware/sync_drive_headers.py --check
 
-test-firmware-native: check-firmware-sketches build/tests/test_firmware_gate build/tests/test_firmware_outputs build/tests/test_firmware_outputs_alt build/tests/test_firmware_bench build/tests/test_firmware_bench_alt build/tests/test_firmware_usb_frames build/tests/test_firmware_usb_frames_alt build/tests/usb_session_harness build/tests/usb_session_harness_alt
+test-firmware-native: check-firmware-sketches build/tests/test_firmware_gate build/tests/test_firmware_outputs build/tests/test_firmware_outputs_alt build/tests/test_firmware_outputs_legacy build/tests/test_firmware_bench build/tests/test_firmware_bench_alt build/tests/test_firmware_bench_legacy build/tests/test_firmware_usb_frames build/tests/test_firmware_usb_frames_alt build/tests/usb_session_harness build/tests/usb_session_harness_alt
 	@./build/tests/test_firmware_gate
 	@./build/tests/test_firmware_outputs
 	@./build/tests/test_firmware_outputs_alt
+	@./build/tests/test_firmware_outputs_legacy
 	@./build/tests/test_firmware_bench
 	@./build/tests/test_firmware_bench_alt
+	@./build/tests/test_firmware_bench_legacy
 	@./build/tests/test_firmware_usb_frames
 	@./build/tests/test_firmware_usb_frames_alt
 	@timeout 60s python3 -W error::ResourceWarning firmware/tests/test_usb_integration.py build/tests/usb_session_harness
@@ -503,6 +508,10 @@ build/tests/test_firmware_outputs_alt: firmware/tests/test_motor_outputs.cpp $(w
 	@mkdir -p build/tests
 	$(CXX) $(CXXFLAGS) -DIT4062_ALT_PINMAP=1 -Ifirmware/ESP32_BLE_Car -Ifirmware/libraries/It4062Drive/src $< -o $@
 
+build/tests/test_firmware_outputs_legacy: firmware/tests/test_motor_outputs.cpp $(wildcard firmware/libraries/It4062Drive/src/*.h) firmware/ESP32_BLE_Car/control_gate.h firmware/ESP32_BLE_Car/session_mailbox.h firmware/ESP32_BLE_Car/drive_mode.h
+	@mkdir -p build/tests
+	$(CXX) $(CXXFLAGS) -DIT4062_PINMAP=0 -Ifirmware/ESP32_BLE_Car -Ifirmware/libraries/It4062Drive/src $< -o $@
+
 build/tests/test_firmware_bench: firmware/tests/test_bench_run.cpp firmware/ESP32_BLE_Car/bench_run.h firmware/ESP32_BLE_Car/control_gate.h firmware/ESP32_BLE_Car/src/it4062_drive/motor_outputs.h
 	@mkdir -p build/tests
 	$(CXX) $(CXXFLAGS) -Ifirmware/ESP32_BLE_Car $< -o $@
@@ -510,3 +519,7 @@ build/tests/test_firmware_bench: firmware/tests/test_bench_run.cpp firmware/ESP3
 build/tests/test_firmware_bench_alt: firmware/tests/test_bench_run.cpp firmware/ESP32_BLE_Car/bench_run.h firmware/ESP32_BLE_Car/control_gate.h firmware/ESP32_BLE_Car/src/it4062_drive/motor_outputs.h
 	@mkdir -p build/tests
 	$(CXX) $(CXXFLAGS) -DIT4062_ALT_PINMAP=1 -Ifirmware/ESP32_BLE_Car $< -o $@
+
+build/tests/test_firmware_bench_legacy: firmware/tests/test_bench_run.cpp firmware/ESP32_BLE_Car/bench_run.h firmware/ESP32_BLE_Car/control_gate.h firmware/ESP32_BLE_Car/src/it4062_drive/motor_outputs.h
+	@mkdir -p build/tests
+	$(CXX) $(CXXFLAGS) -DIT4062_PINMAP=0 -Ifirmware/ESP32_BLE_Car $< -o $@

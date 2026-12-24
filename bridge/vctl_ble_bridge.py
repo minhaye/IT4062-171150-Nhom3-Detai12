@@ -409,7 +409,18 @@ def real_client_factory(name, address, scan_timeout, *, disconnected_callback=No
         device = address
         if device is None:
             LOG.info("BLE name scan started (%.1fs scan timeout)", scan_timeout)
-            device = await BleakScanner.find_device_by_name(name, timeout=scan_timeout)
+            if hasattr(BleakScanner, "discover"):
+                devices = await BleakScanner.discover(timeout=scan_timeout)
+                device = next((d for d in devices if getattr(d, "name", None) == name), None)
+                if device is None and name == ble.NAME and any(
+                    getattr(d, "name", None) == "IT4062-BENCH" for d in devices
+                ):
+                    raise RuntimeError(
+                        "BLE device 'IT4062-CAR' not found, but 'IT4062-BENCH' is advertising; "
+                        "flash production BLE firmware (IT4062_USB=0, IT4062_BENCH=0)"
+                    )
+            else:
+                device = await BleakScanner.find_device_by_name(name, timeout=scan_timeout)
             if device is None:
                 raise RuntimeError(f"BLE device {name!r} not found")
         client = BleakClient(device, timeout=START_TIMEOUT, disconnected_callback=disconnected_callback)

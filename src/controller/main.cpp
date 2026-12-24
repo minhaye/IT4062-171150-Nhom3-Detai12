@@ -151,7 +151,7 @@ static void print_usage(const char* prog) {
         << "  --input-lease-ms <MS>      Lease dau vao Web Drive 100..1000 (mac dinh: 300)\n"
         << "  --drive-port <PORT>        Bật Web Drive (HTTP loopback) ở cổng này (mặc định: tắt)\n"
         << "  --drive-allow-origin <URL> Origin dashboard được gọi cross-origin, vd http://127.0.0.1:8201\n"
-        << "  --tui                      Giao diện terminal: ↑↓←→ lái (giữ phím = sự kiện lặp, lease --input-lease-ms),\n"
+        << "  --tui                      Giao diện terminal: WASD / ↑↓←→ lái (giữ phím = sự kiện lặp, lease --input-lease-ms),\n"
         << "                             R=UNSTOP, SPACE/X=STOP, +/- công suất (khi đứng yên), Q=STOP rồi thoát.\n"
         << "                             Cần terminal thật (TTY); không dùng cùng --drive-port.\n"
         << "  --help                     Xem hướng dẫn này\n"
@@ -1065,7 +1065,7 @@ int main(int argc, char* argv[]) {
                                     if (sampled_arm_pending) authority.arm_sampled(*sampled_arm_pending, SteadyClock::now());
                                     sampled_arm_pending.reset();
                                     std::cout << "\n[MỞ KHÓA THÀNH CÔNG] Xe đã ARMED!\n"
-                                              << "                     " << (tui ? "Nhấn một phím mũi tên để bắt đầu lái!" : "Gõ 'set <ga> <lái>' để bắt đầu lái!") << "\n";
+                                              << "                     " << (tui ? "Nhấn W/A/S/D hoặc phím mũi tên để bắt đầu lái!" : "Gõ 'set <ga> <lái>' để bắt đầu lái!") << "\n";
                                 } else if (outcome == vctl::controller::ControllerStateMachine::UnstopResultOutcome::Rejected) {
                                     std::cout << "\n[MỞ KHÓA BỊ TỪ CHỐI] Xe báo lỗi (mã: "
                                               << static_cast<unsigned>(m.result_code)

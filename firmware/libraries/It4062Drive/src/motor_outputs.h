@@ -3,11 +3,54 @@
 #include <array>
 #include <cstdint>
 
-#ifndef IT4062_ALT_PINMAP
-#define IT4062_ALT_PINMAP 0
+#define IT4062_PINMAP_LEGACY_DEFAULT 0
+#define IT4062_PINMAP_DEVKITC_ALT    1
+#define IT4062_PINMAP_PHYSICAL_FINAL 2
+
+#ifndef IT4062_PINMAP
+#ifdef IT4062_ALT_PINMAP
+#if IT4062_ALT_PINMAP == 1
+#define IT4062_PINMAP IT4062_PINMAP_DEVKITC_ALT
+#elif IT4062_ALT_PINMAP == 0
+#define IT4062_PINMAP IT4062_PINMAP_LEGACY_DEFAULT
+#else
+#error "IT4062_ALT_PINMAP must be 0 or 1"
+#endif
+#else
+#define IT4062_PINMAP IT4062_PINMAP_PHYSICAL_FINAL
+#endif
+#else
+#ifdef IT4062_ALT_PINMAP
+#if (IT4062_ALT_PINMAP == 1 && IT4062_PINMAP != IT4062_PINMAP_DEVKITC_ALT) || \
+    (IT4062_ALT_PINMAP == 0 && IT4062_PINMAP != IT4062_PINMAP_LEGACY_DEFAULT)
+#error "Conflicting IT4062_PINMAP and IT4062_ALT_PINMAP"
 #endif
 #if IT4062_ALT_PINMAP != 0 && IT4062_ALT_PINMAP != 1
 #error "IT4062_ALT_PINMAP must be 0 or 1"
+#endif
+#endif
+#endif
+
+#if IT4062_PINMAP != IT4062_PINMAP_LEGACY_DEFAULT && \
+    IT4062_PINMAP != IT4062_PINMAP_DEVKITC_ALT && \
+    IT4062_PINMAP != IT4062_PINMAP_PHYSICAL_FINAL
+#error "IT4062_PINMAP must be 0 (legacy), 1 (devkitc alt), or 2 (physical final)"
+#endif
+
+// Centralized motor direction signs (+1 or -1). Change here and regenerate
+// bundled sketch headers with `python3 firmware/sync_drive_headers.py`, or
+// override via -DIT4062_DIR_M1=... at compile time.
+#ifndef IT4062_DIR_M1
+#define IT4062_DIR_M1 +1
+#endif
+#ifndef IT4062_DIR_M2
+#define IT4062_DIR_M2 +1
+#endif
+#ifndef IT4062_DIR_M3
+#define IT4062_DIR_M3 +1
+#endif
+#ifndef IT4062_DIR_M4
+#define IT4062_DIR_M4 +1
 #endif
 
 namespace car {
@@ -24,19 +67,39 @@ struct Motor {
 using Motors = std::array<Motor, 4>;
 using Duties = std::array<int, 4>;
 
-#if IT4062_ALT_PINMAP
+#if IT4062_PINMAP == IT4062_PINMAP_PHYSICAL_FINAL
+// Confirmed final physical vehicle ESP32-S3-N16R8 wiring:
+//   M1 (front-left,  DRV8833 #1 OUT1/OUT2): IN1=GPIO4,  IN2=GPIO5
+//   M2 (front-right, DRV8833 #1 OUT3/OUT4): IN3=GPIO6,  IN4=GPIO7
+//   M3 (rear-left,   DRV8833 #2 OUT1/OUT2): IN1=GPIO12, IN2=GPIO11
+//   M4 (rear-right,  DRV8833 #2 OUT3/OUT4): IN3=GPIO10, IN4=GPIO9
+constexpr int PIN_M1_FWD = 4,  PIN_M1_REV = 5;
+constexpr int PIN_M2_FWD = 6,  PIN_M2_REV = 7;
+constexpr int PIN_M3_FWD = 12, PIN_M3_REV = 11;
+constexpr int PIN_M4_FWD = 10, PIN_M4_REV = 9;
+#elif IT4062_PINMAP == IT4062_PINMAP_DEVKITC_ALT
 // Alternative ESP32-S3 DevKitC mapping (board variant with RGB LED on GPIO38).
 constexpr int PIN_M1_FWD = 4,  PIN_M1_REV = 5;
 constexpr int PIN_M2_FWD = 13, PIN_M2_REV = 14;
 constexpr int PIN_M3_FWD = 1,  PIN_M3_REV = 2;
 constexpr int PIN_M4_FWD = 48, PIN_M4_REV = 47;
 #else
-// Default ESP32-S3 mapping.
+// Historical default ESP32-S3 mapping.
 constexpr int PIN_M1_FWD = 4,  PIN_M1_REV = 5;
 constexpr int PIN_M2_FWD = 6,  PIN_M2_REV = 7;
 constexpr int PIN_M3_FWD = 8,  PIN_M3_REV = 9;
 constexpr int PIN_M4_FWD = 10, PIN_M4_REV = 11;
 #endif
+
+constexpr bool valid_sign(int sign) { return sign == 1 || sign == -1; }
+
+constexpr int DIR_M1 = IT4062_DIR_M1;
+constexpr int DIR_M2 = IT4062_DIR_M2;
+constexpr int DIR_M3 = IT4062_DIR_M3;
+constexpr int DIR_M4 = IT4062_DIR_M4;
+static_assert(valid_sign(DIR_M1) && valid_sign(DIR_M2) &&
+              valid_sign(DIR_M3) && valid_sign(DIR_M4),
+              "Motor direction signs must be +1 or -1");
 
 constexpr Motors make_motors(int dir_m1, int dir_m2, int dir_m3, int dir_m4) {
     return Motors{{
@@ -47,7 +110,9 @@ constexpr Motors make_motors(int dir_m1, int dir_m2, int dir_m3, int dir_m4) {
     }};
 }
 
-constexpr bool valid_sign(int sign) { return sign == 1 || sign == -1; }
+constexpr Motors make_default_motors() {
+    return make_motors(DIR_M1, DIR_M2, DIR_M3, DIR_M4);
+}
 
 constexpr Duties mapped_duties(const Motors& motors, int left, int right, unsigned mask = 15) {
     Duties duties{};

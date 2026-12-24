@@ -56,7 +56,12 @@ struct PinRecorderPwm {
 };
 
 void test_pinmap() {
-#if IT4062_ALT_PINMAP
+#if IT4062_PINMAP == IT4062_PINMAP_PHYSICAL_FINAL
+    assert(CALIBRATED[0].forward_pin == 4 && CALIBRATED[0].reverse_pin == 5);
+    assert(CALIBRATED[1].forward_pin == 6 && CALIBRATED[1].reverse_pin == 7);
+    assert(CALIBRATED[2].forward_pin == 12 && CALIBRATED[2].reverse_pin == 11);
+    assert(CALIBRATED[3].forward_pin == 10 && CALIBRATED[3].reverse_pin == 9);
+#elif IT4062_PINMAP == IT4062_PINMAP_DEVKITC_ALT
     assert(CALIBRATED[0].forward_pin == 4 && CALIBRATED[0].reverse_pin == 5);
     assert(CALIBRATED[1].forward_pin == 13 && CALIBRATED[1].reverse_pin == 14);
     assert(CALIBRATED[2].forward_pin == 1 && CALIBRATED[2].reverse_pin == 2);
@@ -67,10 +72,40 @@ void test_pinmap() {
     assert(CALIBRATED[2].forward_pin == 8 && CALIBRATED[2].reverse_pin == 9);
     assert(CALIBRATED[3].forward_pin == 10 && CALIBRATED[3].reverse_pin == 11);
 #endif
+    assert(DIR_M1 == 1 && DIR_M2 == 1 && DIR_M3 == 1 && DIR_M4 == 1);
+    constexpr Motors DEFAULT_MOTORS = make_default_motors();
+    for (std::size_t i = 0; i < DEFAULT_MOTORS.size(); ++i) {
+        assert(DEFAULT_MOTORS[i].sign == 1);
+        assert(DEFAULT_MOTORS[i].left == (i == 0 || i == 2));
+    }
     assert(CALIBRATED[0].left && CALIBRATED[0].sign == 1);
     assert(!CALIBRATED[1].left && CALIBRATED[1].sign == 1);
     assert(CALIBRATED[2].left && CALIBRATED[2].sign == -1);
     assert(!CALIBRATED[3].left && CALIBRATED[3].sign == -1);
+
+    // Verify mode Z four-motor logical mapping with initial +1 signs:
+    // FORWARD (+d,+d), REVERSE (-d,-d), LEFT (-d,+d), RIGHT (+d,-d), STOP (0,0).
+    assert((mapped_duties(DEFAULT_MOTORS, 153, 153, 0x0f) == Duties{153, 153, 153, 153}));
+    assert((mapped_duties(DEFAULT_MOTORS, -153, -153, 0x0f) == Duties{-153, -153, -153, -153}));
+    assert((mapped_duties(DEFAULT_MOTORS, -153, 153, 0x0f) == Duties{-153, 153, -153, 153}));
+    assert((mapped_duties(DEFAULT_MOTORS, 153, -153, 0x0f) == Duties{153, -153, 153, -153}));
+    assert((mapped_duties(DEFAULT_MOTORS, 0, 0, 0x0f) == Duties{0, 0, 0, 0}));
+
+    // Startup PWM outputs must all be zero.
+    PinRecorderPwm init_rec;
+    MotorOutputs<PinRecorderPwm> init_out(init_rec, DEFAULT_MOTORS);
+    assert(init_out.begin());
+    for (const auto& m : DEFAULT_MOTORS) {
+        assert(init_rec.pin_duty[static_cast<std::size_t>(m.forward_pin)] == 0);
+        assert(init_rec.pin_duty[static_cast<std::size_t>(m.reverse_pin)] == 0);
+    }
+    // Missing-driver case: all 4 logical channels still receive PWM commands in mode Z.
+    assert(init_out.set(mapped_duties(DEFAULT_MOTORS, 150, 150, 0x0f)));
+    for (const auto& m : DEFAULT_MOTORS) {
+        assert(init_rec.pin_duty[static_cast<std::size_t>(m.forward_pin)] == 150);
+        assert(init_rec.pin_duty[static_cast<std::size_t>(m.reverse_pin)] == 0);
+    }
+    assert(init_out.zero());
 
     std::array<int, 8> used{};
     for (std::size_t i = 0; i < CALIBRATED.size(); ++i) {
@@ -96,7 +131,7 @@ void test_pinmap() {
     assert(rec.pin_duty[static_cast<std::size_t>(CALIBRATED[2].reverse_pin)] == 0);
     assert(rec.pin_duty[static_cast<std::size_t>(CALIBRATED[3].forward_pin)] == 0);
     assert(rec.pin_duty[static_cast<std::size_t>(CALIBRATED[3].reverse_pin)] == 40);
-#if IT4062_ALT_PINMAP
+#if IT4062_PINMAP == IT4062_PINMAP_DEVKITC_ALT
     assert(rec.pin_duty[48] == 0 && rec.pin_duty[47] == 40);
 #endif
     assert(outputs.zero());
@@ -374,5 +409,5 @@ int main() {
     test_drive_mode_selection();
     test_session_and_calibration();
     std::printf("PASS firmware mapping (pinmap=%d), selectable 2WD/4WD, eight outputs, PWM faults, ramp/dwell, mailbox, calibration\n",
-                IT4062_ALT_PINMAP);
+                IT4062_PINMAP);
 }

@@ -1,0 +1,11 @@
+{
+  "sshHost": "minh@networklab",
+  "remoteRepo": "/home/minh/IT4062/project",
+  "serverPort": 9001,
+  "bridgePort": 9500,
+  "bleDevice": "IT4062-CAR",
+  "windowsBridgeIp": "",
+  "vmPrivateIp": "",
+  "pythonExe": "",
+  "scanTimeoutSec": 10
+}

@@ -8,7 +8,9 @@
 
 #include "tui_input.hpp"
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdio>
 #include <deque>
 #include <streambuf>
 #include <string>
@@ -107,47 +109,121 @@ inline const char* reason_name(unsigned reason) noexcept {
 
 constexpr long long STALE_AFTER_MS = 500;   // vehicle feedback older than this is shown as STALE
 
+struct DerivedSideDuties {
+    int left = 0;
+    int right = 0;
+};
+
+// Matches PhysicalBackend::mix exactly (mode Z: M1=M3=left, M2=M4=right).
+inline DerivedSideDuties mix_side_duties(int throttle, int steering) noexcept {
+    const auto clamp_axis = [](int v) { return std::max(-100, std::min(100, v)); };
+    const auto scale_duty = [](int v) {
+        const int magnitude = v < 0 ? -v : v;
+        const int scaled = magnitude * 255;
+        int result = scaled / 100;
+        if (scaled % 100 > 50) ++result;
+        return v < 0 ? -result : result;
+    };
+    return {scale_duty(clamp_axis(throttle + steering)), scale_duty(clamp_axis(throttle - steering))};
+}
+
+inline std::string format_signed_duty(int duty) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%+d", duty);
+    return std::string(buf);
+}
+
+inline std::string power_bar(int power) {
+    const int clamped = std::max(0, std::min(100, power));
+    const int filled = (clamped * 20) / 100;
+    return "[" + std::string(static_cast<std::size_t>(filled), '#') +
+           std::string(static_cast<std::size_t>(20 - filled), '-') + "]";
+}
+
+inline std::string server_label(const std::string& connection) {
+    if (connection == "authenticated") return "CONNECTED";
+    if (connection == "authenticating") return "AUTHENTICATING";
+    if (connection == "connecting") return "CONNECTING";
+    return "DISCONNECTED";
+}
+
 inline std::string render(const ViewModel& v, std::size_t width = 100) {
     const auto fit = [&](const std::string& s) { return EventLog::cut_utf8(s, width); };
     std::string out = "\x1b[H";
     const auto line = [&](const std::string& s) { out += fit(s); out += "\x1b[K\r\n"; };
 
-    line("IT4062 - VEHICLE CONTROLLER (terminal UI)");
-    line("Server: " + v.connection + (v.server.empty() ? "" : " (" + v.server + ")") +
-         "    Peer: " + (v.peer_online ? "ONLINE" : "OFFLINE") + "    Client: " + v.client_id);
+    line("============================================================");
+    line("                  VCTL - PHYSICAL VEHICLE");
+    line("============================================================");
+    line(" SERVER          : " + server_label(v.connection) +
+         (v.server.empty() ? "" : " (" + v.server + ")") + "  [" + v.client_id + "]");
+    line(std::string(" VEHICLE AGENT   : ") + (v.peer_online ? "ONLINE" : "OFFLINE"));
 
     std::string permission = v.operator_state;
     if (v.operator_state == "stopped") permission = "STOPPED (locked; press R to UNSTOP)";
     else if (v.operator_state == "waiting_unstop_result") permission = "WAITING FOR UNSTOP RESULT";
-    else if (v.operator_state == "armed_wait_input") permission = "ARMED locally (press an arrow)";
+    else if (v.operator_state == "armed_wait_input") permission = "ARMED locally (press W/A/S/D or arrow)";
     else if (v.operator_state == "publishing") permission = "ARMED locally, publishing";
-    std::string vehicle = "unknown (no VEHICLE_STATUS)";
+    line(" OPERATOR        : " + permission);
+
+    std::string vehicle = "UNKNOWN (no VEHICLE_STATUS)";
     if (v.status_valid) {
         vehicle = std::string(v.status_mode == 1 ? "CONTROLLED" : "SAFE") + " [" + reason_name(v.status_reason) + "]";
-        // VEHICLE_STATUS is event-driven (not periodic): an old status is normal, so its age is never "stale".
     }
-    line("Permission: " + permission + "    Vehicle status: " + vehicle);
-    line("BLE ARM: unknown over VCTL. See bridge log for the physical demo.");
+    line(" CONTROL STATE   : " + vehicle);
+    line(" BLE DEVICE      : UNKNOWN OVER VCTL (see bridge log)");
+    line("");
+    line(" DRIVE");
+    line(" Power           : " + std::to_string(v.power) + "%  " + power_bar(v.power));
+    line(std::string(" Direction       : ") + direction_name(v.direction));
+    line("");
 
-    line(std::string("Requested: ") + direction_name(v.direction) + "    Power: " + std::to_string(v.power) +
-         "%    Throttle: " + std::to_string(v.requested.throttle) + "    Steering: " +
-         std::to_string(v.requested.steering));
-
+    const bool stale = v.telemetry_valid && v.tel_age_ms > STALE_AFTER_MS;
+    std::string m1 = " ---", m2 = " ---", m3 = " ---", m4 = " ---";
+    std::string motor_hdr = " MOTOR COMMANDS (accepted UNKNOWN, NOT zero)";
+    if (!v.peer_online) {
+        motor_hdr = " MOTOR COMMANDS (OFFLINE - accepted UNKNOWN)";
+    } else if (v.telemetry_valid) {
+        const auto d = mix_side_duties(static_cast<int>(v.tel_throttle), static_cast<int>(v.tel_steering));
+        m1 = format_signed_duty(d.left);
+        m2 = format_signed_duty(d.right);
+        m3 = format_signed_duty(d.left);
+        m4 = format_signed_duty(d.right);
+        motor_hdr = stale ? " MOTOR COMMANDS (STALE accepted-derived, NOT measured PWM)"
+                          : " MOTOR COMMANDS (accepted-derived, NOT measured PWM)";
+    }
+    auto pad_col = [](const std::string& s) {
+        std::string r = s;
+        while (r.size() < 6) r.push_back(' ');
+        return r;
+    };
+    line(motor_hdr);
+    line("                  FRONT");
+    line("          M1                M2");
+    line("         " + pad_col(m1) + "            " + pad_col(m2));
+    line("          M3                M4");
+    line("         " + pad_col(m3) + "            " + pad_col(m4));
+    line("                   REAR");
+    line("");
+    line(" Requested axes  : Throttle=" + std::to_string(v.requested.throttle) +
+         "  Steering=" + std::to_string(v.requested.steering) + " (local intent)");
     if (!v.telemetry_valid) {
-        line("Telemetry: none (accepted state UNKNOWN, not zero)");
+        line(" Accepted axes   : UNKNOWN (no telemetry; NOT zero)");
+        line(" Telemetry age   : UNKNOWN");
     } else {
-        std::string tel = "Telemetry: seq=" + std::to_string(v.tel_seq) + "  accepted axes=" +
-                          std::to_string(v.tel_throttle) + "," + std::to_string(v.tel_steering) +
-                          "  last control seq=" + std::to_string(v.tel_control_seq) +
-                          "  age=" + std::to_string(v.tel_age_ms) + " ms";
-        if (v.tel_age_ms > STALE_AFTER_MS) tel += "  STALE";
-        line(tel);
+        line(" Accepted axes   : Throttle=" + std::to_string(v.tel_throttle) +
+             "  Steering=" + std::to_string(v.tel_steering) +
+             " (seq=" + std::to_string(v.tel_seq) + " ctrl=" + std::to_string(v.tel_control_seq) + ")");
+        line(" Telemetry age   : " + std::to_string(v.tel_age_ms) + " ms" + (stale ? "  STALE" : ""));
     }
-    line("Requested = your local intent. Accepted axes = commanded, not measured speed or stopping.");
-    line("Keys: arrows drive (a fresh key event renews ~" + std::to_string(v.lease_ms) +
-         " ms; no key release is reported) | R UNSTOP | SPACE/X STOP | +/- power (neutral feedback) | Q quit");
-    line("Events:");
-    for (const auto& e : v.events) line("  " + e);
+    line("");
+    line("                    W / UP");
+    line("      A / LEFT      S / DOWN      D / RIGHT   (lease ~" + std::to_string(v.lease_ms) + " ms)");
+    line(" R: UNSTOP | SPACE/X: STOP | +/=: +5% | -/_: -5% | Q: STOP & QUIT");
+    line(" Events (latest):");
+    const std::size_t start_idx = v.events.size() > 3 ? v.events.size() - 3 : 0;
+    for (std::size_t i = start_idx; i < v.events.size(); ++i) line("  " + v.events[i]);
+    line("============================================================");
     out += "\x1b[J";
     return out;
 }

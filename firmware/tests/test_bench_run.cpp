@@ -167,7 +167,7 @@ void test_invalid_and_changed_requests() {
         Rig invalid;
         assert(invalid.command(DRIVE, 100, duty, 1, 500) == BAD_FRAME && invalid.gate.fault);
     }
-    for (int duration : {499, 1001}) {
+    for (int duration : {499, 10001}) {
         Rig invalid;
         assert(invalid.command(DRIVE, 100, 50, 1, duration) == BAD_FRAME && invalid.gate.fault);
     }
@@ -177,10 +177,28 @@ void test_invalid_and_changed_requests() {
     assert(changed.command(DRIVE, 100, 50, 1, 500) == OK && changed.step(100));
     assert(changed.command(DRIVE, 101, 50, 2, 500) == NOT_READY);
     changed.stop(End::fault, 101);
+    Rig changed_duration;
+    assert(changed_duration.command(DRIVE, 100, 50, 1, 500) == OK && changed_duration.step(100));
+    assert(changed_duration.command(DRIVE, 101, 50, 1, 10000) == NOT_READY);
+    changed_duration.stop(End::fault, 101);
     Rig bad_stop;
     assert(bad_stop.command(DRIVE, 100, 50, 1, 500) == OK && bad_stop.step(100));
     assert(bad_stop.command(STOP, 101, 0, 0, 0, CMD_SIZE) == BAD_FRAME && !bad_stop.gate.armed);
     bad_stop.stop(End::fault, 101);
+}
+void test_long_pulse_expiry() {
+    constexpr uint32_t start = UINT32_MAX - 500;
+    Rig rig(start);
+    for (uint32_t t = 0; t < 10000; t += 10) {
+        if (t % 50 == 0) assert(rig.command(DRIVE, start + t, 150, 15, 10000) == OK);
+        assert(!rig.gate.tick(start + t));
+        assert(!rig.run.expired(start + t));
+        assert(rig.step(start + t));
+    }
+    assert(rig.run.expired(start + 10000));
+    rig.stop(End::timeout, start + 10000);
+    assert(rig.command(ARM, start + 10001) == NOT_READY);
+    assert(rig.command(DRIVE, start + 10002, 150, 15, 10000) == NOT_READY);
 }
 } // namespace
 
@@ -189,5 +207,6 @@ int main() {
         for (int duty : {1, -1, 255, -255}) verify_bench_mask(mask, duty);
     test_stop_faults_and_watchdog();
     test_invalid_and_changed_requests();
-    std::puts("PASS BENCH isolation, signed PWM readback, fixed deadline, STOP, watchdog and fault latch");
+    test_long_pulse_expiry();
+    std::puts("PASS BENCH isolation, signed PWM readback, fixed deadline, 10000 ms limit, STOP, watchdog and fault latch");
 }
