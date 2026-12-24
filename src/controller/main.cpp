@@ -698,6 +698,7 @@ int main(int argc, char* argv[]) {
     bool tui_quitting = false;
     SteadyClock::time_point tui_quit_deadline{}, tui_next_render{};
 
+    const bool tui_color = std::getenv("NO_COLOR") == nullptr;
     auto tui_render = [&](SteadyClock::time_point now) {
         tui_ns::ViewModel v;
         v.client_id = cfg.client_id;
@@ -724,7 +725,8 @@ int main(int argc, char* argv[]) {
         v.direction = tui_intent.direction();
         v.lease_ms = cfg.input_lease_ms;
         v.events.assign(tui->log().events().begin(), tui->log().events().end());
-        (void)tui->terminal().write_frame(tui_ns::render(v, tui->terminal().columns()));
+        const auto viewport = tui->terminal().dimensions();
+        (void)tui->terminal().write_frame(tui_ns::render(v, viewport.columns, viewport.rows, tui_color));
     };
 
     const char* drive_trace_env = std::getenv("VCTL_DRIVE_TRACE");
@@ -733,7 +735,8 @@ int main(int argc, char* argv[]) {
     auto tui_handle_key = [&](tui_ns::Key key, SteadyClock::time_point now) {
         using tui_ns::Key;
         if (tui_quitting) return;
-        tui_next_render = SteadyClock::time_point{};   // redraw immediately after a key
+        // Rendering is capped at 10 Hz, including repeated keyboard input.
+        // Key handling and control publication remain immediate.
         switch (key) {
             case Key::Up: case Key::Down: case Key::Left: case Key::Right: {
                 tui_intent.arrow(key, now);

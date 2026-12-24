@@ -174,7 +174,7 @@ void test_render() {
     auto text = strip_ansi(render(v));
     CHECK(text.find("Direction       : LEFT") != std::string::npos);
     CHECK(text.find("Requested axes  : Throttle=0  Steering=-30 (local intent)") != std::string::npos);
-    CHECK(text.find("Accepted axes   : Throttle=60  Steering=0 (seq=123 ctrl=45)") != std::string::npos);
+    CHECK(text.find("Accepted axes   : Throttle=60  Steering=0") != std::string::npos);
     CHECK(text.find("MOTOR COMMANDS (accepted-derived, NOT measured PWM)") != std::string::npos);
     CHECK(text.find("+153") != std::string::npos);
     CHECK(text.find("CONTROLLED [FRESH_CONTROL]") != std::string::npos && text.find("STALE") == std::string::npos);
@@ -190,19 +190,72 @@ void test_render() {
     CHECK(strip_ansi(render(v)).find("[UNKNOWN]") != std::string::npos);
 
     v.events = {"first", "second \xc3\xa9"};
-    const auto framed = render(v, 40);
+    const auto framed = render(v, 40, 18);
     CHECK(framed.rfind("\x1b[H", 0) == 0 && framed.size() >= 3 && framed.substr(framed.size() - 3) == "\x1b[J");
+    CHECK(framed.find("\x1b[1;36m") != std::string::npos);
+    CHECK(framed.find("\x1b[1;31m") != std::string::npos);
+    CHECK(render(v, 80, 24, false).find("\x1b[1;") == std::string::npos);
     CHECK(strip_ansi(framed).find("  second") != std::string::npos);
-    std::size_t start = 0, lines = 0;
-    const auto plain = strip_ansi(framed);
-    while (start < plain.size()) {
-        const auto end = plain.find('\n', start);
-        CHECK(plain.substr(start, end - start).size() <= 40);               // every line fits the requested width
-        ++lines; start = end == std::string::npos ? plain.size() : end + 1;
-    }
-    CHECK(lines >= 15);
-    std::cout << "PASS TUI render: unknown/stale labelled, requested vs accepted distinct, bounded lines, ANSI framing\n";
+    const auto fits = [&](std::size_t width, std::size_t height) {
+        const auto plain = strip_ansi(render(v, width, height));
+        std::size_t start = 0, lines = 0;
+        while (start < plain.size()) {
+            const auto end = plain.find('\n', start);
+            CHECK(plain.substr(start, end - start).size() < width);
+            ++lines; start = end == std::string::npos ? plain.size() : end + 1;
+        }
+        CHECK(lines <= height);
+        CHECK(!plain.empty() && plain.back() != '\n');
+        CHECK(plain.find("STOP") != std::string::npos);
+    };
+    fits(40, 18);
+    fits(80, 24);
+    fits(32, 8);
+    fits(18, 3);
+    fits(100, 12);
+
+    // Idle feedback sequences/ages should not force redraws.
+    v.tel_age_ms = 40;
+    const auto steady = render(v);
+    v.tel_seq += 1; v.tel_control_seq += 1; v.tel_age_ms = 490;
+    CHECK(render(v) == steady);
+    v.tel_age_ms = 501;
+    CHECK(render(v) != steady);
+    v.peer_online = false;
+    const auto offline = strip_ansi(render(v));
+    CHECK(offline.find("Accepted axes   : UNKNOWN") != std::string::npos);
+    CHECK(offline.find("+153") == std::string::npos);
+    std::cout << "PASS TUI render: colors, viewport bounds, no last-row scroll, stale/offline feedback and stable idle frame\n";
 }
+
+void test_frame_output() {
+    FrameOutput out;
+    std::string stream;
+    int calls = 0;
+    auto write = [&](const char* data, std::size_t size) {
+        ++calls;
+        const auto n = calls == 1 ? std::size_t(2) : size;
+        stream.append(data, n);
+        return static_cast<long>(n);
+    };
+    const std::string a = "\x1b[Hframe A\x1b[J", b = "\x1b[Hframe B\x1b[J";
+    CHECK(!out.update(a, write));          // ANSI command intentionally split
+    CHECK(stream == a.substr(0, 2));
+    CHECK(!out.update(b, write));          // finish A, never interleave B
+    CHECK(stream == a);
+    CHECK(out.update(b, write));
+    CHECK(stream == a + b);
+    CHECK(out.update(b, write));           // unchanged frame suppressed
+    CHECK(calls == 3);
+    FrameOutput blocked;
+    auto eagain = [](const char*, std::size_t) { return -1L; };
+    CHECK(!blocked.update(a, eagain));
+    stream.clear();
+    CHECK(blocked.update(b, write));       // fully unsent A replaced by B
+    CHECK(stream == b);
+    std::cout << "PASS TUI frame output: partial write, no interleaving, backpressure coalescing, deduplication\n";
+}
+
 } // namespace
 
 int main() {
@@ -212,6 +265,7 @@ int main() {
     test_conflict_and_power();
     test_event_log();
     test_render();
+    test_frame_output();
     if (failures) { std::cerr << "test_tui: " << failures << " FAILED\n"; return 1; }
     std::cout << "test_tui: ALL PASSED (pure logic, no terminal)\n";
     return 0;

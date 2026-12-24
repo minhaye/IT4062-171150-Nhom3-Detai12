@@ -147,86 +147,163 @@ inline std::string server_label(const std::string& connection) {
     return "DISCONNECTED";
 }
 
-inline std::string render(const ViewModel& v, std::size_t width = 100) {
-    const auto fit = [&](const std::string& s) { return EventLog::cut_utf8(s, width); };
+// Keep the display within the real viewport, leaving the last column unused
+// so terminals with delayed wrap do not scroll. Never clear the entire screen
+// between frames; the last row has no newline.
+inline std::string render(const ViewModel& v, std::size_t width = 100,
+                          std::size_t height = 24, bool color = true) {
+    width = std::clamp<std::size_t>(width, 1, 100);
+    height = std::clamp<std::size_t>(height, 1, 24);
+    const std::size_t usable = width - 1;
+    const bool compact = usable < 64;
+    const char* cyan = "\x1b[1;36m";
+    const char* green = "\x1b[1;32m";
+    const char* yellow = "\x1b[1;33m";
+    const char* red = "\x1b[1;31m";
+    const char* dim = "\x1b[2m";
+    const char* white = "\x1b[1m";
+    const char* reset = "\x1b[0m";
     std::string out = "\x1b[H";
-    const auto line = [&](const std::string& s) { out += fit(s); out += "\x1b[K\r\n"; };
+    std::size_t rows = 0;
+    const auto line = [&](const std::string& s, const char* style = "") {
+        if (rows >= height) return;
+        if (rows++) out += "\r\n";
+        if (color && *style) out += style;
+        out += EventLog::cut_utf8(s, usable);
+        if (color && *style) out += reset;
+        out += "\x1b[K";
+    };
+    const auto separator = [&]() {
+        line(std::string(usable, '-'), dim);
+    };
 
-    line("============================================================");
-    line("                  VCTL - PHYSICAL VEHICLE");
-    line("============================================================");
-    line(" SERVER          : " + server_label(v.connection) +
-         (v.server.empty() ? "" : " (" + v.server + ")") + "  [" + v.client_id + "]");
-    line(std::string(" VEHICLE AGENT   : ") + (v.peer_online ? "ONLINE" : "OFFLINE"));
+    const bool connected = v.connection == "authenticated";
+    const bool stale = v.telemetry_valid && v.tel_age_ms > STALE_AFTER_MS;
+    const bool feedback = v.peer_online && v.telemetry_valid;
+    const bool controlled = v.status_valid && v.status_mode == 1 && v.peer_online;
+    const auto status_tone = !v.peer_online ? red : !v.status_valid ? yellow :
+        v.status_reason == 6 ? red : controlled ? green : yellow;
 
     std::string permission = v.operator_state;
     if (v.operator_state == "stopped") permission = "STOPPED (locked; press R to UNSTOP)";
     else if (v.operator_state == "waiting_unstop_result") permission = "WAITING FOR UNSTOP RESULT";
     else if (v.operator_state == "armed_wait_input") permission = "ARMED locally (press W/A/S/D or arrow)";
     else if (v.operator_state == "publishing") permission = "ARMED locally, publishing";
-    line(" OPERATOR        : " + permission);
 
     std::string vehicle = "UNKNOWN (no VEHICLE_STATUS)";
-    if (v.status_valid) {
+    if (v.status_valid && !v.peer_online) vehicle = "UNKNOWN (peer offline)";
+    else if (v.status_valid) {
         vehicle = std::string(v.status_mode == 1 ? "CONTROLLED" : "SAFE") + " [" + reason_name(v.status_reason) + "]";
     }
-    line(" CONTROL STATE   : " + vehicle);
-    line(" BLE DEVICE      : UNKNOWN OVER VCTL (see bridge log)");
-    line("");
-    line(" DRIVE");
-    line(" Power           : " + std::to_string(v.power) + "%  " + power_bar(v.power));
-    line(std::string(" Direction       : ") + direction_name(v.direction));
-    line("");
+    const std::string direction = direction_name(v.direction);
+    const std::string power = std::to_string(v.power) + "%  " + power_bar(v.power);
+    const auto power_tone = v.power >= 80 ? yellow : cyan;
 
-    const bool stale = v.telemetry_valid && v.tel_age_ms > STALE_AFTER_MS;
-    std::string m1 = " ---", m2 = " ---", m3 = " ---", m4 = " ---";
+    // Prioritize STOP/status/controls when the user shrinks the terminal.
+    if (height < 12 || width < 32) {
+        line("SPACE: STOP | Q: QUIT", red);
+        line(std::string("SERVER: ") + server_label(v.connection) +
+             "  AGENT: " + (v.peer_online ? "ONLINE" : "OFFLINE"), connected && v.peer_online ? green : red);
+        line("STATE: " + vehicle, status_tone);
+        line("OPERATOR: " + permission, v.operator_state == "stopped" ? red : yellow);
+        line("POWER: " + std::to_string(v.power) + "%  " + direction, power_tone);
+        line("WASD / arrows | R: UNSTOP | +/-", white);
+        if (!feedback) line("Accepted commands: UNKNOWN, NOT zero", yellow);
+        else line(stale ? "Accepted commands: STALE" : "Accepted commands: FRESH", stale ? yellow : green);
+        line("Resize terminal for motor dashboard.", dim);
+        out += "\x1b[J";
+        return out;
+    }
+
+    line(" VCTL - PHYSICAL VEHICLE", cyan);
+    line(" SERVER          : " + server_label(v.connection) +
+         (compact || v.server.empty() ? "" : " (" + v.server + ")") + "  [" + v.client_id + "]",
+         connected ? green : v.connection == "disconnected" ? red : yellow);
+    line(std::string(" VEHICLE AGENT   : ") + (v.peer_online ? "ONLINE" : "OFFLINE"),
+         v.peer_online ? green : red);
+    line(" CONTROL STATE   : " + vehicle, status_tone);
+    line(" OPERATOR        : " + permission, v.operator_state == "stopped" ? red :
+         v.operator_state == "waiting_unstop_result" ? yellow : green);
+    line(" Power           : " + power, power_tone);
+    line(" Direction       : " + direction, v.direction == Direction::Conflict ? yellow : white);
+    // Keep the critical key hints in the top 9 rows at every practical size.
+    line(" SPACE/X: STOP | R: UNSTOP | Q: STOP & QUIT", red);
+    line(" WASD / arrows | +/=: +5% | -/_: -5%", white);
+
     std::string motor_hdr = " MOTOR COMMANDS (accepted UNKNOWN, NOT zero)";
-    if (!v.peer_online) {
-        motor_hdr = " MOTOR COMMANDS (OFFLINE - accepted UNKNOWN)";
-    } else if (v.telemetry_valid) {
+    std::string m1 = "---", m2 = "---", m3 = "---", m4 = "---";
+    if (!v.peer_online) motor_hdr = " MOTOR COMMANDS (OFFLINE - accepted UNKNOWN)";
+    else if (feedback) {
         const auto d = mix_side_duties(static_cast<int>(v.tel_throttle), static_cast<int>(v.tel_steering));
-        m1 = format_signed_duty(d.left);
-        m2 = format_signed_duty(d.right);
-        m3 = format_signed_duty(d.left);
-        m4 = format_signed_duty(d.right);
+        m1 = m3 = format_signed_duty(d.left);
+        m2 = m4 = format_signed_duty(d.right);
         motor_hdr = stale ? " MOTOR COMMANDS (STALE accepted-derived, NOT measured PWM)"
                           : " MOTOR COMMANDS (accepted-derived, NOT measured PWM)";
     }
-    auto pad_col = [](const std::string& s) {
-        std::string r = s;
+    if (compact) {
+        line(!feedback ? " MOTORS: UNKNOWN (NOT zero)" : stale ? " MOTORS: STALE (derived)" :
+             " MOTORS: derived, NOT measured", stale || !feedback ? yellow : cyan);
+    } else {
+        line(motor_hdr, stale || !feedback ? yellow : cyan);
+    }
+    auto pad_col = [](std::string r) {
         while (r.size() < 6) r.push_back(' ');
         return r;
     };
-    line(motor_hdr);
-    line("                  FRONT");
-    line("          M1                M2");
-    line("         " + pad_col(m1) + "            " + pad_col(m2));
-    line("          M3                M4");
-    line("         " + pad_col(m3) + "            " + pad_col(m4));
-    line("                   REAR");
-    line("");
+    line(" FRONT    M1 " + pad_col(m1) + " | M2 " + pad_col(m2), stale || !feedback ? yellow : green);
+    line(" REAR     M3 " + pad_col(m3) + " | M4 " + pad_col(m4), stale || !feedback ? yellow : green);
     line(" Requested axes  : Throttle=" + std::to_string(v.requested.throttle) +
          "  Steering=" + std::to_string(v.requested.steering) + " (local intent)");
-    if (!v.telemetry_valid) {
-        line(" Accepted axes   : UNKNOWN (no telemetry; NOT zero)");
-        line(" Telemetry age   : UNKNOWN");
+    if (!feedback) {
+        line(" Accepted axes   : UNKNOWN (no telemetry; NOT zero)", yellow);
+        line(" Telemetry age   : UNKNOWN", yellow);
     } else {
         line(" Accepted axes   : Throttle=" + std::to_string(v.tel_throttle) +
-             "  Steering=" + std::to_string(v.tel_steering) +
-             " (seq=" + std::to_string(v.tel_seq) + " ctrl=" + std::to_string(v.tel_control_seq) + ")");
-        line(" Telemetry age   : " + std::to_string(v.tel_age_ms) + " ms" + (stale ? "  STALE" : ""));
+             "  Steering=" + std::to_string(v.tel_steering) + (stale ? "  STALE" : ""), stale ? yellow : green);
+        // The exact sequence and millisecond ages change even when the
+        // vehicle is idle. Display the meaningful freshness boundary instead
+        // to avoid repainting unchanged visible state 10 times a second.
+        line(stale ? " Telemetry age   : >500 ms (STALE)" : " Telemetry age   : <=500 ms (FRESH)",
+             stale ? yellow : dim);
     }
-    line("");
-    line("                    W / UP");
-    line("      A / LEFT      S / DOWN      D / RIGHT   (lease ~" + std::to_string(v.lease_ms) + " ms)");
-    line(" R: UNSTOP | SPACE/X: STOP | +/=: +5% | -/_: -5% | Q: STOP & QUIT");
-    line(" Events (latest):");
-    const std::size_t start_idx = v.events.size() > 3 ? v.events.size() - 3 : 0;
-    for (std::size_t i = start_idx; i < v.events.size(); ++i) line("  " + v.events[i]);
-    line("============================================================");
+    if (rows + 2 <= height) separator();
+    if (!v.events.empty() && rows + 2 <= height) {
+        line(" Recent events:", dim);
+        const auto count = std::min({std::size_t(3), v.events.size(), height - rows});
+        for (std::size_t i = v.events.size() - count; i < v.events.size(); ++i)
+            line("  " + v.events[i], dim);
+    }
     out += "\x1b[J";
     return out;
 }
+
+// One nonblocking write per invocation. Finish an already-partial frame
+// before any other frame, otherwise a split ANSI sequence can corrupt the
+// display. Unsent frames may be replaced; there is no growing output queue.
+// Identical complete frames are skipped.
+class FrameOutput {
+public:
+    template<class Write>
+    bool update(const std::string& frame, Write write) {
+        if (offset_ == 0) {
+            if (frame == last_) { pending_.clear(); return true; }
+            pending_ = frame;
+        }
+        const auto remaining = pending_.size() - offset_;
+        const auto written = write(pending_.data() + offset_, remaining);
+        if (written > 0 && static_cast<std::size_t>(written) <= remaining)
+            offset_ += static_cast<std::size_t>(written);
+        if (offset_ != pending_.size()) return false;
+        last_ = std::move(pending_);
+        pending_.clear();
+        offset_ = 0;
+        return frame == last_;
+    }
+
+private:
+    std::string pending_, last_;
+    std::size_t offset_ = 0;
+};
 
 // Test helper: drops ANSI control sequences so assertions can read the visible text.
 inline std::string strip_ansi(const std::string& text) {

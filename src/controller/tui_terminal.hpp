@@ -50,17 +50,22 @@ public:
         (void)::tcsetattr(STDIN_FILENO, TCSANOW, &saved_);
     }
 
-    // One nonblocking attempt. A stalled terminal never blocks the safety loop; it only loses a redraw.
-    bool write_frame(const std::string& frame) noexcept {
+    // One nonblocking attempt; resume partial frames without interleaving.
+    // A stalled terminal cannot block the safety loop.
+    bool write_frame(const std::string& frame) {
         if (!active_) return false;
-        const auto written = ::write(STDOUT_FILENO, frame.data(), frame.size());
-        return written == static_cast<ssize_t>(frame.size());
+        return output_.update(frame, [](const char* data, std::size_t size) {
+            return ::write(STDOUT_FILENO, data, size);
+        });
     }
 
-    std::size_t columns() const noexcept {
+    struct Dimensions { std::size_t columns, rows; };
+    Dimensions dimensions() const noexcept {
         winsize size{};
-        if (::ioctl(STDOUT_FILENO, TIOCGWINSZ, &size) == 0 && size.ws_col >= 40) return size.ws_col;
-        return 100;
+        if (::ioctl(STDOUT_FILENO, TIOCGWINSZ, &size) == 0)
+            return {size.ws_col ? std::size_t(size.ws_col) : 80,
+                    size.ws_row ? std::size_t(size.ws_row) : 24};
+        return {80, 24};
     }
     bool active() const noexcept { return active_; }
 
@@ -75,6 +80,7 @@ private:
         }
     }
 
+    FrameOutput output_;
     termios saved_{};
     int out_flags_ = -1;
     bool active_ = false;

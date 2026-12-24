@@ -174,6 +174,7 @@ class Stack:
 
     def tui(self, *extra):
         env = {**os.environ, "VCTL_PSK_HEX": self.keys[0], "TERM": "xterm-256color"}
+        env.pop("NO_COLOR", None)  # test color-enabled terminal explicitly
         return Tui([CONTROLLER, "--host", "127.0.0.1", "--port", str(self.port), "--id", "ctl_01", "--tui", *extra], env)
 
     def close(self):
@@ -202,6 +203,24 @@ def test_drive_stop_power_and_restore(d):
         s = t.wait_for("VEHICLE AGENT   : ONLINE")
         assert "SERVER          : CONNECTED" in s and "[ctl_01]" in s, s
         assert "STOPPED (locked; press R to UNSTOP)" in s and "Accepted axes   : UNKNOWN (no telemetry; NOT zero)" in s, s
+        # A standard Windows-sized terminal must not scroll the dashboard.
+        fcntl.ioctl(t.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 18, 80, 0, 0))
+        t.settle(0.4)
+        s = t.screen()
+        assert len(s.splitlines()) <= 18 and all(len(row) < 80 for row in s.splitlines()), s
+        assert "SPACE/X: STOP" in s and "M1" in s and "M4" in s, s
+        assert "\x1b[1;36m" in t.buf and "\x1b[1;31m" in t.buf
+        t.settle(0.3)
+        before = t.buf.count("\x1b[H")
+        t.settle(0.6)
+        assert t.buf.count("\x1b[H") - before <= 2, "idle TUI continuously repaints"
+        fcntl.ioctl(t.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 8, 40, 0, 0))
+        t.settle(0.35)
+        s = t.screen()
+        assert len(s.splitlines()) <= 8 and all(len(row) < 40 for row in s.splitlines()), s
+        assert "SPACE: STOP" in s, s
+        fcntl.ioctl(t.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+        t.wait_for("MOTOR COMMANDS")
         # Locked: arrows and WASD never move anything, nothing is armed by itself.
         t.hold(UP, 0.4)
         t.hold(b"w", 0.4)
