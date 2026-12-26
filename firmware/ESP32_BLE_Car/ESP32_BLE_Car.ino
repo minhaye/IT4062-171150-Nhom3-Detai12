@@ -466,8 +466,10 @@ void service() {
                 calibration.handle(cal_batch.mail.data.data(), cal_batch.mail.size, MOTORS, cal_ready, cal_reply);
                 send_cal_reply = true;
             }
-#endif
             if (!send_cal_reply) return;
+#else
+            return;
+#endif
         } else {
             if (!batch.subscribed) {
                 fault(now, car::End::ack_fault);
