@@ -217,6 +217,34 @@ class CalibrationBridgeTests(unittest.IsolatedAsyncioTestCase):
         await w.drain()
         self.assertTrue(vb.decode_reply(await r.readexactly(vb.REP.size))["ok"])
 
+    async def test_rapid_sets_allocate_monotonic_revisions_and_shutdown_sync(self):
+        shutdown_called = asyncio.Event()
+        h = CalibrationBridgeHarness(self.cal_path, ack_delay=0.02, token="")
+        h.manager.on_shutdown = shutdown_called.set
+        await h.start()
+        self.addAsyncCleanup(h.stop)
+
+        r, w = await asyncio.open_connection("127.0.0.1", h.port)
+        self.addAsyncCleanup(self._close_writer, w)
+        await r.readexactly(vb.REP.size)
+
+        cr, cw = await asyncio.open_connection("127.0.0.1", h.cal_port)
+        cal = CalibrationClient(cr, cw)
+        self.addAsyncCleanup(cal.close)
+        await cal.recv_state()
+
+        await cal.send({"type": "set", "req_id": 1, "gains": [97, 95, 92, 90]})
+        await cal.send({"type": "set", "req_id": 2, "gains": [96, 95, 92, 90]})
+        st = await cal.recv_state(
+            lambda m: m.get("req_id") == 2 and m.get("apply_state") == "APPLIED"
+        )
+        self.assertEqual(st["gains"], [96, 95, 92, 90])
+        self.assertGreaterEqual(st["revision"], 5)
+
+        await self._close_writer(w)
+        await cal.send({"type": "shutdown_sync"})
+        await asyncio.wait_for(shutdown_called.wait(), 2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -95,11 +95,13 @@ class _Request:
 class CalibrationManager:
     """Single authoritative manager for BLE motor calibration, atomic local persistence, and sync."""
 
-    def __init__(self, calibration_file=None, token="", synchronizer=None):
+    def __init__(self, calibration_file=None, token="", synchronizer=None, on_shutdown=None):
         self.calibration_file = Path(calibration_file) if calibration_file else None
         self.token = token or ""
         self.synchronizer = synchronizer
+        self.on_shutdown = on_shutdown
         self.profile = self._load_initial()
+        self._next_revision = self.profile.revision
         self.desired_gains = list(self.profile.gains)
         self.ble_state = "DISCONNECTED"
         self.device_confirmed = False
@@ -283,8 +285,13 @@ class CalibrationManager:
                     self.schedule_sync(force=bool(msg.get("force", False)))
                     await self.broadcast()
                 elif mtype == "shutdown_sync":
+                    deadline = time.monotonic() + 2.0
+                    while self.active_session is not None and time.monotonic() < deadline:
+                        await asyncio.sleep(0.05)
                     await self.flush_sync()
                     await self.broadcast()
+                    if callable(self.on_shutdown):
+                        self.on_shutdown()
         except Exception:
             pass
         finally:
@@ -311,10 +318,12 @@ class CalibrationManager:
             await self.broadcast()
             return
         try:
+            next_rev = max(self._next_revision, self.profile.revision) + 1
+            self._next_revision = next_rev
             validated = mc.MotorCalibrationProfile(
                 gains=tuple(int(g) for g in gains),
                 signs=self.profile.signs,
-                revision=self.profile.revision + 1,
+                revision=next_rev,
             )
         except Exception as exc:
             self.apply_rejected(str(exc))
@@ -904,6 +913,9 @@ def main(argv=None):
                     car_type=car_type, transport=transport, calibration_manager=cal_manager)
 
     async def run():
+        shutdown_event = asyncio.Event()
+        if cal_manager is not None:
+            cal_manager.on_shutdown = shutdown_event.set
         server = await bridge.serve(args.listen_host, args.listen_port)
         cal_server = None
         if cal_manager is not None and args.cal_listen_port is not None:
@@ -912,8 +924,15 @@ def main(argv=None):
             print(f"calibration listening on 127.0.0.1:{cal_port}", flush=True)
         print(f"listening on {args.listen_host}:{args.listen_port}", flush=True)
         async with server:
+            serve_task = asyncio.create_task(server.serve_forever())
+            stop_task = asyncio.create_task(shutdown_event.wait())
             try:
-                await server.serve_forever()
+                _, pending = await asyncio.wait(
+                    {serve_task, stop_task}, return_when=asyncio.FIRST_COMPLETED
+                )
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
             finally:
                 if bridge.active is not None:
                     bridge.active.cancel()

@@ -427,13 +427,16 @@ try {
                 $syncTcp = New-Object System.Net.Sockets.TcpClient
                 $syncTcp.Connect('127.0.0.1', $WinCalPort)
                 $syncStream = $syncTcp.GetStream()
-                $syncStream.ReadTimeout = 5000
+                $syncStream.ReadTimeout = 12000
                 $syncWriter = New-Object System.IO.StreamWriter($syncStream)
                 $syncWriter.AutoFlush = $true
+                $syncReader = New-Object System.IO.StreamReader($syncStream)
                 if ($CalToken -ne '') {
                     $syncWriter.WriteLine("{`"type`":`"auth`",`"token`":`"$CalToken`"}")
+                    [void]$syncReader.ReadLine()
                 }
                 $syncWriter.WriteLine("{`"type`":`"shutdown_sync`"}")
+                [void]$syncReader.ReadLine()
                 $syncTcp.Close()
             } catch {
             }
