@@ -1,7 +1,3 @@
-#ifndef IT4062_ALT_PINMAP
-#define IT4062_ALT_PINMAP 0
-#endif
-
 #include "src/it4062_drive/arduino_motor_pwm.h"
 #include "src/it4062_drive/calibration_pulse.h"
 

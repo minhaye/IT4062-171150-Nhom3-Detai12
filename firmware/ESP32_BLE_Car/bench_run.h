@@ -7,7 +7,7 @@
 
 namespace car {
 constexpr size_t BENCH_CMD_SIZE = 8, BENCH_ACK_SIZE = 19;
-constexpr uint16_t BENCH_MIN_MS = 500, BENCH_MAX_MS = 1000;
+constexpr uint16_t BENCH_MIN_MS = 500, BENCH_MAX_MS = 10000;
 
 enum class End : uint8_t { none, stop, timeout, watchdog, disconnect, fault, ack_fault, pwm_fault };
 

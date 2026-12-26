@@ -3,12 +3,12 @@
 Two independent demonstrations share the same Server, Agent core and VCTL protocol and differ only at the
 vehicle end:
 
-| | Demo 1 — many pairs (simulation) | Demo 2 — one real car (USB Serial) |
+| | Demo 1 — many pairs (simulation) | Demo 2 — one real car (BLE production) |
 |---|---|---|
 | Proves | Server handles many concurrent authenticated pairs, independent control/telemetry, safe lifecycle | The same control path drives a physical device |
-| Vehicle end | `--backend spatial` (2D physics, **not** a vehicle) | `--backend physical` → TCP bridge on Windows → USB Serial → ESP32-S3 |
-| Controller | web dashboard (WASD) or CLI | terminal UI (`--tui`) |
-| Status | Existing, unchanged (see [INTEGRATION-02 demo](INTEGRATION02_DEMO.md)) | USB software tests use a fake COM device. Real USB hardware UAT is pending. BLE remains a fallback. |
+| Vehicle end | `--backend spatial` (2D physics, **not** a vehicle) | `--backend physical` → TCP bridge on Windows → BLE (`IT4062-CAR`) → ESP32-S3 |
+| Controller | web dashboard (WASD) or CLI | terminal UI (`--tui`, `W/A/S/D` + Arrows) |
+| Status | Existing, unchanged (see [INTEGRATION-02 demo](INTEGRATION02_DEMO.md)) | Mock/PTY software path verified; physical vehicle acceptance pending owner test. (USB remains historical/maintenance.) |
 
 VCTL/TCP and the bridge link are **not encrypted and the bridge has no authentication**. Use a private,
 isolated network, bench conditions and per-endpoint random credentials. Never commit credentials.
@@ -99,14 +99,14 @@ A PWM error latches a fault and tries to detach PWM and drive all eight pins LOW
 motor power on a PWM fault, unexpected motion, or uncertain output. A confirmed STOP reports
 accepted zero PWM commands at the device, and the wheels can still coast.
 
-| Motor | Side | Driver | Default (`IT4062_ALT_PINMAP=0`) | Alt (`IT4062_ALT_PINMAP=1`) |
-|---|---|---|---|---|
-| M1 | Left | DRV8833 #1 A | GPIO4/GPIO5 | GPIO4/GPIO5 |
-| M2 | Right | DRV8833 #1 B | GPIO6/GPIO7 | GPIO13/GPIO14 |
-| M3 | Left | DRV8833 #2 A | GPIO8/GPIO9 | GPIO1/GPIO2 |
-| M4 | Right | DRV8833 #2 B | GPIO10/GPIO11 | GPIO48/GPIO47 |
+| Motor | Side | Driver | Final Physical (`IT4062_PINMAP=2`, default) | Legacy (`IT4062_PINMAP=0`) | Alt (`IT4062_PINMAP=1`) |
+|---|---|---|---|---|---|
+| M1 | Left (front-left) | DRV8833 #1 OUT1/OUT2 | GPIO4 (`IN1`) / GPIO5 (`IN2`) | GPIO4 / GPIO5 | GPIO4 / GPIO5 |
+| M2 | Right (front-right) | DRV8833 #1 OUT3/OUT4 | GPIO6 (`IN3`) / GPIO7 (`IN4`) | GPIO6 / GPIO7 | GPIO13 / GPIO14 |
+| M3 | Left (rear-left) | DRV8833 #2 OUT1/OUT2 | GPIO12 (`IN1`) / GPIO11 (`IN2`) | GPIO8 / GPIO9 | GPIO1 / GPIO2 |
+| M4 | Right (rear-right) | DRV8833 #2 OUT3/OUT4 | GPIO10 (`IN3`) / GPIO9 (`IN4`) | GPIO10 / GPIO11 | GPIO48 / GPIO47 |
 
-`IT4062_ALT_PINMAP=1` targets ESP32-S3 DevKitC boards with the onboard RGB LED on GPIO38 (leaving GPIO48 available). It preserves motor IDs, direction signs (`+1, +1, -1, -1`), X/Y/Z modes, PWM behavior, STOP and watchdogs, and applies to both `ESP32_BLE_Car` and `MotorCalibration`.
+`IT4062_PINMAP=2` is the default for `ESP32_BLE_Car` and `MotorCalibration`. Initial direction signs (`DIR_M1..DIR_M4 = +1`) and pin definitions are centralized in `firmware/libraries/It4062Drive/src/motor_outputs.h`. If you change signs or pinmaps there, regenerate bundled sketch headers with `python3 firmware/sync_drive_headers.py`. If one DRV8833 driver is damaged or absent, isolate it electrically before powering the vehicle; the firmware continues driving all four logical channels in mode `Z` without fabricating feedback.
 
 Arduino IDE 2.x setup:
 
@@ -152,26 +152,21 @@ if ($EspPort -notmatch '^COM[1-9][0-9]*$' -or
 }
 ```
 
-### Compile and upload
+### Compile and upload (BLE production firmware)
 
-The same USB firmware supports testing and production. Use these PowerShell commands:
+Use these PowerShell commands to flash the BLE production firmware (`IT4062-CAR`, `IT4062_PINMAP=2`, `IT4062_USB=0`, `IT4062_BENCH=0`):
 
 ```powershell
 $Board = 'esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,USBMode=hwcdc,CDCOnBoot=cdc,DebugLevel=none'
-$UsbFlags = 'compiler.cpp.extra_flags=-DIT4062_USB=1 -DIT4062_BENCH=0'
-arduino-cli compile --fqbn $Board --build-property $UsbFlags firmware/ESP32_BLE_Car
+$BleFlags = 'compiler.cpp.extra_flags=-DIT4062_USB=0 -DIT4062_BENCH=0 -DIT4062_PINMAP=2'
+arduino-cli compile --fqbn $Board --build-property $BleFlags firmware/ESP32_BLE_Car
 # Owner only: isolate motor power before uploading
-arduino-cli compile --upload --port $EspPort --fqbn $Board --build-property $UsbFlags firmware/ESP32_BLE_Car
+arduino-cli compile --upload --port $EspPort --fqbn $Board --build-property $BleFlags firmware/ESP32_BLE_Car
 ```
 
-If the port changes after upload or reset, rerun the selection block. The separate calibration
-sketch compiles with `arduino-cli compile --fqbn $Board firmware/MotorCalibration`.
-The BLE fallback uses `-DIT4062_BENCH=0` without `IT4062_USB`; the legacy BLE BENCH build uses
-`-DIT4062_BENCH=1` without `IT4062_USB`. Use the explicit BENCH flag to override the local default.
-To select the alternative ESP32-S3 DevKitC GPIO mapping (`IT4062_ALT_PINMAP=1`), add
-`-DIT4062_ALT_PINMAP=1` to `compiler.cpp.extra_flags` for USB, BLE, BENCH, or `MotorCalibration`
-builds (for example, `compiler.cpp.extra_flags=-DIT4062_USB=1 -DIT4062_BENCH=0 -DIT4062_ALT_PINMAP=1`),
-or define `#define IT4062_ALT_PINMAP 1` at the very top of the sketch before `#include` in Arduino IDE.
+After flashing, disconnect the USB cable safely and power the vehicle from its independent regulated supply.
+The separate calibration sketch compiles with `arduino-cli compile --fqbn $Board firmware/MotorCalibration`.
+Historical USB mode uses `-DIT4062_USB=1 -DIT4062_BENCH=0`; BLE BENCH calibration uses `-DIT4062_USB=0 -DIT4062_BENCH=1` (500–10000 ms, default 1000 ms).
 
 For motor-control changes, edit the canonical headers in `firmware/libraries/It4062Drive/src/`.
 Run `python3 firmware/sync_drive_headers.py` from the repository root and commit the regenerated
@@ -228,15 +223,28 @@ else
 fi
 ```
 
-## 3. Physical TUI demonstration
+## 3. One-command physical BLE TUI demonstration
 
 ```
-Linux VM:  Controller --tui  --VCTL/TCP-->  Server  --VCTL/TCP-->  Agent --backend physical
-                                                                       |  private TCP (bridge/README.md)
-Windows:                                        bridge/vctl_ble_bridge.py  --USB Serial-->  ESP32 car
+Windows:  .\scripts\dev\vctl-physical.ps1  (starts Bridge in background + SSH TTY to VM)
+            -> bridge/vctl_ble_bridge.py  --BLE (IT4062-CAR)-->  ESP32-S3 car
+Linux VM: scripts/dev/vctl-physical.sh
+            -> vctl-server (127.0.0.1:9001) + vctl-vehicle-agent --backend physical + vctl-controller --tui
 ```
 
-Four processes plus firmware. The Controller and the Agent are the VCTL peers.
+Normal operation (from PowerShell in the Windows repository root):
+
+```powershell
+.\scripts\dev\vctl-physical.ps1
+```
+
+First-time setup prompts for the Windows VM-facing private IPv4 (for example `192.168.250.1`), saves non-secret settings to `%LOCALAPPDATA%\IT4062\vctl-physical-config.json` (see `scripts/dev/vctl-physical.config.example.json`), and prints an optional narrowly scoped Administrator `New-NetFirewallRule` command. Useful flags: `-Configure`, `-Diagnose` (preflight + BLE scan without starting), and `-Mock` (clearly labeled mock mode without Bluetooth).
+
+Logs:
+- Windows Bridge logs: `%LOCALAPPDATA%\IT4062\logs\<timestamp>\bridge.{stdout,stderr}.log`
+- VM supervisor logs: `~/.local/state/vctl-physical-demo/logs/<timestamp>/{server,agent,controller.stderr}.log`
+
+### Legacy manual BLE BENCH and VM commands (reference)
 
 ### Generate the shared VM credentials once
 
@@ -411,8 +419,8 @@ of one peer isolated to that pair. Server-only mock evidence: `make demo-mocks`.
 | Key | Effect |
 |---|---|
 | `R` | Deliberate UNSTOP. Wait for `ARMED locally`, then give a new direction. This displays VCTL permission. Check the bridge log for device ARM. |
-| ↑ ↓ ← → | Forward, reverse, left, right. Fresh events renew the default 300 ms input pulse. Terminal key repeat can have gaps. Releasing gives neutral on expiry, then idle STOP after 2 s without operator activity. |
-| `+` `-` | Power 30–100 in steps of 5, with neutral request and fresh neutral accepted feedback. Start at 30 on the lifted bench after checking the motor calibration. Default is 70. |
+| `W`/`S`/`A`/`D` or ↑ ↓ ← → | Forward, reverse, left, right. Fresh events renew the default 300 ms input pulse. Terminal key repeat can have gaps. Releasing gives neutral on expiry, then idle STOP after 2 s without operator activity. |
+| `+` / `=` , `-` / `_` | Power 30–100 in steps of 5, with neutral request and fresh neutral accepted feedback. Startup power is 30% (can be raised to ~60% after arming when conditions permit). |
 | `Space` / `X` | STOP. |
 | `Q` | Send STOP, then quit and restore the terminal. |
 

@@ -18,8 +18,9 @@ COMMAND = struct.Struct("<BHhBH")
 REPLY = struct.Struct("<BHBB4B4HBB")
 SIDES = {"left": 5, "right": 10, "both": 15}
 END = ("none", "STOP", "timeout", "watchdog", "disconnect", "fault", "ACK fault", "PWM fault")
-MAX_MOTION_MS = 1000
+MAX_MOTION_MS = 10000
 MIN_MOTION_MS = 500
+DEFAULT_MOTION_MS = 1000
 REFRESH_PERIOD = 0.05
 
 
@@ -155,7 +156,7 @@ def main():
     selection.add_argument("--motor", type=int, choices=(1, 2, 3, 4))
     selection.add_argument("--side", choices=tuple(SIDES), help="omit selection for STOP/PING only")
     parser.add_argument("--duty", type=int, help="signed duty, -255 to 255, excluding 0")
-    parser.add_argument("--duration-ms", type=int, default=MAX_MOTION_MS)
+    parser.add_argument("--duration-ms", type=int, default=DEFAULT_MOTION_MS)
     parser.add_argument("--log-file", type=Path, help="append this run's results to a UTF-8 file")
     args = parser.parse_args()
     mask = (1 << (args.motor - 1)) if args.motor else SIDES.get(args.side, 0)

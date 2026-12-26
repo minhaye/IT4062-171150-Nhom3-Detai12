@@ -115,6 +115,42 @@ class CodecTests(unittest.TestCase):
         self.assertEqual(vb.validate_listen_host("127.0.0.1"), "127.0.0.1")
 
 
+class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bench_advertising_instead_of_production_raises_clear_error(self):
+        import types
+        from unittest.mock import patch
+
+        class FakeDevice:
+            def __init__(self, name):
+                self.name = name
+
+        class FakeScanner:
+            @staticmethod
+            async def discover(timeout=10.0):
+                return [FakeDevice("OtherDevice"), FakeDevice("IT4062-BENCH")]
+
+        class FakeClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+        fake_bleak = types.SimpleNamespace(BleakClient=FakeClient, BleakScanner=FakeScanner)
+        with patch.dict(sys.modules, {"bleak": fake_bleak}):
+            factory = vb.real_client_factory("IT4062-CAR", None, 1.0)
+            with self.assertRaisesRegex(RuntimeError, "IT4062-BENCH.*IT4062_BENCH=0"):
+                await factory()
+
+        class EmptyScanner:
+            @staticmethod
+            async def discover(timeout=10.0):
+                return []
+
+        fake_bleak_empty = types.SimpleNamespace(BleakClient=FakeClient, BleakScanner=EmptyScanner)
+        with patch.dict(sys.modules, {"bleak": fake_bleak_empty}):
+            factory = vb.real_client_factory("IT4062-CAR", None, 1.0)
+            with self.assertRaisesRegex(RuntimeError, "not found"):
+                await factory()
+
+
 class StartupTests(Base):
     async def test_total_startup_budget_covers_factory_and_subscription(self):
         class SlowSubscribe(vb.SimBleClient):

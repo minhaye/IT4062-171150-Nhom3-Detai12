@@ -25,6 +25,17 @@ so coast depends on the outputs and the operator retains a physical power cutoff
 commands and the armed bit. They do not measure wheel motion. Use this unpaired service on
 the private, supervised bench described in the [runbook](../docs/PHYSICAL_DEMO_RUNBOOK.md).
 
+### BLE Calibration Management (`0004` / `0005`)
+
+On the same service `a1f40620-4b12-4a01-8b01-000000000001` (production BLE build only),
+characteristic `0004` (`CAL_CMD`, write with response) and `0005` (`CAL_ACK`, notify) manage
+the per-motor PWM gain profile (`[50..100]%` for M1–M4) independently of motion commands:
+
+- `CAL_CMD` (12 bytes, little-endian): `magic:u8(0xC1) | op:u8(1=GET,2=SET) | seq:u16(>=1) | gains[4]:u8 | revision:u32`
+- `CAL_ACK` (16 bytes, little-endian): `magic:u8(0xC2) | op:u8 | seq:u16 | status:u8(0=OK,1=BAD_FRAME,2=BAD_SEQ,3=OUT_OF_RANGE,4=NOT_READY) | applied:u8(0/1) | gains[4]:u8 | revision:u32 | profile_crc:u16`
+- `profile_crc` is CRC-16/CCITT-FALSE over `[schema_version(1), g1, g2, g3, g4, sign_bits, revision_le32]`.
+- Calibration operations never arm, drive, or refresh Gate watchdogs/leases, and motion/STOP commands always take priority.
+
 ## USB production and maintenance framing
 
 Build for ESP32-S3 native **Hardware CDC and JTAG** with **USB CDC On Boot** enabled,
@@ -107,14 +118,16 @@ tester reports the failure and exits; the lease and watchdog still apply.
 is compiled into a given image. BENCH uses the same opcodes, sequence, statuses, Gate,
 SideRamp and GPIO mappings as BLE V1.
 
-Compile-time GPIO mapping is selected via `IT4062_ALT_PINMAP` (default `0`: M1=4/5, M2=6/7,
-M3=8/9, M4=10/11; `IT4062_ALT_PINMAP=1`: M1=4/5, M2=13/14, M3=1/2, M4=48/47 for ESP32-S3 DevKitC
-with RGB LED on GPIO38). Wire formats, motor IDs, direction signs, X/Y/Z modes, PWM behavior,
+Compile-time GPIO mapping is selected via `IT4062_PINMAP` (default `2`: final physical
+ESP32-S3-N16R8 wiring M1=4/5, M2=6/7, M3=12/11, M4=10/9; `0`: historical legacy M1=4/5,
+M2=6/7, M3=8/9, M4=10/11; `1`: alternative ESP32-S3 DevKitC with RGB LED on GPIO38,
+M1=4/5, M2=13/14, M3=1/2, M4=48/47). `IT4062_ALT_PINMAP=0|1` remains supported as a
+compatibility alias. Wire formats, motor IDs, direction signs, X/Y/Z modes, PWM behavior,
 STOP and watchdogs remain identical across USB, BLE and BENCH builds.
 
 A BENCH command is 8 bytes, little-endian: opcode u8, sequence u16, signed duty i16,
 motor mask u8 and duration in ms u16. DRIVE accepts signed magnitudes 1–255, one
-selected motor or a left (`0x05`), right (`0x0a`) or both (`0x0f`) mask, and 500–1000 ms.
+selected motor or a left (`0x05`), right (`0x0a`) or both (`0x0f`) mask, and 500–10000 ms.
 The lowest mask bit selects M1. ARM, STOP and PING use zero arguments. A repeat DRIVE
 keeps the same mask, duty and duration and refreshes the 300 ms Gate lease. The deadline
 is fixed by receipt of the first DRIVE. A terminal pulse cannot resume on that connection.

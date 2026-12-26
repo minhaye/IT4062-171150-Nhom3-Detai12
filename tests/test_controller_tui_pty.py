@@ -141,9 +141,28 @@ class Stack:
         # Demo-2 path with a MOCK bridge (no Bluetooth, nothing can move): bridge, Agent, wait for the backend's
         # first confirmed SAFE fence, and only then let the caller start the Controller.
         bridge_port = free_port()
+        self.cal_port = free_port()
         self.bridge_log = os.path.join(directory, "bridge.log")
+        self.cal_file = os.path.join(directory, "motor_calibration.h")
+        with open(self.cal_file, "w", encoding="utf-8") as cf:
+            cf.write(
+                "#pragma once\n"
+                "#define IT4062_MOTOR_CALIBRATION_SCHEMA_VERSION 1\n"
+                "#define IT4062_MOTOR_CALIBRATION_REVISION 1u\n"
+                "#define IT4062_M1_GAIN_PERCENT 100\n"
+                "#define IT4062_M2_GAIN_PERCENT 100\n"
+                "#define IT4062_M3_GAIN_PERCENT 100\n"
+                "#define IT4062_M4_GAIN_PERCENT 100\n"
+                "#define IT4062_DIR_M1 +1\n"
+                "#define IT4062_DIR_M2 +1\n"
+                "#define IT4062_DIR_M3 +1\n"
+                "#define IT4062_DIR_M4 +1\n"
+            )
         self.spawn("bridge", [sys.executable, "-u", BRIDGE, "--mock", "--mock-ack-ms", "90",
-                              "--listen-port", str(bridge_port), "--log-level", "DEBUG"], {})
+                              "--listen-port", str(bridge_port),
+                              "--cal-listen-port", str(self.cal_port),
+                              "--calibration-file", self.cal_file,
+                              "--no-cal-sync", "--log-level", "DEBUG"], {})
         self.wait_log(lambda text: "listening on" in text, "bridge listening")
         self.spawn("agent", [*agent, "--backend", "physical", "--bridge-host", "127.0.0.1",
                              "--bridge-port", str(bridge_port)], {"VCTL_PSK_HEX": keys[1]})
@@ -174,6 +193,7 @@ class Stack:
 
     def tui(self, *extra):
         env = {**os.environ, "VCTL_PSK_HEX": self.keys[0], "TERM": "xterm-256color"}
+        env.pop("NO_COLOR", None)  # test color-enabled terminal explicitly
         return Tui([CONTROLLER, "--host", "127.0.0.1", "--port", str(self.port), "--id", "ctl_01", "--tui", *extra], env)
 
     def close(self):
@@ -199,91 +219,110 @@ def test_drive_stop_power_and_restore(d):
     st = Stack(d)
     t = st.tui()
     try:
-        s = t.wait_for("Peer: ONLINE")
-        assert "Server: authenticated" in s and "Client: ctl_01" in s, s
-        assert "STOPPED (locked; press R to UNSTOP)" in s and "Telemetry: none (accepted state UNKNOWN, not zero)" in s, s
-        # Locked: arrows never move anything, nothing is armed by itself.
-        t.hold(UP, 0.6)
+        s = t.wait_for("VEHICLE AGENT   : ONLINE")
+        assert "SERVER          : CONNECTED" in s and "[ctl_01]" in s, s
+        assert "STOPPED (locked; press R to UNSTOP)" in s and "Accepted axes   : UNKNOWN (no telemetry; NOT zero)" in s, s
+        # A standard Windows-sized terminal must not scroll the dashboard.
+        fcntl.ioctl(t.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 18, 80, 0, 0))
+        t.settle(0.4)
         s = t.screen()
-        assert "Requested: NEUTRAL" in s and "STOPPED (locked" in s, s
+        assert len(s.splitlines()) <= 18 and all(len(row) < 80 for row in s.splitlines()), s
+        assert "SPACE/X: STOP" in s and "M1" in s and "M4" in s, s
+        assert "\x1b[1;36m" in t.buf and "\x1b[1;31m" in t.buf
+        t.settle(0.3)
+        before = t.buf.count("\x1b[H")
+        t.settle(0.6)
+        assert t.buf.count("\x1b[H") - before <= 2, "idle TUI continuously repaints"
+        fcntl.ioctl(t.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 8, 40, 0, 0))
+        t.settle(0.35)
+        s = t.screen()
+        assert len(s.splitlines()) <= 8 and all(len(row) < 40 for row in s.splitlines()), s
+        assert "SPACE: STOP" in s, s
+        fcntl.ioctl(t.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+        t.wait_for("MOTOR COMMANDS")
+        # Locked: arrows and WASD never move anything, nothing is armed by itself.
+        t.hold(UP, 0.4)
+        t.hold(b"w", 0.4)
+        s = t.screen()
+        assert "Direction       : NEUTRAL" in s and "STOPPED (locked" in s, s
 
         # R = deliberate UNSTOP; arming alone sends no motion and requires a NEW direction.
         t.send(b"r")
-        s = t.wait_for("ARMED locally (press an arrow)")
-        assert "Throttle: 0" in s, s
+        s = t.wait_for("ARMED locally (press W/A/S/D or arrow)")
+        assert "Throttle=0" in s, s
         t.wait_for("SAFE [WAITING_FOR_CONTROL]")
 
-        # Hold UP: a stream of fresh key events keeps the lease alive; accepted axes come from real telemetry.
-        t.hold(UP, 0.8)
-        s = t.wait_for("accepted axes=70,0", timeout=3.0)
-        assert "Requested: FORWARD" in s and "Throttle: 70" in s and "CONTROLLED [FRESH_CONTROL]" in s, s
+        # Hold W (lowercase): a stream of fresh key events keeps the lease alive; default power is 30%.
+        t.hold(b"w", 0.8)
+        s = t.wait_for("Accepted axes   : Throttle=30  Steering=0", timeout=3.0)
+        assert "Direction       : FORWARD" in s and "Throttle=30" in s and "CONTROLLED [FRESH_CONTROL]" in s, s
         # Release: no more events -> neutral within the lease, then accepted axes follow the neutral request.
-        t.wait_for("Requested: NEUTRAL", timeout=3.0)
-        s = t.wait_for("accepted axes=0,0", timeout=3.0)
+        t.wait_for("Direction       : NEUTRAL", timeout=3.0)
+        s = t.wait_for("Accepted axes   : Throttle=0  Steering=0", timeout=3.0)
         assert "ARMED locally, publishing" in s, s
 
-        # +/- only while stationary; the power applies to the next direction.
+        # +/- only while stationary; the power applies to the next direction (WASD and arrows).
         t.send(b"+")
-        t.wait_for("Power: 75%")
-        t.hold(RIGHT, 0.6)
-        t.wait_for("accepted axes=0,75", timeout=3.0)
+        t.wait_for("Power           : 35%")
+        t.hold(b"D", 0.6)
+        t.wait_for("Accepted axes   : Throttle=0  Steering=35", timeout=3.0)
         t.settle(0.5)
         t.hold(LEFT, 0.5)
-        s = t.wait_for("accepted axes=0,-75", timeout=3.0)
-        assert "Requested: LEFT" in s, s
+        s = t.wait_for("Accepted axes   : Throttle=0  Steering=-35", timeout=3.0)
+        assert "Direction       : LEFT" in s, s
         t.send(b"+")                      # moving: ignored
         t.pump(0.1)
-        assert "Power: 75%" in t.screen(), t.screen()
-        t.wait_for("Requested: NEUTRAL", timeout=3.0)
-        t.wait_for("accepted axes=0,0")
-        t.send(b"--")
-        t.wait_for("Power: 65%")
+        assert "Power           : 35%" in t.screen(), t.screen()
+        t.wait_for("Direction       : NEUTRAL", timeout=3.0)
+        t.wait_for("Accepted axes   : Throttle=0  Steering=0")
+        t.send(b"-")
+        t.wait_for("Power           : 30%")
 
         # Opposite keys: conflict -> neutral for as long as events continue; nothing is accepted but neutral.
-        t.send(UP)
-        t.hold(DOWN, 0.5)
+        t.send(b"w")
+        t.hold(b"s", 0.5)
         s = t.screen()
-        assert "CONFLICT" in s and "Throttle: 0" in s, s
-        assert "accepted axes=65,0" not in s and "accepted axes=-65,0" not in s, s
-        t.wait_for("Requested: NEUTRAL", timeout=3.0)
+        assert "CONFLICT" in s and "Throttle=0" in s, s
+        assert "Throttle=30" not in s and "Throttle=-30" not in s, s
+        t.wait_for("Direction       : NEUTRAL", timeout=3.0)
 
         # Escape fragments, modified arrows and unknown keys never move the car. The Controller must still be
         # ARMED here (a fresh arrow just refreshed operator-idle), otherwise "no motion" would prove nothing.
         t.hold(RIGHT, 0.1)
-        t.wait_for("Requested: NEUTRAL", timeout=3.0)
+        t.wait_for("Direction       : NEUTRAL", timeout=3.0)
         t.send(b"\x1b")
         t.settle(0.15)
-        t.send(b"[A")                      # the ESC timed out: "[A" is plain text, not an arrow
+        t.send(b"[B")                      # the ESC timed out: "[B" is plain text, not an arrow (B is unmapped)
         t.send(b"\x1b[1;5A\x1b[1;2B\x1b[3~\x1bq\x1b[<0;5;5M" + bytes([1, 2, 4, 5, 6, 7, 8]))
         t.settle(0.6)
         s = t.screen()
         assert "ARMED locally, publishing" in s, s
-        assert "Requested: NEUTRAL" in s and "Throttle: 0" in s and "accepted axes=0,0" in s, s
+        assert "Direction       : NEUTRAL" in s and "Throttle=0" in s and "Accepted axes   : Throttle=0  Steering=0" in s, s
 
         # SPACE = STOP, taken while ARMED and moving (well inside the 2 s operator-idle, so idle cannot be the
         # cause): vehicle SAFE/EXPLICIT_STOP, locked again, arrows do nothing.
         t.hold(UP, 0.3)
-        t.wait_for("accepted axes=65,0", timeout=3.0)
+        t.wait_for("Accepted axes   : Throttle=30  Steering=0", timeout=3.0)
         t.send(b" ")
         s = t.wait_for("STOPPED (locked; press R to UNSTOP)", timeout=1.2)
         assert "[STOP]" in s, s
         t.wait_for("SAFE [EXPLICIT_STOP]", timeout=1.5)
         t.hold(UP, 0.5)
         s = t.screen()
-        assert "Requested: NEUTRAL" in s and "STOPPED (locked" in s, s
+        assert "Direction       : NEUTRAL" in s and "STOPPED (locked" in s, s
 
         # Resume only by R + a new direction; then operator idle (no key events) ends in STOP by itself.
         t.send(b"R")
-        t.wait_for("ARMED locally (press an arrow)")
+        t.wait_for("ARMED locally (press W/A/S/D or arrow)")
         t.hold(UP, 0.5)
-        t.wait_for("accepted axes=65,0", timeout=3.0)
+        t.wait_for("Accepted axes   : Throttle=30  Steering=0", timeout=3.0)
         t.wait_for("STOPPED (locked; press R to UNSTOP)", timeout=6.0)   # --operator-idle-ms default 2000
 
         # X is STOP as well; Q stops, leaves, and restores the terminal.
         t.send(b"r")
-        t.wait_for("ARMED locally (press an arrow)")
+        t.wait_for("ARMED locally (press W/A/S/D or arrow)")
         t.hold(UP, 0.3)
-        t.wait_for("accepted axes=65,0", timeout=3.0)
+        t.wait_for("Accepted axes   : Throttle=30  Steering=0", timeout=3.0)
         t.send(b"x")
         s = t.wait_for("STOPPED (locked; press R to UNSTOP)", timeout=1.2)   # < 2 s idle: it is the key, not the timer
         assert "[STOP]" in s, s
@@ -304,7 +343,7 @@ def test_sigterm_restores_terminal(d):
     st = Stack(d)
     t = st.tui()
     try:
-        t.wait_for("Peer: ONLINE")
+        t.wait_for("VEHICLE AGENT   : ONLINE")
         os.kill(t.proc.pid, signal.SIGTERM)
         assert t.finish() == 0
         assert "\x1b[?1049l" in t.buf and "\x1b[?25h" in t.buf
@@ -336,29 +375,45 @@ def test_option_and_tty_errors(d):
 def test_tui_drives_physical_backend_through_mock_bridge(d):
     """Demo 2 software path: Controller --tui (pty) -> Server -> Agent(physical) -> bridge --mock. No hardware."""
     st = Stack(d, physical=True)
-    t = st.tui()
+    t = st.tui("--cal-port", str(st.cal_port))
     try:
-        t.wait_for("Peer: ONLINE")
+        t.wait_for("VEHICLE AGENT   : ONLINE")
+        t.wait_for("BLE: CONNECTED")
         time.sleep(0.4)
         assert {e[0] for e in st.exchanges()} <= {3}, st.exchanges()        # nothing but SAFE fences before R
         t.hold(UP, 0.4)                                                     # locked: arrows reach nobody
         assert {e[0] for e in st.exchanges()} <= {3}, st.exchanges()
         t.send(b"r")
-        t.wait_for("ARMED locally (press an arrow)")
+        t.wait_for("ARMED locally (press W/A/S/D or arrow)")
         assert {e[0] for e in st.exchanges()} <= {3}, st.exchanges()        # R is network permission, NOT a BLE ARM
-        t.hold(UP, 0.8)
-        s = t.wait_for("accepted axes=70,0", timeout=3.0)
+        t.hold(b"w", 0.8)
+        s = t.wait_for("Accepted axes   : Throttle=30  Steering=0", timeout=3.0)
         assert "CONTROLLED [FRESH_CONTROL]" in s, s
         ex = st.exchanges()
         ops = [e[0] for e in ex]
         assert ops.count(1) == 1 and ops.index(1) < ops.index(2), ops       # one ARM, then DRIVE
-        assert (178, 178) in {(e[2], e[3]) for e in ex if e[0] == 2}, ex    # power 70 -> 178/178 exactly
-        t.wait_for("Requested: NEUTRAL", timeout=3.0)                       # key events stopped: lease ends
-        t.wait_for("accepted axes=0,0", timeout=3.0)
+        assert (76, 76) in {(e[2], e[3]) for e in ex if e[0] == 2}, ex      # power 30 -> 76/76 exactly
+        t.wait_for("Direction       : NEUTRAL", timeout=3.0)                  # key events stopped: lease ends
+        t.wait_for("Accepted axes   : Throttle=0  Steering=0", timeout=3.0)
         assert (0, 0) in {(e[2], e[3]) for e in st.exchanges() if e[0] == 2}   # neutral DRIVE, still armed
-        t.hold(LEFT, 0.5)
-        t.wait_for("accepted axes=0,-70", timeout=3.0)
-        assert (-178, 178) in {(e[2], e[3]) for e in st.exchanges() if e[0] == 2}   # left turn
+        t.hold(b"a", 0.5)
+        t.wait_for("Accepted axes   : Throttle=0  Steering=-30", timeout=3.0)
+        assert (-76, 76) in {(e[2], e[3]) for e in st.exchanges() if e[0] == 2}   # left turn
+
+        # Enter Calibration Mode (C): arrows select/adjust motors without generating movement; WASD still drives.
+        t.send(b"c")
+        t.wait_for("CALIBRATION")
+        t.send(RIGHT)  # select M2
+        t.wait_for("> M2")
+        t.send(DOWN)   # adjust M2 to 99%
+        t.wait_for("99%", timeout=3.0)
+        t.wait_for("APPLIED / LOCAL_SAVED", timeout=3.0)
+        assert "IT4062_M2_GAIN_PERCENT 99" in open(st.cal_file, encoding="utf-8").read()
+        # Arrow keys in Calibration Mode must NOT have generated movement.
+        assert "Direction       : NEUTRAL" in t.screen()
+        t.send(b"c")   # return to Drive Mode
+        t.wait_for("DRIVE")
+
         t.send(b" ")                                                        # STOP while armed and recently active
         t.wait_for("STOPPED (locked; press R to UNSTOP)", timeout=1.2)
         end = time.time() + 2.0
@@ -366,11 +421,11 @@ def test_tui_drives_physical_backend_through_mock_bridge(d):
             t.pump(0.05)
         assert st.exchanges()[-1][0] == 3 and st.exchanges()[-1][4] == 0, st.exchanges()[-3:]   # device disarmed
         t.wait_for("SAFE [EXPLICIT_STOP]")
-        t.wait_for("accepted axes=0,0")
+        t.wait_for("Accepted axes   : Throttle=0  Steering=0")
         t.send(b"r")
-        t.wait_for("ARMED locally (press an arrow)")
+        t.wait_for("ARMED locally (press W/A/S/D or arrow)")
         t.hold(DOWN, 0.7)
-        t.wait_for("accepted axes=-70,0")
+        t.wait_for("Accepted axes   : Throttle=-30  Steering=0")
         t.send(b"q")
         assert t.finish() == 0
         assert "\x1b[?1049l" in t.buf
