@@ -369,6 +369,7 @@ def test_ps1_and_config_template():
     assert "'\\\\''" not in ps1, "double-escaped backslash in single-quote replacement"
     assert "$ErrorActionPreference = 'Continue'" in ps1
     assert "teardown STOP not confirmed" in ps1
+    assert "motor_calibration.h" in ps1 and "shutdown_sync" in ps1
 
 
 if __name__ == "__main__":

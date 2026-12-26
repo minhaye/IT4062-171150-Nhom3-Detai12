@@ -19,10 +19,26 @@ namespace vctl::controller::tui {
 
 using Clock = std::chrono::steady_clock;
 
-enum class Key : std::uint8_t { Up, Down, Left, Right, Unstop, Stop, PowerUp, PowerDown, Quit };
+enum class Key : std::uint8_t {
+    Up, Down, Left, Right,
+    DriveUp, DriveDown, DriveLeft, DriveRight,
+    ToggleCalibration,
+    Unstop, Stop, PowerUp, PowerDown, Quit
+};
+
+enum class UiMode : std::uint8_t { Drive, Calibration };
 
 inline bool is_arrow(Key key) noexcept {
     return key == Key::Up || key == Key::Down || key == Key::Left || key == Key::Right;
+}
+
+inline bool is_wasd(Key key) noexcept {
+    return key == Key::DriveUp || key == Key::DriveDown ||
+           key == Key::DriveLeft || key == Key::DriveRight;
+}
+
+inline bool is_drive_key(Key key, bool calibration_mode) noexcept {
+    return is_wasd(key) || (!calibration_mode && is_arrow(key));
 }
 
 // Byte stream -> keys. Only a COMPLETE, recognised sequence yields an arrow; fragments, unknown escape
@@ -56,10 +72,11 @@ private:
         case State::Ground:
             if (b == 0x1b) { state_ = State::Esc; since_ = now; return; }
             switch (b) {
-            case 'w': case 'W': out.push_back(Key::Up); break;
-            case 's': case 'S': out.push_back(Key::Down); break;
-            case 'a': case 'A': out.push_back(Key::Left); break;
-            case 'd': case 'D': out.push_back(Key::Right); break;
+            case 'w': case 'W': out.push_back(Key::DriveUp); break;
+            case 's': case 'S': out.push_back(Key::DriveDown); break;
+            case 'a': case 'A': out.push_back(Key::DriveLeft); break;
+            case 'd': case 'D': out.push_back(Key::DriveRight); break;
+            case 'c': case 'C': out.push_back(Key::ToggleCalibration); break;
             case 'r': case 'R': out.push_back(Key::Unstop); break;
             case ' ': case 'x': case 'X': out.push_back(Key::Stop); break;
             case '+': case '=': out.push_back(Key::PowerUp); break;
@@ -134,7 +151,7 @@ public:
     // A fresh human arrow event. Same direction renews the lease; a perpendicular direction replaces it;
     // the OPPOSITE of the live direction is a conflict: neutral, and it stays neutral until events stop.
     void arrow(Key key, Clock::time_point now) {
-        if (!is_arrow(key)) return;
+        if (!is_arrow(key) && !is_wasd(key)) return;
         const Direction next = direction_of(key);
         deadline_ = now + lease_;
         if (direction_ == Direction::None) direction_ = next;
@@ -176,9 +193,9 @@ public:
 private:
     static Direction direction_of(Key key) noexcept {
         switch (key) {
-        case Key::Up: return Direction::Forward;
-        case Key::Down: return Direction::Reverse;
-        case Key::Left: return Direction::Left;
+        case Key::Up: case Key::DriveUp: return Direction::Forward;
+        case Key::Down: case Key::DriveDown: return Direction::Reverse;
+        case Key::Left: case Key::DriveLeft: return Direction::Left;
         default: return Direction::Right;
         }
     }
@@ -191,6 +208,88 @@ private:
     int power_;
     Direction direction_ = Direction::None;
     std::optional<Clock::time_point> deadline_;
+};
+
+class CalibrationUiState {
+public:
+    static constexpr int MIN_GAIN = 50;
+    static constexpr int MAX_GAIN = 100;
+
+    UiMode mode = UiMode::Drive;
+    std::size_t selected_motor = 0;
+    std::array<int, 4> confirmed_gains{{100, 100, 100, 100}};
+    std::array<int, 4> desired_gains{{100, 100, 100, 100}};
+    bool device_confirmed = false;
+    bool manager_connected = false;
+    std::uint32_t revision = 1;
+    std::uint64_t next_req_id = 1;
+    std::uint64_t pending_req_id = 0;
+    std::string ble_state = "DISCONNECTED";
+    std::string apply_state = "IDLE";
+    std::string apply_error;
+    std::string save_state = "IDLE";
+    std::string save_error;
+    std::string github_sync = "DISABLED";
+    std::string vm_sync = "DISABLED";
+    std::string sync_error;
+
+    UiMode toggle_mode() noexcept {
+        mode = (mode == UiMode::Drive) ? UiMode::Calibration : UiMode::Drive;
+        return mode;
+    }
+
+    void select_prev() noexcept {
+        selected_motor = (selected_motor + 3) % 4;
+    }
+
+    void select_next() noexcept {
+        selected_motor = (selected_motor + 1) % 4;
+    }
+
+    bool adjust_selected(int delta) noexcept {
+        const int cur = desired_gains[selected_motor];
+        const int next = std::clamp(cur + delta, MIN_GAIN, MAX_GAIN);
+        if (next == cur) return false;
+        desired_gains[selected_motor] = next;
+        apply_state = "PENDING";
+        apply_error.clear();
+        return true;
+    }
+
+    std::uint64_t allocate_req_id() noexcept {
+        pending_req_id = next_req_id++;
+        return pending_req_id;
+    }
+
+    void on_remote_state(std::uint64_t req_id,
+                         const std::array<int, 4>& gains,
+                         const std::array<int, 4>& desired,
+                         std::uint32_t rev,
+                         bool confirmed,
+                         const std::string& ble,
+                         const std::string& apply_st,
+                         const std::string& apply_err,
+                         const std::string& save_st,
+                         const std::string& save_err,
+                         const std::string& gh_sync,
+                         const std::string& vm_s,
+                         const std::string& sync_err) {
+        confirmed_gains = gains;
+        revision = rev;
+        device_confirmed = confirmed;
+        ble_state = ble;
+        apply_state = apply_st;
+        apply_error = apply_err;
+        save_state = save_st;
+        save_error = save_err;
+        github_sync = gh_sync;
+        vm_sync = vm_s;
+        sync_error = sync_err;
+        if (req_id >= pending_req_id || apply_st != "PENDING") {
+            desired_gains = (apply_st == "REJECTED") ? gains : desired;
+            if (req_id >= pending_req_id) pending_req_id = 0;
+        }
+    }
 };
 
 } // namespace vctl::controller::tui

@@ -15,12 +15,17 @@ Wire format (little endian, fixed size; see bridge/README.md):
 import argparse
 import asyncio
 import ipaddress
+import json
 import logging
+import os
+from pathlib import Path
 import struct
 import sys
 import time
 
 import ble_car as ble
+import calibration_sync as cs
+import motor_calibration as mc
 
 LOG = logging.getLogger("vctl-bridge")
 
@@ -87,11 +92,251 @@ class _Request:
         self.op, self.id, self.left, self.right = op, request_id, left, right
 
 
+class CalibrationManager:
+    """Single authoritative manager for BLE motor calibration, atomic local persistence, and sync."""
+
+    def __init__(self, calibration_file=None, token="", synchronizer=None):
+        self.calibration_file = Path(calibration_file) if calibration_file else None
+        self.token = token or ""
+        self.synchronizer = synchronizer
+        self.profile = self._load_initial()
+        self.desired_gains = list(self.profile.gains)
+        self.ble_state = "DISCONNECTED"
+        self.device_confirmed = False
+        self.apply_state = "IDLE"
+        self.apply_error = ""
+        self.save_state = "LOCAL_SAVED" if self.calibration_file else "DISABLED"
+        self.save_error = ""
+        self.last_req_id = 0
+        self.active_session = None
+        self._client_writer = None
+        self._server = None
+        self._sync_task = None
+        if self.synchronizer is not None:
+            self.synchronizer.on_change = self._schedule_broadcast
+
+    def _load_initial(self):
+        if self.calibration_file is None:
+            return mc.MotorCalibrationProfile()
+        return mc.load_calibration(self.calibration_file)
+
+    def reload_for_startup(self):
+        if self.calibration_file is not None:
+            self.profile = mc.load_calibration(self.calibration_file)
+            self.desired_gains = list(self.profile.gains)
+            self.save_state = "LOCAL_SAVED"
+            self.save_error = ""
+        return self.profile
+
+    def snapshot(self):
+        sync_info = (
+            self.synchronizer.snapshot()
+            if self.synchronizer is not None
+            else {"github_sync": "DISABLED", "vm_sync": "DISABLED", "sync_error": ""}
+        )
+        return {
+            "type": "state",
+            "req_id": self.last_req_id,
+            "gains": list(self.profile.gains),
+            "desired_gains": list(self.desired_gains),
+            "signs": list(self.profile.signs),
+            "revision": self.profile.revision,
+            "device_confirmed": self.device_confirmed,
+            "ble": self.ble_state,
+            "apply_state": self.apply_state,
+            "apply_error": self.apply_error,
+            "save_state": self.save_state,
+            "save_error": self.save_error,
+            "github_sync": sync_info["github_sync"],
+            "vm_sync": sync_info["vm_sync"],
+            "sync_error": sync_info["sync_error"],
+        }
+
+    def _schedule_broadcast(self):
+        if self._client_writer is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        loop.create_task(self.broadcast())
+
+    async def broadcast(self):
+        writer = self._client_writer
+        if writer is None:
+            return
+        try:
+            line = (json.dumps(self.snapshot(), separators=(",", ":")) + "\n").encode("utf-8")
+            writer.write(line)
+            await asyncio.wait_for(writer.drain(), SEND_TIMEOUT)
+        except Exception:
+            try:
+                writer.close()
+            except Exception:
+                pass
+            if self._client_writer is writer:
+                self._client_writer = None
+
+    def set_ble_connected(self, confirmed_profile):
+        self.profile = confirmed_profile
+        self.desired_gains = list(confirmed_profile.gains)
+        self.ble_state = "CONNECTED"
+        self.device_confirmed = True
+        self.apply_state = "APPLIED"
+        self.apply_error = ""
+
+    def set_ble_disconnected(self):
+        self.ble_state = "DISCONNECTED"
+        self.device_confirmed = False
+        if self.apply_state == "PENDING":
+            self.apply_state = "UNVERIFIED"
+            self.apply_error = "ble disconnected"
+
+    def apply_accepted(self, gains, revision):
+        updated = self.profile.with_gains(gains, revision=revision)
+        self.profile = updated
+        self.desired_gains = list(updated.gains)
+        self.device_confirmed = True
+        self.apply_state = "APPLIED"
+        self.apply_error = ""
+        if self.calibration_file is not None:
+            try:
+                mc.save_calibration_atomic(self.calibration_file, updated)
+                self.save_state = "LOCAL_SAVED"
+                self.save_error = ""
+                if self.synchronizer is not None:
+                    self.synchronizer.mark_saved()
+            except mc.CalibrationError as exc:
+                self.save_state = "SAVE_FAILED"
+                self.save_error = str(exc)
+
+    def apply_rejected(self, reason):
+        self.desired_gains = list(self.profile.gains)
+        self.apply_state = "REJECTED"
+        self.apply_error = str(reason)
+
+    def apply_unverified(self, reason):
+        self.device_confirmed = False
+        self.apply_state = "UNVERIFIED"
+        self.apply_error = str(reason)
+
+    def schedule_sync(self, force=False):
+        if self.synchronizer is None or not self.synchronizer.enabled:
+            return None
+        if not self.synchronizer.dirty and not force:
+            return None
+        if self._sync_task is not None and not self._sync_task.done():
+            return self._sync_task
+        self._sync_task = asyncio.create_task(self.synchronizer.sync(force=force))
+        return self._sync_task
+
+    async def flush_sync(self, timeout_s=15.0):
+        if self.synchronizer is None or not self.synchronizer.enabled:
+            return
+        if self.synchronizer.dirty:
+            task = self.schedule_sync(force=False)
+            if task is not None:
+                try:
+                    await asyncio.wait_for(task, timeout=timeout_s)
+                except Exception as exc:
+                    LOG.warning("calibration shutdown sync failed: %r", exc)
+
+    async def serve(self, port=0):
+        self._server = await asyncio.start_server(self._handle_client, "127.0.0.1", port)
+        return self._server
+
+    async def _handle_client(self, reader, writer):
+        authed = not bool(self.token)
+        if authed:
+            self._replace_writer(writer)
+            await self.broadcast()
+        try:
+            while True:
+                raw = await reader.readline()
+                if not raw:
+                    return
+                if len(raw) > 4096:
+                    return
+                try:
+                    msg = json.loads(raw.decode("utf-8"))
+                except Exception:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                mtype = msg.get("type")
+                if not authed:
+                    if mtype == "auth" and msg.get("token") == self.token:
+                        authed = True
+                        self._replace_writer(writer)
+                        await self.broadcast()
+                    else:
+                        return
+                    continue
+                if mtype == "get":
+                    self.last_req_id = int(msg.get("req_id", self.last_req_id))
+                    await self.broadcast()
+                elif mtype == "set":
+                    req_id = int(msg.get("req_id", 0))
+                    gains = msg.get("gains")
+                    await self._handle_set(req_id, gains)
+                elif mtype == "sync":
+                    self.schedule_sync(force=bool(msg.get("force", False)))
+                    await self.broadcast()
+                elif mtype == "shutdown_sync":
+                    await self.flush_sync()
+                    await self.broadcast()
+        except Exception:
+            pass
+        finally:
+            if self._client_writer is writer:
+                self._client_writer = None
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    def _replace_writer(self, writer):
+        old = self._client_writer
+        self._client_writer = writer
+        if old is not None and old is not writer:
+            try:
+                old.close()
+            except Exception:
+                pass
+
+    async def _handle_set(self, req_id, gains):
+        self.last_req_id = req_id
+        if not isinstance(gains, list) or len(gains) != 4:
+            self.apply_rejected("invalid gains payload")
+            await self.broadcast()
+            return
+        try:
+            validated = mc.MotorCalibrationProfile(
+                gains=tuple(int(g) for g in gains),
+                signs=self.profile.signs,
+                revision=self.profile.revision + 1,
+            )
+        except Exception as exc:
+            self.apply_rejected(str(exc))
+            await self.broadcast()
+            return
+        sess = self.active_session
+        if sess is None or not sess.ready or sess.car is None or not sess.car.cal_supported:
+            self.apply_rejected("ble not connected")
+            await self.broadcast()
+            return
+        self.desired_gains = list(validated.gains)
+        self.apply_state = "PENDING"
+        self.apply_error = ""
+        sess.queue_calibration(validated.gains, validated.revision)
+        await self.broadcast()
+
+
 class Session:
     """One TCP client, one device session. Created fresh per connection; never reused."""
 
     def __init__(self, reader, writer, client_factory, mock, idle_stop_s, startup_timeout,
-                 car_type, transport):
+                 car_type, transport, calibration_manager=None):
         self.reader, self.writer = reader, writer
         self.client_factory, self.mock, self.idle_stop_s = client_factory, mock, idle_stop_s
         self.client = None
@@ -99,13 +344,20 @@ class Session:
         self.ready = False
         self.startup_timeout = startup_timeout
         self.car_type, self.transport = car_type, transport
+        self.calibration_manager = calibration_manager
         self.startup_phase = "scan/connect/GATT discovery" if transport == "BLE" else "COM open"
         self.last_id = 0
         self.pending = None        # latest unsent ARM/DRIVE/PING (one slot)
         self.stop_req = None       # latest unsent STOP (priority slot)
+        self.cal_pending = None    # latest unsent calibration update (gains, revision)
+        self._prefer_cal_next = False
         self.wake = asyncio.Event()
         self.last_motion = None
         self.dead = False
+
+    def queue_calibration(self, gains, revision):
+        self.cal_pending = (tuple(gains), int(revision))
+        self.wake.set()
 
     # ---- output -------------------------------------------------------------------
     async def _send(self, frame):
@@ -135,6 +387,14 @@ class Session:
         self.startup_phase = "ACK subscription" if self.transport == "BLE" else "USB challenge/motor mode"
         LOG.info("%s connected; starting %s", self.transport, self.startup_phase)
         await self.car.start(on_startup_stop=self._start_stop)
+        if self.calibration_manager is not None and self.car.cal_supported:
+            self.startup_phase = "calibration verify/apply"
+            profile = self.calibration_manager.reload_for_startup()
+            res = await self.car.cal_set(profile.gains, profile.revision, profile.signs)
+            if not res.ok or not res.applied or res.gains != profile.gains or res.revision != profile.revision:
+                raise RuntimeError(f"startup calibration apply failed status={res.status}")
+            self.calibration_manager.set_ble_connected(profile)
+            await self.calibration_manager.broadcast()
 
     def _start_stop(self):
         self.startup_phase = "startup STOP ACK"
@@ -155,6 +415,8 @@ class Session:
                 await self._status_quiet(E_START)
                 return
             self.ready = True
+            if self.calibration_manager is not None:
+                self.calibration_manager.active_session = self
             LOG.info("%s startup STOP confirmed elapsed=%.0fms", self.transport,
                      (time.monotonic() - started) * 1000)
             await self._status(E_OK)
@@ -179,6 +441,12 @@ class Session:
 
     async def _teardown(self):
         self.ready = False
+        if self.calibration_manager is not None:
+            if self.calibration_manager.active_session is self:
+                self.calibration_manager.active_session = None
+            self.calibration_manager.set_ble_disconnected()
+            self.calibration_manager.schedule_sync(force=False)
+            await self.calibration_manager.broadcast()
         if self.car is not None:
             try:  # best-effort STOP; firmware lease/watchdog is the fallback if this is lost
                 await asyncio.wait_for(self.car.emergency_stop(), FENCE_TIMEOUT)
@@ -244,16 +512,35 @@ class Session:
     def _next(self):
         if self.stop_req:
             req, self.stop_req = self.stop_req, None
-            return req
-        req, self.pending = self.pending, None
-        return req
+            self._prefer_cal_next = False
+            return ("cmd", req)
+        if self.pending and self.pending.op == ble.ARM:
+            req, self.pending = self.pending, None
+            return ("cmd", req)
+        if self._prefer_cal_next and self.cal_pending is not None:
+            cal, self.cal_pending = self.cal_pending, None
+            self._prefer_cal_next = False
+            return ("cal", cal)
+        if self.pending:
+            req, self.pending = self.pending, None
+            self._prefer_cal_next = self.cal_pending is not None
+            return ("cmd", req)
+        if self.cal_pending is not None:
+            cal, self.cal_pending = self.cal_pending, None
+            self._prefer_cal_next = False
+            return ("cal", cal)
+        return None
 
     async def _work_loop(self):
         while True:
             self.wake.clear()
-            req = self._next()
-            if req is not None:
-                await self._execute(req)
+            item = self._next()
+            if item is not None:
+                kind, payload = item
+                if kind == "cmd":
+                    await self._execute(payload)
+                else:
+                    await self._execute_cal(*payload)
                 continue
             if self.car.link_error is not None:
                 LOG.error("%s link fault: %r", self.transport, self.car.link_error)
@@ -296,10 +583,36 @@ class Session:
                   req.op, req.id, req.left, req.right, int(result.armed), result.rtt_ms)
         await self._reply(req, True, E_OK, result.rtt_ms)
 
+    async def _execute_cal(self, gains, revision):
+        if self.calibration_manager is None:
+            return
+        try:
+            res = await self.car.cal_set(gains, revision, self.calibration_manager.profile.signs)
+        except Exception as exc:
+            LOG.error("%s calibration exchange failed gains=%s rev=%d: %r",
+                      self.transport, gains, revision, exc)
+            self.calibration_manager.apply_unverified(str(exc))
+            await self.calibration_manager.broadcast()
+            await self._device_fault(None)
+            raise _Fatal("calibration device fault")
+        if not res.ok or not res.applied:
+            self.calibration_manager.apply_rejected(ble.CAL_ERRORS.get(res.status, f"status {res.status}"))
+        elif res.gains != tuple(gains) or res.revision != int(revision):
+            LOG.error("%s calibration mismatch expected gains=%s rev=%d got gains=%s rev=%d",
+                      self.transport, gains, revision, res.gains, res.revision)
+            self.calibration_manager.apply_unverified("device calibration mismatch")
+            await self.calibration_manager.broadcast()
+            await self._device_fault(None)
+            raise _Fatal("calibration mismatch")
+        else:
+            self.calibration_manager.apply_accepted(res.gains, res.revision)
+        await self.calibration_manager.broadcast()
+
     async def _device_fault(self, req):
         self.ready = False
         try:
-            await self._reply(req, False, E_DEVICE)
+            if req is not None:
+                await self._reply(req, False, E_DEVICE)
             for slot in ("stop_req", "pending"):
                 old = getattr(self, slot)
                 setattr(self, slot, None)
@@ -326,11 +639,12 @@ class Session:
 
 class Bridge:
     def __init__(self, client_factory, mock=False, idle_stop_s=0.45, startup_timeout=START_TIMEOUT,
-                 *, car_type=ble.BleCar, transport="BLE"):
+                 *, car_type=ble.BleCar, transport="BLE", calibration_manager=None):
         self.client_factory, self.mock, self.idle_stop_s = client_factory, mock, idle_stop_s
         self.active = None
         self.startup_timeout = startup_timeout
         self.car_type, self.transport = car_type, transport
+        self.calibration_manager = calibration_manager
 
     async def handle(self, reader, writer):
         if self.active:                       # exactly one authorised VM client/session at a time
@@ -340,7 +654,8 @@ class Bridge:
         self.active = asyncio.current_task()
         try:
             await Session(reader, writer, self.client_factory, self.mock, self.idle_stop_s,
-                          self.startup_timeout, self.car_type, self.transport).run()
+                          self.startup_timeout, self.car_type, self.transport,
+                          calibration_manager=self.calibration_manager).run()
         finally:
             self.active = None
 
@@ -359,16 +674,40 @@ class SimBleClient:
         self.is_connected = True
         self.ack_delay_s = ack_delay_s
         self.fault = None            # None|"silent"|"wrong_seq"|"duplicate"|"rejected"|"disconnect"
+        self.cal_fault = None        # None|"silent"|"rejected"|"wrong_seq"|"corrupt"|"mismatch"|"disconnect"
         self.armed = False
         self.expected_seq = 1
         self.writes = []             # (monotonic, op, seq, left, right)
+        self.cal_writes = []         # (monotonic, op, seq, gains, revision)
+        self.cal_gains = (100, 100, 100, 100)
+        self.cal_signs = (1, 1, 1, 1)
+        self.cal_revision = 1
+        self.cal_last_seq = 0
         self._callback = None
+        self._cal_callback = None
 
-    async def start_notify(self, _uuid, callback):
-        self._callback = callback
+    async def start_notify(self, uuid, callback):
+        if uuid == ble.CAL_ACK:
+            self._cal_callback = callback
+        else:
+            self._callback = callback
 
-    async def write_gatt_char(self, _uuid, data, response):
+    async def write_gatt_char(self, uuid, data, response):
         assert response
+        if uuid == ble.CAL_CMD:
+            magic, op, seq, g1, g2, g3, g4, rev = ble.CAL_CMD_STRUCT.unpack(data)
+            gains = (g1, g2, g3, g4)
+            self.cal_writes.append((time.monotonic(), op, seq, gains, rev))
+            if self.cal_fault == "disconnect":
+                self.is_connected = False
+                raise OSError("link lost")
+            if self.cal_fault == "silent":
+                return
+            asyncio.get_running_loop().call_later(
+                self.ack_delay_s, self._cal_ack, magic, op, seq, gains, rev
+            )
+            return
+
         op, seq, left, right = ble.COMMAND.unpack(data)
         self.writes.append((time.monotonic(), op, seq, left, right))
         if self.fault == "disconnect":
@@ -377,6 +716,53 @@ class SimBleClient:
         if self.fault == "silent":
             return
         asyncio.get_running_loop().call_later(self.ack_delay_s, self._ack, op, seq)
+
+    def _cal_ack(self, magic, op, seq, gains, rev):
+        status = ble.CAL_OK
+        applied = False
+        if magic != ble.CAL_REQ_MAGIC or op not in (ble.CAL_OP_GET, ble.CAL_OP_SET):
+            status = ble.CAL_BAD_FRAME
+        elif seq == 0 or (self.cal_last_seq != 0 and ((seq - self.cal_last_seq) & 0xFFFF) in (0,) or
+                          ((seq - self.cal_last_seq) & 0xFFFF) >= 0x8000):
+            status = ble.CAL_BAD_SEQ
+        elif op == ble.CAL_OP_GET:
+            if gains != (0, 0, 0, 0) or rev != 0:
+                status = ble.CAL_BAD_FRAME
+            else:
+                self.cal_last_seq = seq
+        elif any(not (mc.MIN_GAIN_PERCENT <= g <= mc.MAX_GAIN_PERCENT) for g in gains) or rev < 1:
+            status = ble.CAL_OUT_OF_RANGE
+        elif self.cal_fault == "rejected":
+            status = ble.CAL_NOT_READY
+        else:
+            self.cal_gains = gains
+            self.cal_revision = rev
+            self.cal_last_seq = seq
+            applied = True
+
+        out_gains = self.cal_gains
+        out_rev = self.cal_revision
+        if self.cal_fault == "mismatch":
+            out_gains = (100, 100, 100, 100)
+        reply_seq = (seq + 1) & 0xFFFF if self.cal_fault == "wrong_seq" else seq
+        crc = mc.profile_crc16(out_gains, self.cal_signs, out_rev)
+        if self.cal_fault == "corrupt":
+            crc ^= 0xFFFF
+        raw = ble.CAL_ACK_STRUCT.pack(
+            ble.CAL_ACK_MAGIC,
+            op,
+            reply_seq,
+            status,
+            1 if applied else 0,
+            out_gains[0],
+            out_gains[1],
+            out_gains[2],
+            out_gains[3],
+            out_rev,
+            crc,
+        )
+        if self.is_connected and self._cal_callback is not None:
+            self._cal_callback(None, raw)
 
     def _ack(self, op, seq):
         status = 0
@@ -453,6 +839,18 @@ def main(argv=None):
     parser.add_argument("--scan-timeout", type=float, default=10.0)
     parser.add_argument("--idle-stop-ms", type=int, default=450,
                         help="send STOP if armed and no fresh ARM/DRIVE for this long (must be < 600)")
+    parser.add_argument("--cal-listen-port", type=int, default=None,
+                        help="optional loopback TCP port for TUI calibration management")
+    parser.add_argument("--calibration-file", default=None,
+                        help="path to canonical motor_calibration.h")
+    parser.add_argument("--cal-sync-repo", default=None,
+                        help="git repository root for automatic calibration sync")
+    parser.add_argument("--cal-sync-ssh-host", default="",
+                        help="optional VM SSH host for fast-forward calibration sync")
+    parser.add_argument("--cal-sync-remote-repo", default="",
+                        help="optional VM repository path for fast-forward calibration sync")
+    parser.add_argument("--no-cal-sync", action="store_true",
+                        help="disable GitHub/VM auto-sync (local persistence only)")
     parser.add_argument("--log-level", default="INFO")
     args = parser.parse_args(argv)
     logging.basicConfig(level=args.log_level.upper(), format="%(asctime)s %(levelname)s %(message)s")
@@ -486,11 +884,32 @@ def main(argv=None):
     else:
         factory = real_client_factory(args.ble_name, args.ble_address, args.scan_timeout)
         print("REAL BLE MODE: bench only, wheels lifted, physical power cutoff within reach", flush=True)
+    cal_manager = None
+    if args.cal_listen_port is not None or args.calibration_file is not None:
+        syncer = None
+        if args.cal_sync_repo and not args.no_cal_sync:
+            syncer = cs.CalibrationSynchronizer(
+                repo_root=args.cal_sync_repo,
+                ssh_host=args.cal_sync_ssh_host,
+                remote_repo=args.cal_sync_remote_repo,
+                enabled=True,
+            )
+        cal_manager = CalibrationManager(
+            calibration_file=args.calibration_file,
+            token=os.environ.get("VCTL_CAL_TOKEN", ""),
+            synchronizer=syncer,
+        )
+
     bridge = Bridge(factory, mock=args.mock, idle_stop_s=args.idle_stop_ms / 1000.0,
-                    car_type=car_type, transport=transport)
+                    car_type=car_type, transport=transport, calibration_manager=cal_manager)
 
     async def run():
         server = await bridge.serve(args.listen_host, args.listen_port)
+        cal_server = None
+        if cal_manager is not None and args.cal_listen_port is not None:
+            cal_server = await cal_manager.serve(args.cal_listen_port)
+            cal_port = cal_server.sockets[0].getsockname()[1]
+            print(f"calibration listening on 127.0.0.1:{cal_port}", flush=True)
         print(f"listening on {args.listen_host}:{args.listen_port}", flush=True)
         async with server:
             try:
@@ -499,6 +918,10 @@ def main(argv=None):
                 if bridge.active is not None:
                     bridge.active.cancel()
                     await asyncio.gather(bridge.active, return_exceptions=True)
+                if cal_manager is not None:
+                    await cal_manager.flush_sync()
+                if cal_server is not None:
+                    cal_server.close()
     try:
         asyncio.run(run())
     except KeyboardInterrupt:

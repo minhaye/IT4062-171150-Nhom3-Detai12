@@ -141,9 +141,28 @@ class Stack:
         # Demo-2 path with a MOCK bridge (no Bluetooth, nothing can move): bridge, Agent, wait for the backend's
         # first confirmed SAFE fence, and only then let the caller start the Controller.
         bridge_port = free_port()
+        self.cal_port = free_port()
         self.bridge_log = os.path.join(directory, "bridge.log")
+        self.cal_file = os.path.join(directory, "motor_calibration.h")
+        with open(self.cal_file, "w", encoding="utf-8") as cf:
+            cf.write(
+                "#pragma once\n"
+                "#define IT4062_MOTOR_CALIBRATION_SCHEMA_VERSION 1\n"
+                "#define IT4062_MOTOR_CALIBRATION_REVISION 1u\n"
+                "#define IT4062_M1_GAIN_PERCENT 100\n"
+                "#define IT4062_M2_GAIN_PERCENT 100\n"
+                "#define IT4062_M3_GAIN_PERCENT 100\n"
+                "#define IT4062_M4_GAIN_PERCENT 100\n"
+                "#define IT4062_DIR_M1 +1\n"
+                "#define IT4062_DIR_M2 +1\n"
+                "#define IT4062_DIR_M3 +1\n"
+                "#define IT4062_DIR_M4 +1\n"
+            )
         self.spawn("bridge", [sys.executable, "-u", BRIDGE, "--mock", "--mock-ack-ms", "90",
-                              "--listen-port", str(bridge_port), "--log-level", "DEBUG"], {})
+                              "--listen-port", str(bridge_port),
+                              "--cal-listen-port", str(self.cal_port),
+                              "--calibration-file", self.cal_file,
+                              "--no-cal-sync", "--log-level", "DEBUG"], {})
         self.wait_log(lambda text: "listening on" in text, "bridge listening")
         self.spawn("agent", [*agent, "--backend", "physical", "--bridge-host", "127.0.0.1",
                              "--bridge-port", str(bridge_port)], {"VCTL_PSK_HEX": keys[1]})
@@ -356,9 +375,10 @@ def test_option_and_tty_errors(d):
 def test_tui_drives_physical_backend_through_mock_bridge(d):
     """Demo 2 software path: Controller --tui (pty) -> Server -> Agent(physical) -> bridge --mock. No hardware."""
     st = Stack(d, physical=True)
-    t = st.tui()
+    t = st.tui("--cal-port", str(st.cal_port))
     try:
         t.wait_for("VEHICLE AGENT   : ONLINE")
+        t.wait_for("BLE: CONNECTED")
         time.sleep(0.4)
         assert {e[0] for e in st.exchanges()} <= {3}, st.exchanges()        # nothing but SAFE fences before R
         t.hold(UP, 0.4)                                                     # locked: arrows reach nobody
@@ -379,6 +399,21 @@ def test_tui_drives_physical_backend_through_mock_bridge(d):
         t.hold(b"a", 0.5)
         t.wait_for("Accepted axes   : Throttle=0  Steering=-30", timeout=3.0)
         assert (-76, 76) in {(e[2], e[3]) for e in st.exchanges() if e[0] == 2}   # left turn
+
+        # Enter Calibration Mode (C): arrows select/adjust motors without generating movement; WASD still drives.
+        t.send(b"c")
+        t.wait_for("CALIBRATION")
+        t.send(RIGHT)  # select M2
+        t.wait_for("> M2")
+        t.send(DOWN)   # adjust M2 to 99%
+        t.wait_for("99%", timeout=3.0)
+        t.wait_for("APPLIED / LOCAL_SAVED", timeout=3.0)
+        assert "IT4062_M2_GAIN_PERCENT 99" in open(st.cal_file, encoding="utf-8").read()
+        # Arrow keys in Calibration Mode must NOT have generated movement.
+        assert "Direction       : NEUTRAL" in t.screen()
+        t.send(b"c")   # return to Drive Mode
+        t.wait_for("DRIVE")
+
         t.send(b" ")                                                        # STOP while armed and recently active
         t.wait_for("STOPPED (locked; press R to UNSTOP)", timeout=1.2)
         end = time.time() + 2.0

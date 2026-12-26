@@ -467,11 +467,12 @@ clean:
 check-firmware-sketches:
 	python3 firmware/sync_drive_headers.py --check
 
-test-firmware-native: check-firmware-sketches build/tests/test_firmware_gate build/tests/test_firmware_outputs build/tests/test_firmware_outputs_alt build/tests/test_firmware_outputs_legacy build/tests/test_firmware_bench build/tests/test_firmware_bench_alt build/tests/test_firmware_bench_legacy build/tests/test_firmware_usb_frames build/tests/test_firmware_usb_frames_alt build/tests/usb_session_harness build/tests/usb_session_harness_alt
+test-firmware-native: check-firmware-sketches build/tests/test_firmware_gate build/tests/test_firmware_outputs build/tests/test_firmware_outputs_alt build/tests/test_firmware_outputs_legacy build/tests/test_firmware_calibration build/tests/test_firmware_bench build/tests/test_firmware_bench_alt build/tests/test_firmware_bench_legacy build/tests/test_firmware_usb_frames build/tests/test_firmware_usb_frames_alt build/tests/usb_session_harness build/tests/usb_session_harness_alt
 	@./build/tests/test_firmware_gate
 	@./build/tests/test_firmware_outputs
 	@./build/tests/test_firmware_outputs_alt
 	@./build/tests/test_firmware_outputs_legacy
+	@./build/tests/test_firmware_calibration
 	@./build/tests/test_firmware_bench
 	@./build/tests/test_firmware_bench_alt
 	@./build/tests/test_firmware_bench_legacy
@@ -511,6 +512,10 @@ build/tests/test_firmware_outputs_alt: firmware/tests/test_motor_outputs.cpp $(w
 build/tests/test_firmware_outputs_legacy: firmware/tests/test_motor_outputs.cpp $(wildcard firmware/libraries/It4062Drive/src/*.h) firmware/ESP32_BLE_Car/control_gate.h firmware/ESP32_BLE_Car/session_mailbox.h firmware/ESP32_BLE_Car/drive_mode.h
 	@mkdir -p build/tests
 	$(CXX) $(CXXFLAGS) -DIT4062_PINMAP=0 -Ifirmware/ESP32_BLE_Car -Ifirmware/libraries/It4062Drive/src $< -o $@
+
+build/tests/test_firmware_calibration: firmware/tests/test_motor_calibration.cpp firmware/ESP32_BLE_Car/motor_calibration.h firmware/ESP32_BLE_Car/calibration_mailbox.h firmware/ESP32_BLE_Car/control_gate.h firmware/ESP32_BLE_Car/drive_mode.h firmware/ESP32_BLE_Car/src/it4062_drive/motor_outputs.h
+	@mkdir -p build/tests
+	$(CXX) $(CXXFLAGS) -Ifirmware/ESP32_BLE_Car $< -o $@
 
 build/tests/test_firmware_bench: firmware/tests/test_bench_run.cpp firmware/ESP32_BLE_Car/bench_run.h firmware/ESP32_BLE_Car/control_gate.h firmware/ESP32_BLE_Car/src/it4062_drive/motor_outputs.h
 	@mkdir -p build/tests

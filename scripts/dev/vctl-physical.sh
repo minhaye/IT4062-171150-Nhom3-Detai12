@@ -16,6 +16,8 @@ RUN="${VCTL_PHYSICAL_DIR:-${XDG_RUNTIME_DIR:-$HOME/.local/state}/vctl-physical-d
 BRIDGE_HOST=""
 BRIDGE_PORT=9500
 SERVER_PORT=9001
+CAL_PORT=0
+CAL_TOKEN_FILE=""
 STARTUP_TIMEOUT=40
 MOCK_MODE=0
 CHECK_ONLY=0
@@ -28,6 +30,8 @@ Options:
   --bridge-host <IPv4>      Windows Bridge private/loopback IPv4 (required)
   --bridge-port <PORT>      Windows Bridge TCP port (default: 9500)
   --server-port <PORT>      VM vctl-server loopback port (default: 9001)
+  --cal-port <PORT>         VM loopback forwarded calibration manager port
+  --cal-token-file <PATH>   File containing calibration auth token (deleted after read)
   --runtime-dir <DIR>       Private runtime directory (default: ~/.local/state/vctl-physical-demo)
   --bin-dir <DIR>           Directory containing vctl-* binaries (default: build/bin)
   --startup-timeout <SEC>   Bounded physical readiness timeout (default: 40)
@@ -92,6 +96,8 @@ while [[ $# -gt 0 ]]; do
     --bridge-host) BRIDGE_HOST="${2:-}"; shift 2 ;;
     --bridge-port) BRIDGE_PORT="${2:-}"; shift 2 ;;
     --server-port) SERVER_PORT="${2:-}"; shift 2 ;;
+    --cal-port)    CAL_PORT="${2:-}"; shift 2 ;;
+    --cal-token-file) CAL_TOKEN_FILE="${2:-}"; shift 2 ;;
     --runtime-dir) RUN="${2:-}"; shift 2 ;;
     --bin-dir)     BIN="${2:-}"; shift 2 ;;
     --startup-timeout) STARTUP_TIMEOUT="${2:-}"; shift 2 ;;
@@ -106,6 +112,9 @@ done
 is_private_ipv4 "$BRIDGE_HOST" || die "--bridge-host must be a loopback or RFC 1918 IPv4 address (got '$BRIDGE_HOST')"
 is_port "$BRIDGE_PORT" || die "invalid --bridge-port '$BRIDGE_PORT'"
 is_port "$SERVER_PORT" || die "invalid --server-port '$SERVER_PORT'"
+if [[ "$CAL_PORT" != "0" ]]; then
+  is_port "$CAL_PORT" || die "invalid --cal-port '$CAL_PORT'"
+fi
 [[ "$STARTUP_TIMEOUT" =~ ^[1-9][0-9]{0,2}$ ]] || die "invalid --startup-timeout '$STARTUP_TIMEOUT'"
 if [[ "$BRIDGE_HOST" == "127.0.0.1" && "$BRIDGE_PORT" == "$SERVER_PORT" ]]; then
   die "--server-port and --bridge-port cannot both be $SERVER_PORT on 127.0.0.1"
@@ -130,7 +139,8 @@ flock -n 9 || die "another physical demo instance is already running in $RUN"
 
 if (( CHECK_ONLY )); then
   head_sha="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo 'unknown')"
-  echo "[vctl-physical] check-only OK: head=$head_sha server_port=$SERVER_PORT bridge=${BRIDGE_HOST}:${BRIDGE_PORT}"
+  free_cal_port="$(python3 -c "import socket; s=socket.socket(); s.bind(('127.0.0.1', 0)); print(s.getsockname()[1]); s.close()")"
+  echo "[vctl-physical] check-only OK: head=$head_sha server_port=$SERVER_PORT bridge=${BRIDGE_HOST}:${BRIDGE_PORT} free_cal_port=$free_cal_port"
   exit 0
 fi
 
@@ -188,6 +198,9 @@ for _, pid, role, stamp in entries:
 PY
   fi
   rm -f -- "$RUN/pairs.tsv" "$RUN/pids" "$RUN/boot-id"
+  if [[ -n "$CAL_TOKEN_FILE" ]]; then
+    rm -f -- "$CAL_TOKEN_FILE"
+  fi
   if (( rc != 0 || CONTROLLER_EXIT != 0 || CLEANUP_WARN != 0 )); then
     echo "[vctl-physical] Shutdown incomplete or abnormal (exit=$rc). If motor output state is uncertain, cut motor power immediately." >&2
   fi
@@ -282,9 +295,18 @@ sys.exit(1)
 PY
 
 echo "[vctl-physical] Physical backend ready and startup STOP confirmed. Launching Controller TUI..."
+CAL_ARGS=()
+if [[ "$CAL_PORT" != "0" ]]; then
+  CAL_ARGS+=(--cal-port "$CAL_PORT")
+  if [[ -n "$CAL_TOKEN_FILE" && -f "$CAL_TOKEN_FILE" ]]; then
+    VCTL_CAL_TOKEN="$(< "$CAL_TOKEN_FILE")"
+    export VCTL_CAL_TOKEN
+    rm -f -- "$CAL_TOKEN_FILE"
+  fi
+fi
 set +e
 VCTL_PSK_HEX="$PSK_CTL" \
-  "$BIN/vctl-controller" --host 127.0.0.1 --port "$SERVER_PORT" --id ctl_01 --tui \
+  "$BIN/vctl-controller" --host 127.0.0.1 --port "$SERVER_PORT" --id ctl_01 --tui "${CAL_ARGS[@]}" \
   <&0 2>"$LOG_DIR/controller.stderr.log" 9>&- &
 CTL_PID=$!
 record_child "$CTL_PID" controller

@@ -25,6 +25,17 @@ so coast depends on the outputs and the operator retains a physical power cutoff
 commands and the armed bit. They do not measure wheel motion. Use this unpaired service on
 the private, supervised bench described in the [runbook](../docs/PHYSICAL_DEMO_RUNBOOK.md).
 
+### BLE Calibration Management (`0004` / `0005`)
+
+On the same service `a1f40620-4b12-4a01-8b01-000000000001` (production BLE build only),
+characteristic `0004` (`CAL_CMD`, write with response) and `0005` (`CAL_ACK`, notify) manage
+the per-motor PWM gain profile (`[50..100]%` for M1–M4) independently of motion commands:
+
+- `CAL_CMD` (12 bytes, little-endian): `magic:u8(0xC1) | op:u8(1=GET,2=SET) | seq:u16(>=1) | gains[4]:u8 | revision:u32`
+- `CAL_ACK` (16 bytes, little-endian): `magic:u8(0xC2) | op:u8 | seq:u16 | status:u8(0=OK,1=BAD_FRAME,2=BAD_SEQ,3=OUT_OF_RANGE,4=NOT_READY) | applied:u8(0/1) | gains[4]:u8 | revision:u32 | profile_crc:u16`
+- `profile_crc` is CRC-16/CCITT-FALSE over `[schema_version(1), g1, g2, g3, g4, sign_bits, revision_le32]`.
+- Calibration operations never arm, drive, or refresh Gate watchdogs/leases, and motion/STOP commands always take priority.
+
 ## USB production and maintenance framing
 
 Build for ESP32-S3 native **Hardware CDC and JTAG** with **USB CDC On Boot** enabled,

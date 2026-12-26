@@ -29,6 +29,7 @@
 #include "input_authority.hpp"
 #include "state_machine.hpp"
 #include "tx_scheduler.hpp"
+#include "tui_calibration_client.hpp"
 #include "tui_terminal.hpp"
 #include "web_drive.hpp"
 #include "web_drive_server.hpp"
@@ -87,6 +88,8 @@ struct Config {
     std::string drive_token;          // từ biến môi trường VCTL_DRIVE_TOKEN, không nhận qua argv
     // Terminal UI (--tui): phím mũi tên/R/Space/+-/Q thay cho dòng lệnh; tắt thì hành vi giữ nguyên như trước.
     bool        tui           = false;
+    uint16_t    cal_port      = 0;
+    std::string cal_token;
 };
 
 const char* conn_name(vctl::controller::ConnectionState s) {
@@ -152,8 +155,9 @@ static void print_usage(const char* prog) {
         << "  --drive-port <PORT>        Bật Web Drive (HTTP loopback) ở cổng này (mặc định: tắt)\n"
         << "  --drive-allow-origin <URL> Origin dashboard được gọi cross-origin, vd http://127.0.0.1:8201\n"
         << "  --tui                      Giao diện terminal: WASD / ↑↓←→ lái (giữ phím = sự kiện lặp, lease --input-lease-ms),\n"
-        << "                             R=UNSTOP, SPACE/X=STOP, +/- công suất (khi đứng yên), Q=STOP rồi thoát.\n"
+        << "                             R=UNSTOP, SPACE/X=STOP, +/- công suất (khi đứng yên), C=Calibration Mode, Q=STOP rồi thoát.\n"
         << "                             Cần terminal thật (TTY); không dùng cùng --drive-port.\n"
+        << "  --cal-port <PORT>          Cổng loopback quản lý calibration (chỉ dùng cùng --tui)\n"
         << "  --help                     Xem hướng dẫn này\n"
         << "\n"
         << "Biến môi trường:\n"
@@ -267,6 +271,14 @@ static bool parse_args(int argc, char* argv[], Config& cfg) {
             cfg.drive_port = static_cast<uint16_t>(p);
         } else if (arg == "--tui") {
             cfg.tui = true;
+        } else if (arg == "--cal-port") {
+            if (!need_next()) return false;
+            long long p = 0;
+            if (!vctl::controller::parse_int_range(argv[++i], 1, 65535, p)) {
+                std::cerr << "[LỖI] --cal-port phải là số từ 1 đến 65535.\n";
+                return false;
+            }
+            cfg.cal_port = static_cast<uint16_t>(p);
         } else if (arg == "--drive-allow-origin") {
             if (!need_next()) return false;
             cfg.drive_allow_origin = argv[++i];
@@ -292,6 +304,13 @@ static bool parse_args(int argc, char* argv[], Config& cfg) {
     if (cfg.tui && (::isatty(STDIN_FILENO) != 1 || ::isatty(STDOUT_FILENO) != 1)) {
         std::cerr << "[LỖI] --tui cần terminal thật (stdin và stdout phải là TTY).\n";
         return false;
+    }
+    if (cfg.cal_port != 0 && !cfg.tui) {
+        std::cerr << "[LỖI] --cal-port chỉ dùng cùng --tui.\n";
+        return false;
+    }
+    if (const char* cal_tok = std::getenv("VCTL_CAL_TOKEN")) {
+        cfg.cal_token = cal_tok;
     }
     if (cfg.drive_port == 0 && !cfg.drive_allow_origin.empty()) {
         std::cerr << "[LỖI] --drive-allow-origin chỉ dùng cùng --drive-port.\n";
@@ -695,8 +714,14 @@ int main(int argc, char* argv[]) {
     namespace tui_ns = vctl::controller::tui;
     tui_ns::KeyDecoder tui_decoder;
     tui_ns::DriveIntent tui_intent(std::chrono::milliseconds(cfg.input_lease_ms));
+    tui_ns::CalibrationUiState tui_cal_state;
+    tui_ns::CalibrationClient tui_cal_client;
+    if (cfg.tui && cfg.cal_port != 0) {
+        tui_cal_client.configure(cfg.cal_port, cfg.cal_token);
+    }
     bool tui_quitting = false;
     SteadyClock::time_point tui_quit_deadline{}, tui_next_render{};
+    std::optional<SteadyClock::time_point> tui_idle_sync_since;
 
     const bool tui_color = std::getenv("NO_COLOR") == nullptr;
     auto tui_render = [&](SteadyClock::time_point now) {
@@ -724,6 +749,22 @@ int main(int argc, char* argv[]) {
         v.power = tui_intent.power();
         v.direction = tui_intent.direction();
         v.lease_ms = cfg.input_lease_ms;
+        v.ui_mode = tui_cal_state.mode;
+        v.selected_motor = tui_cal_state.selected_motor;
+        v.gains = tui_cal_state.confirmed_gains;
+        v.desired_gains = tui_cal_state.desired_gains;
+        v.cal_enabled = tui_cal_client.enabled();
+        v.cal_connected = tui_cal_state.manager_connected;
+        v.cal_device_confirmed = tui_cal_state.device_confirmed;
+        v.cal_revision = tui_cal_state.revision;
+        v.ble_state = tui_cal_state.ble_state;
+        v.cal_apply_state = tui_cal_state.apply_state;
+        v.cal_apply_error = tui_cal_state.apply_error;
+        v.cal_save_state = tui_cal_state.save_state;
+        v.cal_save_error = tui_cal_state.save_error;
+        v.github_sync = tui_cal_state.github_sync;
+        v.vm_sync = tui_cal_state.vm_sync;
+        v.sync_error = tui_cal_state.sync_error;
         v.events.assign(tui->log().events().begin(), tui->log().events().end());
         const auto viewport = tui->terminal().dimensions();
         (void)tui->terminal().write_frame(tui_ns::render(v, viewport.columns, viewport.rows, tui_color));
@@ -735,10 +776,48 @@ int main(int argc, char* argv[]) {
     auto tui_handle_key = [&](tui_ns::Key key, SteadyClock::time_point now) {
         using tui_ns::Key;
         if (tui_quitting) return;
+        const bool in_cal = tui_cal_state.mode == tui_ns::UiMode::Calibration;
         // Rendering is capped at 10 Hz, including repeated keyboard input.
         // Key handling and control publication remain immediate.
         switch (key) {
+            case Key::Stop:
+                latest_telemetry.valid = false;
+                tui_intent.clear();
+                (void)apply_command(vctl::controller::CmdStop{}, now);
+                break;
+            case Key::ToggleCalibration: {
+                const bool had_intent = tui_intent.live() ||
+                    state_machine.desired_throttle() != 0 ||
+                    state_machine.desired_steering() != 0;
+                tui_intent.clear();
+                if (had_intent) {
+                    tx.discard_unsent_control();
+                    (void)state_machine.handle_user_set(0, 0, now, false);
+                }
+                const auto next_mode = tui_cal_state.toggle_mode();
+                std::cout << (next_mode == tui_ns::UiMode::Calibration
+                              ? "[MODE] Switched to CALIBRATION\n"
+                              : "[MODE] Switched to DRIVE\n");
+                if (next_mode == tui_ns::UiMode::Drive && tui_cal_client.enabled() &&
+                    tui_cal_state.github_sync == "PENDING") {
+                    tui_cal_client.send_sync(false);
+                }
+                break;
+            }
+            case Key::DriveUp: case Key::DriveDown: case Key::DriveLeft: case Key::DriveRight:
             case Key::Up: case Key::Down: case Key::Left: case Key::Right: {
+                if (in_cal && tui_ns::is_arrow(key)) {
+                    // Calibration arrows adjust/select motors ONLY; never drive or refresh motion/idle leases.
+                    if (key == Key::Left) tui_cal_state.select_prev();
+                    else if (key == Key::Right) tui_cal_state.select_next();
+                    else {
+                        const int delta = (key == Key::Up) ? 1 : -1;
+                        if (tui_cal_state.adjust_selected(delta) && tui_cal_client.enabled()) {
+                            tui_cal_client.send_set(tui_cal_state);
+                        }
+                    }
+                    break;
+                }
                 tui_intent.arrow(key, now);
                 const auto axes = tui_intent.axes();
                 if (axes.throttle != state_machine.desired_throttle() ||
@@ -752,11 +831,6 @@ int main(int argc, char* argv[]) {
                                       int(state_machine.should_publish_control()));
                 break;
             }
-            case Key::Stop:
-                latest_telemetry.valid = false;
-                tui_intent.clear();
-                (void)apply_command(vctl::controller::CmdStop{}, now);
-                break;
             case Key::Unstop:
                 tui_intent.clear();   // after UNSTOP OK a NEW valid direction is required
                 (void)apply_command(vctl::controller::CmdUnstop{}, now);
@@ -770,6 +844,9 @@ int main(int argc, char* argv[]) {
             case Key::Quit:
                 tui_intent.clear();
                 (void)apply_command(vctl::controller::CmdStop{}, now);
+                if (tui_cal_client.enabled() && tui_cal_state.github_sync == "PENDING") {
+                    tui_cal_client.send_sync(false);
+                }
                 std::cout << "[Q] STOP queued; leaving as soon as it is sent.\n";
                 tui_quitting = true;
                 tui_quit_deadline = now + std::chrono::milliseconds(500);
@@ -784,6 +861,17 @@ int main(int argc, char* argv[]) {
             if (drive_trace) drive_output.line("[tui] direction lease expired; requesting neutral\n");
             tx.discard_unsent_control();
             (void)state_machine.handle_user_set(0, 0, now, false);
+        }
+        if (tui_cal_client.enabled() && tui_cal_state.github_sync == "PENDING" &&
+            state_machine.operator_state() == vctl::controller::OperatorState::Stopped &&
+            !tui_intent.live()) {
+            if (!tui_idle_sync_since) tui_idle_sync_since = now;
+            else if (now - *tui_idle_sync_since >= std::chrono::seconds(3)) {
+                tui_cal_client.send_sync(false);
+                tui_idle_sync_since.reset();
+            }
+        } else {
+            tui_idle_sync_since.reset();
         }
         if (tui_quitting && (tx.empty() || now >= tui_quit_deadline)) running = false;
         if (now >= tui_next_render) {
@@ -832,6 +920,7 @@ int main(int argc, char* argv[]) {
         }
         pfds[1].revents = 0;
         if (drive.enabled()) drive.append_pollfds(pfds);
+        if (tui && tui_cal_client.enabled()) tui_cal_client.append_pollfd(pfds);
 
         // Hạn gần nhất giữa các mốc của state machine và hạn lease đầu vào Web Drive.
         auto next_deadline = state_machine.next_timeout_deadline();
@@ -1123,6 +1212,9 @@ int main(int argc, char* argv[]) {
         if (drive.enabled() && drive_api) {
             drive.service(pfds, SteadyClock::now(), *drive_api);
             if (!running) break;
+        }
+        if (tui && tui_cal_client.enabled()) {
+            tui_cal_client.service(pfds, SteadyClock::now(), tui_cal_state);
         }
 
         // 7. Gửi dữ liệu qua Socket (TX)

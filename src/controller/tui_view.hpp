@@ -9,6 +9,7 @@
 #include "tui_input.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdio>
 #include <deque>
@@ -87,6 +88,22 @@ struct ViewModel {
     int power = DriveIntent::DEFAULT_POWER;
     Direction direction = Direction::None;
     long long lease_ms = 300;
+    UiMode ui_mode = UiMode::Drive;
+    std::size_t selected_motor = 0;
+    std::array<int, 4> gains{{100, 100, 100, 100}};
+    std::array<int, 4> desired_gains{{100, 100, 100, 100}};
+    bool cal_enabled = false;
+    bool cal_connected = false;
+    bool cal_device_confirmed = false;
+    std::uint32_t cal_revision = 1;
+    std::string ble_state = "DISCONNECTED";
+    std::string cal_apply_state = "IDLE";
+    std::string cal_apply_error;
+    std::string cal_save_state = "IDLE";
+    std::string cal_save_error;
+    std::string github_sync = "DISABLED";
+    std::string vm_sync = "DISABLED";
+    std::string sync_error;
     std::vector<std::string> events;
 };
 
@@ -125,6 +142,16 @@ inline DerivedSideDuties mix_side_duties(int throttle, int steering) noexcept {
         return v < 0 ? -result : result;
     };
     return {scale_duty(clamp_axis(throttle + steering)), scale_duty(clamp_axis(throttle - steering))};
+}
+
+// Matches firmware scale_calibrated_duty exactly (integer rounding, 0 -> 0).
+inline int scale_calibrated_duty(int duty, int gain_percent) noexcept {
+    if (duty == 0) return 0;
+    const int clamped_gain = std::max(CalibrationUiState::MIN_GAIN, std::min(CalibrationUiState::MAX_GAIN, gain_percent));
+    const int mag = duty < 0 ? -duty : duty;
+    const int scaled = (mag * clamped_gain + 50) / 100;
+    const int bounded = std::min(255, scaled);
+    return duty < 0 ? -bounded : bounded;
 }
 
 inline std::string format_signed_duty(int duty) {
@@ -199,15 +226,23 @@ inline std::string render(const ViewModel& v, std::size_t width = 100,
     const std::string power = std::to_string(v.power) + "%  " + power_bar(v.power);
     const auto power_tone = v.power >= 80 ? yellow : cyan;
 
+    const bool calibration_mode = v.ui_mode == UiMode::Calibration;
+    const char* mode_label = calibration_mode ? "CALIBRATION" : "DRIVE";
+
     // Prioritize STOP/status/controls when the user shrinks the terminal.
     if (height < 12 || width < 32) {
         line("SPACE: STOP | Q: QUIT", red);
         line(std::string("SERVER: ") + server_label(v.connection) +
-             "  AGENT: " + (v.peer_online ? "ONLINE" : "OFFLINE"), connected && v.peer_online ? green : red);
+             "  AGENT: " + (v.peer_online ? "ONLINE" : "OFFLINE") + " [" + mode_label + "]",
+             connected && v.peer_online ? green : red);
         line("STATE: " + vehicle, status_tone);
         line("OPERATOR: " + permission, v.operator_state == "stopped" ? red : yellow);
         line("POWER: " + std::to_string(v.power) + "%  " + direction, power_tone);
-        line("WASD / arrows | R: UNSTOP | +/-", white);
+        if (calibration_mode) {
+            line("WASD: Drive | Arrows: Gain/Motor | C: Drive", white);
+        } else {
+            line("WASD / arrows | R: UNSTOP | C: Cal | +/-", white);
+        }
         if (!feedback) line("Accepted commands: UNKNOWN, NOT zero", yellow);
         else line(stale ? "Accepted commands: STALE" : "Accepted commands: FRESH", stale ? yellow : green);
         line("Resize terminal for motor dashboard.", dim);
@@ -215,12 +250,19 @@ inline std::string render(const ViewModel& v, std::size_t width = 100,
         return out;
     }
 
-    line(" VCTL - PHYSICAL VEHICLE", cyan);
+    line(std::string(" VCTL - PHYSICAL VEHICLE          ") + mode_label, calibration_mode ? yellow : cyan);
     line(" SERVER          : " + server_label(v.connection) +
          (compact || v.server.empty() ? "" : " (" + v.server + ")") + "  [" + v.client_id + "]",
          connected ? green : v.connection == "disconnected" ? red : yellow);
-    line(std::string(" VEHICLE AGENT   : ") + (v.peer_online ? "ONLINE" : "OFFLINE"),
-         v.peer_online ? green : red);
+    if (v.cal_enabled) {
+        const std::string ble_text = v.cal_connected ? v.ble_state : "MANAGER OFFLINE";
+        line(std::string(" VEHICLE AGENT   : ") + (v.peer_online ? "ONLINE" : "OFFLINE") +
+             "   BLE: " + ble_text,
+             (v.peer_online && v.ble_state == "CONNECTED") ? green : yellow);
+    } else {
+        line(std::string(" VEHICLE AGENT   : ") + (v.peer_online ? "ONLINE" : "OFFLINE"),
+             v.peer_online ? green : red);
+    }
     line(" CONTROL STATE   : " + vehicle, status_tone);
     line(" OPERATOR        : " + permission, v.operator_state == "stopped" ? red :
          v.operator_state == "waiting_unstop_result" ? yellow : green);
@@ -228,17 +270,25 @@ inline std::string render(const ViewModel& v, std::size_t width = 100,
     line(" Direction       : " + direction, v.direction == Direction::Conflict ? yellow : white);
     // Keep the critical key hints in the top 9 rows at every practical size.
     line(" SPACE/X: STOP | R: UNSTOP | Q: STOP & QUIT", red);
-    line(" WASD / arrows | +/=: +5% | -/_: -5%", white);
+    if (calibration_mode) {
+        line(" WASD: Drive | Up/Down: Gain +-1% | Left/Right: Motor | C: Drive Mode", white);
+    } else {
+        line(" WASD / arrows | +/=: +5% | -/_: -5% | C: Calibration Mode", white);
+    }
 
     std::string motor_hdr = " MOTOR COMMANDS (accepted UNKNOWN, NOT zero)";
-    std::string m1 = "---", m2 = "---", m3 = "---", m4 = "---";
+    std::array<std::string, 4> m_pwm{{"---", "---", "---", "---"}};
     if (!v.peer_online) motor_hdr = " MOTOR COMMANDS (OFFLINE - accepted UNKNOWN)";
     else if (feedback) {
         const auto d = mix_side_duties(static_cast<int>(v.tel_throttle), static_cast<int>(v.tel_steering));
-        m1 = m3 = format_signed_duty(d.left);
-        m2 = m4 = format_signed_duty(d.right);
+        const int base_duty[4] = {d.left, d.right, d.left, d.right};
+        for (std::size_t i = 0; i < 4; ++i) {
+            m_pwm[i] = format_signed_duty(scale_calibrated_duty(base_duty[i], v.gains[i]));
+        }
         motor_hdr = stale ? " MOTOR COMMANDS (STALE accepted-derived, NOT measured PWM)"
-                          : " MOTOR COMMANDS (accepted-derived, NOT measured PWM)";
+                          : (v.cal_device_confirmed
+                             ? " MOTOR COMMANDS (accepted-derived, device-confirmed gain)"
+                             : " MOTOR COMMANDS (accepted-derived, NOT measured PWM)");
     }
     if (compact) {
         line(!feedback ? " MOTORS: UNKNOWN (NOT zero)" : stale ? " MOTORS: STALE (derived)" :
@@ -246,12 +296,53 @@ inline std::string render(const ViewModel& v, std::size_t width = 100,
     } else {
         line(motor_hdr, stale || !feedback ? yellow : cyan);
     }
-    auto pad_col = [](std::string r) {
-        while (r.size() < 6) r.push_back(' ');
+    auto pad_col = [](std::string r, std::size_t target_len) {
+        while (r.size() < target_len) r.push_back(' ');
         return r;
     };
-    line(" FRONT    M1 " + pad_col(m1) + " | M2 " + pad_col(m2), stale || !feedback ? yellow : green);
-    line(" REAR     M3 " + pad_col(m3) + " | M4 " + pad_col(m4), stale || !feedback ? yellow : green);
+    const auto gain_str = [&](std::size_t i) {
+        if (calibration_mode && v.desired_gains[i] != v.gains[i]) {
+            return std::to_string(v.desired_gains[i]) + "%*";
+        }
+        return std::to_string(v.gains[i]) + "%";
+    };
+    if (height >= 21 && !compact) {
+        static const char* const positions[4] = {"Front Left ", "Front Right", "Rear Left  ", "Rear Right "};
+        for (std::size_t i = 0; i < 4; ++i) {
+            const bool sel = calibration_mode && v.selected_motor == i;
+            const std::string prefix = sel ? " > M" : "   M";
+            const std::string row_text = prefix + std::to_string(i + 1) + " " + positions[i] +
+                                         "  Gain " + pad_col(gain_str(i), 5) + "  PWM " + pad_col(m_pwm[i], 6);
+            line(row_text, sel ? cyan : (stale || !feedback ? yellow : green));
+        }
+    } else {
+        const std::string m1_tag = (calibration_mode && v.selected_motor == 0 ? ">M1 " : " M1 ") +
+                                   pad_col(m_pwm[0], 5) + "(" + gain_str(0) + ")";
+        const std::string m2_tag = (calibration_mode && v.selected_motor == 1 ? ">M2 " : " M2 ") +
+                                   pad_col(m_pwm[1], 5) + "(" + gain_str(1) + ")";
+        const std::string m3_tag = (calibration_mode && v.selected_motor == 2 ? ">M3 " : " M3 ") +
+                                   pad_col(m_pwm[2], 5) + "(" + gain_str(2) + ")";
+        const std::string m4_tag = (calibration_mode && v.selected_motor == 3 ? ">M4 " : " M4 ") +
+                                   pad_col(m_pwm[3], 5) + "(" + gain_str(3) + ")";
+        line(" FRONT   " + m1_tag + " | " + m2_tag, stale || !feedback ? yellow : green);
+        line(" REAR    " + m3_tag + " | " + m4_tag, stale || !feedback ? yellow : green);
+    }
+    if (v.cal_enabled && (calibration_mode || height >= 22)) {
+        std::string cfg_line = " Calibration     : " + v.cal_apply_state + " / " + v.cal_save_state +
+                               " (rev " + std::to_string(v.cal_revision) + ")";
+        if (!v.cal_apply_error.empty()) cfg_line += " [" + v.cal_apply_error + "]";
+        else if (!v.cal_save_error.empty()) cfg_line += " [" + v.cal_save_error + "]";
+        const char* cfg_tone = (v.cal_apply_state == "REJECTED" || v.cal_apply_state == "UNVERIFIED" ||
+                                v.cal_save_state == "SAVE_FAILED") ? red :
+                               (v.cal_apply_state == "PENDING") ? yellow : green;
+        line(cfg_line, cfg_tone);
+        std::string sync_line = " GitHub: " + v.github_sync + " | VM: " + v.vm_sync;
+        if (!v.sync_error.empty()) sync_line += " (" + v.sync_error + ")";
+        const char* sync_tone = (v.github_sync == "FAILED" || v.vm_sync == "FAILED") ? red :
+                                (v.github_sync == "PENDING" || v.github_sync == "SYNCING" ||
+                                 v.github_sync == "PR_PENDING") ? yellow : dim;
+        line(sync_line, sync_tone);
+    }
     line(" Requested axes  : Throttle=" + std::to_string(v.requested.throttle) +
          "  Steering=" + std::to_string(v.requested.steering) + " (local intent)");
     if (!feedback) {

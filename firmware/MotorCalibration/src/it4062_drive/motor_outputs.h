@@ -68,6 +68,30 @@ struct Motor {
 };
 using Motors = std::array<Motor, 4>;
 using Duties = std::array<int, 4>;
+using Gains = std::array<std::uint8_t, 4>;
+
+constexpr std::uint8_t MIN_GAIN_PERCENT = 50;
+constexpr std::uint8_t MAX_GAIN_PERCENT = 100;
+constexpr Gains NEUTRAL_GAINS{{100, 100, 100, 100}};
+
+constexpr bool valid_gain(int gain) {
+    return gain >= MIN_GAIN_PERCENT && gain <= MAX_GAIN_PERCENT;
+}
+
+constexpr bool valid_gains(const Gains& gains) {
+    return valid_gain(gains[0]) && valid_gain(gains[1]) &&
+           valid_gain(gains[2]) && valid_gain(gains[3]);
+}
+
+constexpr int scale_calibrated_duty(int duty, std::uint8_t gain_percent) {
+    if (duty == 0) return 0;
+    const int clamped_gain = gain_percent < MIN_GAIN_PERCENT ? MIN_GAIN_PERCENT :
+        (gain_percent > MAX_GAIN_PERCENT ? MAX_GAIN_PERCENT : gain_percent);
+    const int mag = duty < 0 ? -duty : duty;
+    const int scaled = (mag * clamped_gain + 50) / 100;
+    const int bounded = scaled > MAX_DUTY ? MAX_DUTY : scaled;
+    return duty < 0 ? -bounded : bounded;
+}
 
 #if IT4062_PINMAP == IT4062_PINMAP_PHYSICAL_FINAL
 // Confirmed final physical vehicle ESP32-S3-N16R8 wiring:
@@ -116,10 +140,15 @@ constexpr Motors make_default_motors() {
     return make_motors(DIR_M1, DIR_M2, DIR_M3, DIR_M4);
 }
 
-constexpr Duties mapped_duties(const Motors& motors, int left, int right, unsigned mask = 15) {
+constexpr Duties mapped_duties(const Motors& motors, int left, int right, unsigned mask = 15,
+                             const Gains& gains = NEUTRAL_GAINS) {
     Duties duties{};
-    for (std::size_t i = 0; i < motors.size(); ++i)
-        if (mask & (1U << i)) duties[i] = (motors[i].left ? left : right) * motors[i].sign;
+    for (std::size_t i = 0; i < motors.size(); ++i) {
+        if (mask & (1U << i)) {
+            const int raw = (motors[i].left ? left : right) * motors[i].sign;
+            duties[i] = scale_calibrated_duty(raw, gains[i]);
+        }
+    }
     return duties;
 }
 
@@ -204,10 +233,12 @@ public:
         if (left_ || right_) neutral_at_ = now;
         record(0, now, left_, last_left_, left_zero_at_);
         record(0, now, right_, last_right_, right_zero_at_);
+        current_duties_ = Duties{};
         return outputs_.zero();
     }
 
-    bool service(std::uint32_t now, int left, int right, unsigned mask = 15) {
+    bool service(std::uint32_t now, int left, int right, unsigned mask = 15,
+                 const Gains& gains = NEUTRAL_GAINS) {
         if (!(left || right)) return !(left_ || right_) || stop(now);
         const bool reversing = left_ * left < 0 || right_ * right < 0 ||
             (!left_ && last_left_ * left < 0 && now - left_zero_at_ < DEAD_MS) ||
@@ -217,15 +248,28 @@ public:
         if (now - last_step_ < STEP_MS) return true;
         const int next_left = approach(left_, left);
         const int next_right = approach(right_, right);
-        if (next_left == left_ && next_right == right_) return true;
+        const Duties target_duties = mapped_duties(motors_, next_left, next_right, mask, gains);
+        Duties next_duties{};
+        for (std::size_t i = 0; i < motors_.size(); ++i) {
+            next_duties[i] = approach(current_duties_[i], target_duties[i]);
+        }
+        if (next_left == left_ && next_right == right_ && next_duties == current_duties_) return true;
         last_step_ = now;
-        if (!outputs_.set(mapped_duties(motors_, next_left, next_right, mask))) return false;
+        if (!outputs_.set(next_duties)) return false;
+        current_duties_ = next_duties;
         record(next_left, now, left_, last_left_, left_zero_at_);
         record(next_right, now, right_, last_right_, right_zero_at_);
         return true;
     }
 
     bool reached(int left, int right) const { return left_ == left && right_ == right; }
+
+    bool reached(int left, int right, unsigned mask, const Gains& gains) const {
+        return left_ == left && right_ == right &&
+               current_duties_ == mapped_duties(motors_, left, right, mask, gains);
+    }
+
+    const Duties& current_duties() const { return current_duties_; }
 
     void start(std::uint32_t now) { neutral_at_ = last_step_ = now; }
 
@@ -244,6 +288,7 @@ private:
 
     Outputs& outputs_;
     Motors motors_;
+    Duties current_duties_{};
     int left_ = 0, right_ = 0, last_left_ = 0, last_right_ = 0;
     std::uint32_t left_zero_at_ = 0, right_zero_at_ = 0;
     std::uint32_t neutral_at_ = 0, last_step_ = 0;

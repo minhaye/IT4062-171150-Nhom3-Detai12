@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include "motor_calibration.h"
 #include "control_gate.h"
 
 #ifndef IT4062_USB
@@ -26,6 +27,7 @@
 #endif
 #include "src/it4062_drive/arduino_motor_pwm.h"
 #include "session_mailbox.h"
+#include "calibration_mailbox.h"
 #include "bench_run.h"
 #include "drive_mode.h"
 #if IT4062_USB
@@ -63,6 +65,8 @@ constexpr char NAME[] = "IT4062-CAR";
 constexpr char SERVICE[] = "a1f40620-4b12-4a01-8b01-000000000001";
 constexpr char CMD[] = "a1f40620-4b12-4a01-8b01-000000000002";
 constexpr char ACK[] = "a1f40620-4b12-4a01-8b01-000000000003";
+constexpr char CAL_CMD[] = "a1f40620-4b12-4a01-8b01-000000000004";
+constexpr char CAL_ACK[] = "a1f40620-4b12-4a01-8b01-000000000005";
 constexpr size_t ACK_SIZE = car::ACK_SIZE;
 #endif
 ReadablePwm pwm;
@@ -71,6 +75,7 @@ car::DriveMode drive_mode = car::DEFAULT_DRIVE_MODE;
 car::usb::Session usb_session;
 #else
 uint32_t pwm_zero_at_us = 0;
+car::CalibrationState calibration;
 #endif
 #endif
 
@@ -84,6 +89,10 @@ uint16_t drive_seq = 0;
 #if !IT4062_USB
 car::SessionMailbox mailbox;
 NimBLECharacteristic* ack_char = nullptr;
+#if !IT4062_BENCH
+car::CalibrationMailbox cal_mailbox;
+NimBLECharacteristic* cal_ack_char = nullptr;
+#endif
 StaticSemaphore_t mailbox_mutex_storage;
 SemaphoreHandle_t mailbox_mutex = nullptr;
 bool restart_advertising = false;
@@ -172,6 +181,28 @@ class AckCallbacks : public NimBLECharacteristicCallbacks {
 ServerCallbacks server_callbacks;
 CommandCallbacks command_callbacks;
 AckCallbacks ack_callbacks;
+#if !IT4062_BENCH
+class CalCommandCallbacks : public NimBLECharacteristicCallbacks {
+    void onWrite(NimBLECharacteristic* characteristic, NimBLEConnInfo& info) override {
+        auto value = characteristic->getValue();
+        car::CalMail mail;
+        mail.size = value.size();
+        for (size_t i = 0; i < mail.size && i < mail.data.size(); ++i) mail.data[i] = value.data()[i];
+        MailboxLock lock;
+        cal_mailbox.receive(info.getConnHandle(), mail);
+    }
+};
+
+class CalAckCallbacks : public NimBLECharacteristicCallbacks {
+    void onSubscribe(NimBLECharacteristic*, NimBLEConnInfo& info, uint16_t value) override {
+        MailboxLock lock;
+        cal_mailbox.subscribe(info.getConnHandle(), (value & 1) != 0);
+    }
+};
+
+CalCommandCallbacks cal_command_callbacks;
+CalAckCallbacks cal_ack_callbacks;
+#endif
 #else
 // No diagnostics are written to the framed CDC channel.
 template<class... Args>
@@ -262,13 +293,18 @@ bool motor_outputs_zero() {
 void service_ramp(uint32_t now) {
     if (gate.fault || outputs.faulted()) return;
     const auto target = current_target();
-    if (!ramp.service(now, target.left, target.right, target.mask)) {
+#if !IT4062_BENCH && !IT4062_USB
+    const auto& gains = calibration.gains;
+#else
+    const auto& gains = car::NEUTRAL_GAINS;
+#endif
+    if (!ramp.service(now, target.left, target.right, target.mask, gains)) {
         fault(now, car::End::pwm_fault);
         return;
     }
-    if (!target_pending || !ramp.reached(target.left, target.right)) return;
+    if (!target_pending || !ramp.reached(target.left, target.right, target.mask, gains)) return;
     if (IT4062_BENCH || IT4062_PWM_TRACE) {
-        const auto duties = car::mapped_duties(MOTORS, target.left, target.right, target.mask);
+        const auto duties = car::mapped_duties(MOTORS, target.left, target.right, target.mask, gains);
 #if IT4062_BENCH
         if (!bench.reached(duties)) return;
 #endif
@@ -381,6 +417,11 @@ void service() {
 #endif
     car::SessionMailbox::Batch batch{};
     std::array<uint8_t, ACK_SIZE> reply{};
+#if !IT4062_BENCH
+    car::CalibrationMailbox::Batch cal_batch{};
+    std::array<uint8_t, car::CAL_ACK_SIZE> cal_reply{};
+    bool send_cal_reply = false;
+#endif
     {
         MailboxLock lock;
         batch = mailbox.take();
@@ -392,6 +433,9 @@ void service() {
             force_safe(now, was_armed ? car::End::disconnect : car::End::none);
 #if IT4062_BENCH
             if (batch.owner != car::SessionMailbox::NONE) bench = {};
+#else
+            calibration.reset_session();
+            cal_mailbox.sync(batch.owner, batch.generation);
 #endif
             restart_advertising = batch.owner == car::SessionMailbox::NONE;
         }
@@ -415,21 +459,44 @@ void service() {
         if (!mailbox.current(batch)) return;
         if (!batch.pending) {
             service_ramp(now);
-            return;
-        }
-
-        if (!batch.subscribed) {
-            fault(now, car::End::ack_fault);
-            return;
-        }
-
-        const auto command_ack = apply_command(batch.mail, now);
-        for (size_t i = 0; i < command_ack.size(); ++i) reply[i] = command_ack[i];
-        if (batch.overflow) reply[3] = car::NOT_READY;
-#if IT4062_BENCH
-        bench.append_report(reply.data());
+#if !IT4062_BENCH
+            cal_batch = cal_mailbox.take(batch.owner, batch.generation);
+            if (cal_batch.pending && cal_batch.subscribed && cal_ack_char != nullptr) {
+                const bool cal_ready = !outputs.faulted() && !gate.fault;
+                calibration.handle(cal_batch.mail.data.data(), cal_batch.mail.size, MOTORS, cal_ready, cal_reply);
+                send_cal_reply = true;
+            }
 #endif
+            if (!send_cal_reply) return;
+        } else {
+            if (!batch.subscribed) {
+                fault(now, car::End::ack_fault);
+                return;
+            }
+
+            const auto command_ack = apply_command(batch.mail, now);
+            for (size_t i = 0; i < command_ack.size(); ++i) reply[i] = command_ack[i];
+            if (batch.overflow) reply[3] = car::NOT_READY;
+#if IT4062_BENCH
+            bench.append_report(reply.data());
+#endif
+        }
     }
+
+#if !IT4062_BENCH
+    if (send_cal_reply) {
+        const bool cal_notified = cal_ack_char->notify(cal_reply.data(), cal_reply.size(), cal_batch.owner);
+        if (!cal_notified) log_event("%s", "CAL ACK notify failed");
+        MailboxLock lock;
+        const auto now = millis();
+        if (!mailbox.same_session(batch)) {
+            fault(now, car::End::disconnect);
+        } else if (!service_gate_timeout(now)) {
+            service_ramp(now);
+        }
+        return;
+    }
+#endif
 
     // NimBLE calls can take its own locks. Keep notifications outside the
     // mailbox lock and recheck the generation before committing PWM work.
@@ -504,12 +571,22 @@ void setup() {
     cmd->setCallbacks(&command_callbacks);
     ack_char = service->createCharacteristic(ACK, NIMBLE_PROPERTY::NOTIFY, ACK_SIZE);
     ack_char->setCallbacks(&ack_callbacks);
+#if !IT4062_BENCH
+    auto* cal_cmd = service->createCharacteristic(CAL_CMD, NIMBLE_PROPERTY::WRITE, ATT_VALUE_MAX);
+    cal_cmd->setCallbacks(&cal_command_callbacks);
+    cal_ack_char = service->createCharacteristic(CAL_ACK, NIMBLE_PROPERTY::NOTIFY, car::CAL_ACK_SIZE);
+    cal_ack_char->setCallbacks(&cal_ack_callbacks);
+#endif
     if (!service->start()) {
         Serial.println("GATT service registration failed; reset to retry.");
         return;
     }
     server->start();
-    if (!service->getHandle() || !cmd->getHandle() || !ack_char->getHandle()) {
+    if (!service->getHandle() || !cmd->getHandle() || !ack_char->getHandle()
+#if !IT4062_BENCH
+        || !cal_cmd->getHandle() || !cal_ack_char->getHandle()
+#endif
+    ) {
         Serial.println("GATT handles unavailable; reset to retry.");
         return;
     }

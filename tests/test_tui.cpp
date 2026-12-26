@@ -28,14 +28,16 @@ void test_keys() {
     KeyDecoder d;
     CHECK(same(decode(d, "\x1b[A\x1b[B\x1b[C\x1b[D"), {Key::Up, Key::Down, Key::Right, Key::Left}));
     CHECK(same(decode(d, "\x1bOA\x1bOB\x1bOC\x1bOD"), {Key::Up, Key::Down, Key::Right, Key::Left}));   // application mode
-    CHECK(same(decode(d, "wasdWASD"), {Key::Up, Key::Left, Key::Down, Key::Right, Key::Up, Key::Left, Key::Down, Key::Right}));
+    CHECK(same(decode(d, "wasdWASD"), {Key::DriveUp, Key::DriveLeft, Key::DriveDown, Key::DriveRight,
+                                         Key::DriveUp, Key::DriveLeft, Key::DriveDown, Key::DriveRight}));
+    CHECK(same(decode(d, "cC"), {Key::ToggleCalibration, Key::ToggleCalibration}));
     CHECK(same(decode(d, "rR"), {Key::Unstop, Key::Unstop}));
     CHECK(same(decode(d, " xX"), {Key::Stop, Key::Stop, Key::Stop}));
     CHECK(same(decode(d, "+=-_"), {Key::PowerUp, Key::PowerUp, Key::PowerDown, Key::PowerDown}));
     CHECK(same(decode(d, "qQ"), {Key::Quit, Key::Quit}));
-    CHECK(same(decode(d, "q\x1b[Arw"), {Key::Quit, Key::Up, Key::Unstop, Key::Up}));
-    CHECK(same(decode(d, "bcefghijklmnoptuvyz0123456789"), {}));          // unmapped letters: no effect
-    std::cout << "PASS TUI keys: WASD + arrows (CSI+SS3), R, SPACE/X, +/-, Q, mixed order\n";
+    CHECK(same(decode(d, "q\x1b[Arw"), {Key::Quit, Key::Up, Key::Unstop, Key::DriveUp}));
+    CHECK(same(decode(d, "befghijklmnoptuvyz0123456789"), {}));          // unmapped letters: no effect
+    std::cout << "PASS TUI keys: WASD + arrows (CSI+SS3), C, R, SPACE/X, +/-, Q, mixed order\n";
 }
 
 void test_fragments_and_garbage() {
@@ -228,6 +230,52 @@ void test_render() {
     std::cout << "PASS TUI render: colors, viewport bounds, no last-row scroll, stale/offline feedback and stable idle frame\n";
 }
 
+void test_calibration_ui_state_and_render() {
+    CalibrationUiState cal;
+    CHECK(cal.mode == UiMode::Drive && cal.selected_motor == 0);
+    CHECK(cal.toggle_mode() == UiMode::Calibration);
+    cal.select_prev();
+    CHECK(cal.selected_motor == 3);
+    cal.select_next();
+    CHECK(cal.selected_motor == 0);
+    CHECK(cal.adjust_selected(-1) && cal.desired_gains[0] == 99);
+    for (int n = 0; n < 60; ++n) cal.adjust_selected(-1);
+    CHECK(cal.desired_gains[0] == 50 && !cal.adjust_selected(-1));
+    for (int n = 0; n < 60; ++n) cal.adjust_selected(1);
+    CHECK(cal.desired_gains[0] == 100 && !cal.adjust_selected(1));
+
+    CHECK(is_drive_key(Key::DriveUp, false) && is_drive_key(Key::DriveUp, true));
+    CHECK(is_drive_key(Key::Up, false) && !is_drive_key(Key::Up, true));
+    CHECK(scale_calibrated_duty(76, 50) == 38 && scale_calibrated_duty(0, 50) == 0);
+
+    ViewModel v;
+    v.client_id = "ctl_01";
+    v.connection = "authenticated";
+    v.peer_online = true;
+    v.telemetry_valid = true;
+    v.tel_throttle = 30;
+    v.cal_enabled = true;
+    v.cal_connected = true;
+    v.cal_device_confirmed = true;
+    v.ble_state = "CONNECTED";
+    v.ui_mode = UiMode::Calibration;
+    v.selected_motor = 1;
+    v.gains = {100, 90, 95, 80};
+    v.desired_gains = {100, 90, 95, 80};
+    v.cal_apply_state = "APPLIED";
+    v.cal_save_state = "LOCAL_SAVED";
+    v.github_sync = "SYNCED";
+    v.vm_sync = "SYNCED";
+    const auto cal_text = strip_ansi(render(v, 100, 24));
+    CHECK(cal_text.find("CALIBRATION") != std::string::npos);
+    CHECK(cal_text.find("BLE: CONNECTED") != std::string::npos);
+    CHECK(cal_text.find("> M2") != std::string::npos);
+    CHECK(cal_text.find("APPLIED / LOCAL_SAVED") != std::string::npos);
+    CHECK(cal_text.find("GitHub: SYNCED | VM: SYNCED") != std::string::npos);
+    CHECK(cal_text.find("WASD: Drive") != std::string::npos);
+    std::cout << "PASS TUI calibration: mode toggle, motor wraparound, gain bounds, derived PWM and status render\n";
+}
+
 void test_frame_output() {
     FrameOutput out;
     std::string stream;
@@ -265,6 +313,7 @@ int main() {
     test_conflict_and_power();
     test_event_log();
     test_render();
+    test_calibration_ui_state_and_render();
     test_frame_output();
     if (failures) { std::cerr << "test_tui: " << failures << " FAILED\n"; return 1; }
     std::cout << "test_tui: ALL PASSED (pure logic, no terminal)\n";

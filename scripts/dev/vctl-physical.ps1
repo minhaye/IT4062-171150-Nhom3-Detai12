@@ -131,10 +131,12 @@ function Get-PrivateIPv4Candidates {
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $BridgeScript = Join-Path $RepoRoot 'bridge\vctl_ble_bridge.py'
 $BleCarScript = Join-Path $RepoRoot 'bridge\ble_car.py'
+$CalToolScript = Join-Path $RepoRoot 'bridge\motor_calibration.py'
+$CanonicalCalPath = Join-Path $RepoRoot 'firmware\ESP32_BLE_Car\motor_calibration.h'
 $VmScriptRel = 'scripts/dev/vctl-physical.sh'
 $VmScriptLocal = Join-Path $RepoRoot 'scripts\dev\vctl-physical.sh'
 
-foreach ($required in @($BridgeScript, $BleCarScript, $VmScriptLocal)) {
+foreach ($required in @($BridgeScript, $BleCarScript, $CalToolScript, $CanonicalCalPath, $VmScriptLocal)) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
         throw "Missing required repository file: $required"
     }
@@ -231,6 +233,12 @@ if (-not $Mock) {
     }
 }
 
+$calCheck = Invoke-NativeCaptured -Exe $PythonExe -ArgList @($CalToolScript, '--check', $CanonicalCalPath)
+if ($calCheck.ExitCode -ne 0) {
+    $calErr = ($calCheck.Lines -join "`n").Trim()
+    throw "Invalid canonical motor calibration ($CanonicalCalPath): $calErr"
+}
+
 $LockPath = Join-Path $StateDir 'vctl-physical.lock'
 $LockStream = $null
 try {
@@ -240,6 +248,9 @@ try {
 }
 
 $BridgeProc = $null
+$WinCalPort = 0
+$CalToken = ''
+$PrevCalTokenEnv = $env:VCTL_CAL_TOKEN
 $Timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $LogDir = Join-Path $StateDir ("logs\" + $Timestamp)
 New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
@@ -284,6 +295,12 @@ try {
         throw "SSH/VM preflight failed for $($cfg.sshHost): $joined"
     }
     $remoteHead = if ($sshRes.Lines.Count -gt 0) { $sshRes.Lines[0].Trim() } else { '' }
+    $vmCalPort = 0
+    foreach ($line in $sshRes.Lines) {
+        if ($line -match 'free_cal_port=(\d+)') {
+            $vmCalPort = [int]$Matches[1]
+        }
+    }
     if (-not $SkipRevisionCheck -and $localHead -ne '' -and $remoteHead -ne $localHead) {
         throw "Repository revision mismatch: Windows HEAD=$localHead vs VM HEAD=$remoteHead. Pull the same commit on both machines (or pass -SkipRevisionCheck)."
     }
@@ -316,16 +333,33 @@ try {
         Write-Host "============================================================" -ForegroundColor Yellow
     }
 
+    $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
+    $tokenBytes = New-Object byte[] 32
+    $rng.GetBytes($tokenBytes)
+    $rng.Dispose()
+    $CalToken = ([System.BitConverter]::ToString($tokenBytes)).Replace('-', '').ToLowerInvariant()
+    $env:VCTL_CAL_TOKEN = $CalToken
+
     $bridgeArgs = @(
         '-u', (Format-ProcessArg $BridgeScript),
         '--listen-host', $cfg.windowsBridgeIp,
         '--listen-port', "$($cfg.bridgePort)",
+        '--cal-listen-port', '0',
         '--log-level', 'DEBUG'
     )
     if ($Mock) {
-        $bridgeArgs += '--mock'
+        $mockCalFile = Join-Path $LogDir 'motor_calibration.mock.h'
+        Copy-Item -LiteralPath $CanonicalCalPath -Destination $mockCalFile -Force
+        $bridgeArgs += @('--mock', '--calibration-file', (Format-ProcessArg $mockCalFile), '--no-cal-sync')
     } else {
-        $bridgeArgs += @('--ble-name', (Format-ProcessArg $cfg.bleDevice), '--scan-timeout', "$($cfg.scanTimeoutSec)")
+        $bridgeArgs += @(
+            '--calibration-file', (Format-ProcessArg $CanonicalCalPath),
+            '--cal-sync-repo', (Format-ProcessArg $RepoRoot),
+            '--cal-sync-ssh-host', (Format-ProcessArg $cfg.sshHost),
+            '--cal-sync-remote-repo', (Format-ProcessArg $cfg.remoteRepo),
+            '--ble-name', (Format-ProcessArg $cfg.bleDevice),
+            '--scan-timeout', "$($cfg.scanTimeoutSec)"
+        )
         if (-not [string]::IsNullOrWhiteSpace($BleAddress)) {
             $bridgeArgs += @('--ble-address', $BleAddress)
         }
@@ -346,7 +380,10 @@ try {
         }
         if (Test-Path -LiteralPath $BridgeOutLog) {
             $outText = Get-Content -LiteralPath $BridgeOutLog -Raw -ErrorAction SilentlyContinue
-            if ($outText -and $outText.Contains($listenMarker)) {
+            if ($outText -and $outText -match 'calibration listening on 127\.0\.0\.1:(\d+)') {
+                $WinCalPort = [int]$Matches[1]
+            }
+            if ($outText -and $outText.Contains($listenMarker) -and $WinCalPort -gt 0) {
                 $bridgeListening = $true
                 break
             }
@@ -360,10 +397,22 @@ try {
         Write-Info "Bridge TCP listener up. ESP32 BLE connection starts when VM Vehicle Agent connects."
     }
 
+    $calFlag = ''
+    $sshForwardArgs = @()
+    if ($vmCalPort -gt 0 -and $WinCalPort -gt 0) {
+        $remoteTokenPath = "`${XDG_RUNTIME_DIR:-`$HOME/.local/state}/vctl-physical-demo/cal.token"
+        $stageRes = $CalToken | & ssh -o BatchMode=yes -o ConnectTimeout=8 $cfg.sshHost "umask 077 && mkdir -p `$(dirname `"$remoteTokenPath`") && cat > `"$remoteTokenPath`" && chmod 600 `"$remoteTokenPath`" && printf '%s' `"$remoteTokenPath`""
+        if ($LASTEXITCODE -eq 0 -and $stageRes) {
+            $stagedPath = ($stageRes | Select-Object -Last 1).ToString().Trim()
+            $calFlag = " --cal-port $vmCalPort --cal-token-file '$($stagedPath.Replace("'", "'\''"))'"
+            $sshForwardArgs = @('-o', 'ExitOnForwardFailure=yes', '-R', "127.0.0.1:${vmCalPort}:127.0.0.1:${WinCalPort}")
+        }
+    }
+
     $mockFlag = if ($Mock) { ' --mock' } else { '' }
-    $vmCmd = "cd '$remoteRepoEsc' && bash $VmScriptRel --bridge-host $($cfg.windowsBridgeIp) --bridge-port $($cfg.bridgePort) --server-port $($cfg.serverPort)$mockFlag"
+    $vmCmd = "cd '$remoteRepoEsc' && bash $VmScriptRel --bridge-host $($cfg.windowsBridgeIp) --bridge-port $($cfg.bridgePort) --server-port $($cfg.serverPort)$mockFlag$calFlag"
     Write-Info "Launching Controller TUI over SSH..."
-    & ssh -tt -o ServerAliveInterval=5 -o ServerAliveCountMax=3 $cfg.sshHost $vmCmd
+    & ssh -tt -o ServerAliveInterval=5 -o ServerAliveCountMax=3 @sshForwardArgs $cfg.sshHost $vmCmd
     $sshExit = $LASTEXITCODE
     if ($sshExit -eq 0) {
         $StopConfirmedClean = $true
@@ -371,9 +420,26 @@ try {
         Write-WarnLine "SSH/TUI session ended with exit code $sshExit."
     }
 } finally {
+    $env:VCTL_CAL_TOKEN = $PrevCalTokenEnv
     if ($null -ne $BridgeProc) {
-        # Allow bounded time for Bridge teardown STOP after Agent/SSH disconnects.
-        $waitEnd = (Get-Date).AddSeconds(2)
+        if (-not $BridgeProc.HasExited -and $WinCalPort -gt 0) {
+            try {
+                $syncTcp = New-Object System.Net.Sockets.TcpClient
+                $syncTcp.Connect('127.0.0.1', $WinCalPort)
+                $syncStream = $syncTcp.GetStream()
+                $syncStream.ReadTimeout = 5000
+                $syncWriter = New-Object System.IO.StreamWriter($syncStream)
+                $syncWriter.AutoFlush = $true
+                if ($CalToken -ne '') {
+                    $syncWriter.WriteLine("{`"type`":`"auth`",`"token`":`"$CalToken`"}")
+                }
+                $syncWriter.WriteLine("{`"type`":`"shutdown_sync`"}")
+                $syncTcp.Close()
+            } catch {
+            }
+        }
+        # Allow bounded time for Bridge teardown STOP + final Git/VM sync after Agent/SSH disconnects.
+        $waitEnd = (Get-Date).AddSeconds(12)
         while (-not $BridgeProc.HasExited -and (Get-Date) -lt $waitEnd) {
             Start-Sleep -Milliseconds 100
         }
