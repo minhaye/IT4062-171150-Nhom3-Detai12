@@ -9,10 +9,12 @@
 // to hide key-repeat gaps (OS repeat delay may make motion pulse; --input-lease-ms tunes it within 100..1000).
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace vctl::controller::tui {
