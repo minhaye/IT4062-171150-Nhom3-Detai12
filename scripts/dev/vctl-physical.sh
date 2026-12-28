@@ -19,6 +19,10 @@ SERVER_PORT=9001
 CAL_PORT=0
 CAL_TOKEN_FILE=""
 STARTUP_TIMEOUT=40
+STARTUP_MAX_ATTEMPTS="${VCTL_AGENT_STARTUP_RETRIES:-3}"
+RECOVERY_MAX_CONSECUTIVE="${VCTL_AGENT_MAX_RETRIES:-5}"
+RECOVERY_MAX_TOTAL="${VCTL_AGENT_MAX_TOTAL_RESTARTS:-20}"
+BACKOFF_BASE_MS="${VCTL_AGENT_BACKOFF_MS:-1000}"
 MOCK_MODE=0
 CHECK_ONLY=0
 
@@ -85,10 +89,85 @@ proc_start() {
   printf '%s\n' "${fields[19]}"
 }
 
+proc_alive() {
+  proc_start "$1" >/dev/null
+}
+
 record_child() {
   local stamp
   stamp="$(proc_start "$1")" || die "$2 exited prematurely (see $LOG_DIR/$2.log)"
   printf '%s %s %s\n' "$1" "$2" "$stamp" >> "$RUN/pids"
+}
+
+try_record_child() {
+  local stamp
+  stamp="$(proc_start "$1")" || return 1
+  printf '%s %s %s\n' "$1" "$2" "$stamp" >> "$RUN/pids"
+  printf '%s\n' "$stamp"
+}
+
+now_ms() {
+  awk '{printf "%d\n", $1*1000}' /proc/uptime
+}
+
+backoff_ms_for() {
+  local n="$1" d="$BACKOFF_BASE_MS" i=1
+  while (( i < n )); do
+    d=$(( d * 2 ))
+    if (( d >= 5000 )); then d=5000; break; fi
+    i=$(( i + 1 ))
+  done
+  printf '%s\n' "$d"
+}
+
+sleep_ms() {
+  local ms="$1"
+  (( ms <= 0 )) && return 0
+  python3 - "$ms" <<'PY'
+import sys, time
+time.sleep(int(sys.argv[1]) / 1000.0)
+PY
+}
+
+is_recoverable_agent_rc() {
+  local rc="$1"
+  (( rc == 1 || rc > 128 ))
+}
+
+agent_log_ready() {
+  local logf="$1"
+  [[ -f "$logf" ]] || return 1
+  grep -Fq "[physical] startup STOP confirmed" "$logf" &&
+    grep -Eq "Vehicle state: .*armed=0 .*ready=1 .*faulted=0 .*known=1 .*safe_pending=0" "$logf"
+}
+
+stop_pid_verified() {
+  local pid="${1:-}" stamp="${2:-}"
+  [[ -n "$pid" && -n "$stamp" ]] || return 0
+  python3 - "$pid" "$stamp" <<'PY'
+from pathlib import Path
+import os, select, signal, sys
+
+pid = int(sys.argv[1])
+stamp = sys.argv[2]
+fd = None
+try:
+    fd = os.pidfd_open(pid)
+    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+    if fields[19] != stamp or Path(f"/proc/{pid}").stat().st_uid != os.getuid():
+        sys.exit(0)
+    signal.pidfd_send_signal(fd, signal.SIGTERM)
+    poll = select.poll()
+    poll.register(fd, select.POLLIN)
+    if not poll.poll(2500):
+        signal.pidfd_send_signal(fd, signal.SIGKILL)
+        poll.poll(1000)
+except (FileNotFoundError, ProcessLookupError, IndexError):
+    pass
+finally:
+    if fd is not None:
+        os.close(fd)
+PY
 }
 
 while [[ $# -gt 0 ]]; do
@@ -116,6 +195,14 @@ if [[ "$CAL_PORT" != "0" ]]; then
   is_port "$CAL_PORT" || die "invalid --cal-port '$CAL_PORT'"
 fi
 [[ "$STARTUP_TIMEOUT" =~ ^[1-9][0-9]{0,2}$ ]] || die "invalid --startup-timeout '$STARTUP_TIMEOUT'"
+[[ "$STARTUP_MAX_ATTEMPTS" =~ ^[1-9][0-9]*$ ]] && (( STARTUP_MAX_ATTEMPTS <= 10 )) ||
+  die "invalid VCTL_AGENT_STARTUP_RETRIES '$STARTUP_MAX_ATTEMPTS'"
+[[ "$RECOVERY_MAX_CONSECUTIVE" =~ ^[0-9]+$ ]] && (( RECOVERY_MAX_CONSECUTIVE <= 20 )) ||
+  die "invalid VCTL_AGENT_MAX_RETRIES '$RECOVERY_MAX_CONSECUTIVE'"
+[[ "$RECOVERY_MAX_TOTAL" =~ ^[0-9]+$ ]] && (( RECOVERY_MAX_TOTAL <= 100 )) ||
+  die "invalid VCTL_AGENT_MAX_TOTAL_RESTARTS '$RECOVERY_MAX_TOTAL'"
+[[ "$BACKOFF_BASE_MS" =~ ^[1-9][0-9]*$ ]] && (( BACKOFF_BASE_MS >= 50 && BACKOFF_BASE_MS <= 5000 )) ||
+  die "invalid VCTL_AGENT_BACKOFF_MS '$BACKOFF_BASE_MS'"
 if [[ "$BRIDGE_HOST" == "127.0.0.1" && "$BRIDGE_PORT" == "$SERVER_PORT" ]]; then
   die "--server-port and --bridge-port cannot both be $SERVER_PORT on 127.0.0.1"
 fi
@@ -153,6 +240,13 @@ mkdir -p -m 700 -- "$RUN/logs" "$LOG_DIR"
 CLEANED=0
 CONTROLLER_EXIT=0
 CLEANUP_WARN=0
+SHUTTING_DOWN=0
+SUP_LOG="$LOG_DIR/supervisor.log"
+: > "$SUP_LOG"
+
+sup_log() {
+  printf '%s %s\n' "$(date +%H:%M:%S)" "$*" >> "$SUP_LOG"
+}
 
 cleanup() {
   local rc=$?
@@ -208,6 +302,7 @@ PY
 }
 
 on_signal() {
+  SHUTTING_DOWN=1
   CLEANUP_WARN=1
   exit 130
 }
@@ -243,56 +338,84 @@ for _ in $(seq 1 50); do
 done
 port_open "$SERVER_PORT" || die "vctl-server did not listen on 127.0.0.1:$SERVER_PORT (see $LOG_DIR/server.log)"
 
+AGENT_ATTEMPT=0
+AGENT_PID=""
+AGENT_STAMP=""
+AGENT_ATTEMPT_LOG=""
+
+start_agent_attempt() {
+  AGENT_ATTEMPT=$((AGENT_ATTEMPT + 1))
+  AGENT_ATTEMPT_LOG="$LOG_DIR/agent.attempt-${AGENT_ATTEMPT}.log"
+  : > "$AGENT_ATTEMPT_LOG"
+  # Use a FIFO (process substitution) so DiagnosticOutput stays enabled while logging to disk.
+  VCTL_PSK_HEX="$PSK_VEH" \
+    "$BIN/vctl-vehicle-agent" --host 127.0.0.1 --port "$SERVER_PORT" --id veh_01 \
+    --backend physical --bridge-host "$BRIDGE_HOST" --bridge-port "$BRIDGE_PORT" \
+    > >(tee -a "$LOG_DIR/agent.log" > "$AGENT_ATTEMPT_LOG") 2>&1 < /dev/null 9>&- &
+  AGENT_PID=$!
+  AGENT_STAMP="$(try_record_child "$AGENT_PID" agent || true)"
+}
+
 echo "[vctl-physical] Starting vctl-vehicle-agent (--backend physical -> ${BRIDGE_HOST}:${BRIDGE_PORT})..."
-# Use a FIFO (process substitution) so DiagnosticOutput stays enabled while logging to disk.
-VCTL_PSK_HEX="$PSK_VEH" \
-  "$BIN/vctl-vehicle-agent" --host 127.0.0.1 --port "$SERVER_PORT" --id veh_01 \
-  --backend physical --bridge-host "$BRIDGE_HOST" --bridge-port "$BRIDGE_PORT" \
-  > >(cat > "$LOG_DIR/agent.log") 2>&1 < /dev/null 9>&- &
-AGENT_PID=$!
-record_child "$AGENT_PID" agent
+startup_ok=0
+for (( attempt=1; attempt<=STARTUP_MAX_ATTEMPTS; attempt++ )); do
+  start_agent_attempt
+  sup_log "startup attempt=${attempt}/${STARTUP_MAX_ATTEMPTS} pid=$AGENT_PID"
+  echo "[vctl-physical] Waiting for physical backend startup STOP confirmation (attempt ${attempt}/${STARTUP_MAX_ATTEMPTS}, up to ${STARTUP_TIMEOUT}s)..."
+  deadline_ms=$(( $(now_ms) + STARTUP_TIMEOUT * 1000 ))
+  attempt_ready=0
+  attempt_died=0
+  attempt_rc=0
+  while (( $(now_ms) < deadline_ms )); do
+    if ! proc_alive "$SERVER_PID"; then
+      echo "[vctl-physical] ERROR: vctl-server exited unexpectedly" >&2
+      die "physical backend failed readiness check (see $LOG_DIR)"
+    fi
+    if ! proc_alive "$AGENT_PID"; then
+      set +e
+      wait "$AGENT_PID" 2>/dev/null
+      attempt_rc=$?
+      set -e
+      attempt_died=1
+      break
+    fi
+    if agent_log_ready "$AGENT_ATTEMPT_LOG"; then
+      attempt_ready=1
+      break
+    fi
+    sleep 0.1
+  done
 
-echo "[vctl-physical] Waiting for physical backend startup STOP confirmation (up to ${STARTUP_TIMEOUT}s)..."
-python3 - "$LOG_DIR/agent.log" "$LOG_DIR/server.log" "$AGENT_PID" "$SERVER_PID" "$STARTUP_TIMEOUT" <<'PY' || die "physical backend failed readiness check (see $LOG_DIR)"
-import re, sys, time
-from pathlib import Path
+  if (( attempt_ready )); then
+    startup_ok=1
+    sup_log "startup confirmed attempt=${attempt} pid=$AGENT_PID"
+    break
+  fi
 
-agent_log = Path(sys.argv[1])
-server_log = Path(sys.argv[2])
-agent_pid = int(sys.argv[3])
-server_pid = int(sys.argv[4])
-timeout_s = float(sys.argv[5])
+  if (( attempt_died )); then
+    sup_log "startup attempt=${attempt} exited rc=${attempt_rc}"
+    if is_recoverable_agent_rc "$attempt_rc" && (( attempt < STARTUP_MAX_ATTEMPTS )); then
+      delay_ms="$(backoff_ms_for "$attempt")"
+      echo "[vctl-physical] Agent startup failed (exit=$attempt_rc); retrying in ${delay_ms}ms (${attempt}/${STARTUP_MAX_ATTEMPTS})..." >&2
+      sup_log "startup backoff=${delay_ms}ms"
+      sleep_ms "$delay_ms"
+      continue
+    fi
+    echo "[vctl-physical] ERROR: vctl-vehicle-agent exited during startup (exit=$attempt_rc):" >&2
+    tail -n 8 "$AGENT_ATTEMPT_LOG" >&2 || true
+    die "physical backend failed readiness check (see $LOG_DIR)"
+  fi
 
-def alive(pid):
-    try:
-        st = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[0]
-        return st not in ("Z", "X")
-    except (FileNotFoundError, IndexError):
-        return False
-
-deadline = time.monotonic() + timeout_s
-state_re = re.compile(r"Vehicle state: .*armed=0 .*ready=1 .*faulted=0 .*known=1 .*safe_pending=0")
-while time.monotonic() < deadline:
-    if not alive(server_pid):
-        print("[vctl-physical] ERROR: vctl-server exited unexpectedly", file=sys.stderr)
-        sys.exit(1)
-    if not alive(agent_pid):
-        txt = agent_log.read_text(errors="replace") if agent_log.exists() else ""
-        last_lines = "\n".join(txt.strip().splitlines()[-8:])
-        print(f"[vctl-physical] ERROR: vctl-vehicle-agent exited during startup:\n{last_lines}", file=sys.stderr)
-        sys.exit(1)
-    if agent_log.exists():
-        txt = agent_log.read_text(errors="replace")
-        if "[physical] startup STOP confirmed" in txt and state_re.search(txt):
-            sys.exit(0)
-    time.sleep(0.1)
-
-txt = agent_log.read_text(errors="replace") if agent_log.exists() else ""
-last_lines = "\n".join(txt.strip().splitlines()[-8:])
-print(f"[vctl-physical] ERROR: timed out after {timeout_s:.0f}s waiting for startup STOP confirmation.\n"
-      f"Last agent log lines:\n{last_lines}", file=sys.stderr)
-sys.exit(1)
-PY
+  sup_log "startup attempt=${attempt} timed out after ${STARTUP_TIMEOUT}s"
+  stop_pid_verified "$AGENT_PID" "$AGENT_STAMP"
+  set +e
+  wait "$AGENT_PID" 2>/dev/null || true
+  set -e
+  echo "[vctl-physical] ERROR: timed out after ${STARTUP_TIMEOUT}s waiting for startup STOP confirmation." >&2
+  tail -n 8 "$AGENT_ATTEMPT_LOG" >&2 || true
+  die "physical backend failed readiness check (see $LOG_DIR)"
+done
+(( startup_ok )) || die "physical backend failed readiness check (see $LOG_DIR)"
 
 echo "[vctl-physical] Physical backend ready and startup STOP confirmed. Launching Controller TUI..."
 CAL_ARGS=()
@@ -310,8 +433,87 @@ VCTL_PSK_HEX="$PSK_CTL" \
   <&0 2>"$LOG_DIR/controller.stderr.log" 9>&- &
 CTL_PID=$!
 record_child "$CTL_PID" controller
-wait "$CTL_PID"
-CONTROLLER_EXIT=$?
+
+AGENT_STATE="ready"
+AGENT_START_DEADLINE_MS=0
+AGENT_RETRY_AT_MS=0
+CONSECUTIVE_FAILS=0
+TOTAL_RESTARTS=0
+
+schedule_agent_recovery() {
+  local reason="$1"
+  CONSECUTIVE_FAILS=$((CONSECUTIVE_FAILS + 1))
+  if (( CONSECUTIVE_FAILS > RECOVERY_MAX_CONSECUTIVE || TOTAL_RESTARTS >= RECOVERY_MAX_TOTAL )); then
+    AGENT_STATE="exhausted"
+    sup_log "recovery exhausted (${reason}) consecutive=${CONSECUTIVE_FAILS} total=${TOTAL_RESTARTS}"
+  else
+    local delay_ms
+    delay_ms="$(backoff_ms_for "$CONSECUTIVE_FAILS")"
+    AGENT_RETRY_AT_MS=$(( $(now_ms) + delay_ms ))
+    AGENT_STATE="backoff"
+    sup_log "scheduled recovery (${reason}) consecutive=${CONSECUTIVE_FAILS}/${RECOVERY_MAX_CONSECUTIVE} total=${TOTAL_RESTARTS}/${RECOVERY_MAX_TOTAL} backoff=${delay_ms}ms"
+  fi
+}
+
+while true; do
+  if ! proc_alive "$CTL_PID"; then
+    SHUTTING_DOWN=1
+    wait "$CTL_PID" 2>/dev/null
+    CONTROLLER_EXIT=$?
+    sup_log "controller exited rc=${CONTROLLER_EXIT}; shutting down"
+    break
+  fi
+  if ! proc_alive "$SERVER_PID"; then
+    SHUTTING_DOWN=1
+    sup_log "server exited unexpectedly; shutting down"
+    break
+  fi
+
+  if [[ "$AGENT_STATE" == "ready" || "$AGENT_STATE" == "starting" ]]; then
+    if [[ -n "$AGENT_PID" ]] && ! proc_alive "$AGENT_PID"; then
+      wait "$AGENT_PID" 2>/dev/null
+      agent_rc=$?
+      AGENT_PID=""
+      AGENT_STAMP=""
+      if (( SHUTTING_DOWN )); then
+        break
+      fi
+      if ! is_recoverable_agent_rc "$agent_rc"; then
+        AGENT_STATE="exhausted"
+        sup_log "agent exited non-recoverable rc=${agent_rc}"
+      else
+        schedule_agent_recovery "exit=${agent_rc}"
+      fi
+    elif [[ "$AGENT_STATE" == "starting" ]]; then
+      if agent_log_ready "$AGENT_ATTEMPT_LOG"; then
+        AGENT_STATE="ready"
+        CONSECUTIVE_FAILS=0
+        sup_log "recovered agent ready pid=${AGENT_PID} attempt=${AGENT_ATTEMPT}"
+      elif (( $(now_ms) >= AGENT_START_DEADLINE_MS )); then
+        sup_log "recovery startup timed out pid=${AGENT_PID} attempt=${AGENT_ATTEMPT}"
+        stop_pid_verified "$AGENT_PID" "$AGENT_STAMP"
+        wait "$AGENT_PID" 2>/dev/null || true
+        AGENT_PID=""
+        AGENT_STAMP=""
+        schedule_agent_recovery "startup-timeout"
+      fi
+    fi
+  fi
+
+  if [[ "$AGENT_STATE" == "backoff" ]] && (( ! SHUTTING_DOWN )) && (( $(now_ms) >= AGENT_RETRY_AT_MS )); then
+    if ! proc_alive "$CTL_PID" || ! proc_alive "$SERVER_PID"; then
+      SHUTTING_DOWN=1
+      break
+    fi
+    TOTAL_RESTARTS=$((TOTAL_RESTARTS + 1))
+    start_agent_attempt
+    AGENT_STATE="starting"
+    AGENT_START_DEADLINE_MS=$(( $(now_ms) + STARTUP_TIMEOUT * 1000 ))
+    sup_log "respawned agent pid=${AGENT_PID} attempt=${AGENT_ATTEMPT} total_restarts=${TOTAL_RESTARTS}"
+  fi
+
+  sleep 0.1
+done
 set -e
 
 if (( CONTROLLER_EXIT != 0 )); then

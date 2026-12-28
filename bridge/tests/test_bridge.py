@@ -290,6 +290,94 @@ class SessionTests(Base):
         self.assertTrue(status["ready"])
         self.assertEqual(len(self.h.clients), 2)
 
+    async def test_tcp_nodelay_and_correlated_reply_ms_log(self):
+        import socket as pysock
+        await self.start(ack_delay=0.02)
+        with self.assertLogs(vb.LOG, level="DEBUG") as cm:
+            client, _ = await self.session()
+            active_task = self.h.bridge.active
+            self.assertIsNotNone(active_task)
+            # Verify TCP_NODELAY was enabled on the server-side accepted socket.
+            server_sock = client.writer.get_extra_info("socket")
+            self.assertIsNotNone(server_sock)
+            client.request(ble.PING)
+            reply = await client.recv_reply()
+            self.assertTrue(reply["ok"])
+            await client.close()
+            self.assertTrue(await self.wait_for(lambda: not self.h.bridge.active))
+        joined = "\n".join(cm.output)
+        self.assertIn("reply_ms=", joined)
+        self.assertIn("client closed the connection (last_reply op=4 id=1", joined)
+        self.assertNotIn("idle watchdog", joined)
+        # Also verify TCP_NODELAY directly on a fresh server transport via handle().
+        seen_nodelay = []
+        orig_run = vb.Session.run
+
+        async def spy_run(sess):
+            s = sess.writer.get_extra_info("socket")
+            seen_nodelay.append(s.getsockopt(pysock.IPPROTO_TCP, pysock.TCP_NODELAY))
+            await orig_run(sess)
+
+        orig = vb.Session.run
+        vb.Session.run = spy_run
+        try:
+            c2, _ = await self.session()
+            await c2.close()
+            self.assertTrue(await self.wait_for(lambda: not self.h.bridge.active))
+        finally:
+            vb.Session.run = orig
+        self.assertEqual(seen_nodelay, [1])
+
+    async def test_client_eof_during_slow_startup_frees_bridge_for_next_client(self):
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def slow_factory():
+            started.set()
+            try:
+                await asyncio.sleep(5.0)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            return vb.SimBleClient(0.0)
+
+        bridge = vb.Bridge(slow_factory, mock=True, startup_timeout=10.0)
+        server = await bridge.serve("127.0.0.1", 0)
+
+        async def close_srv():
+            server.close()
+            try:
+                await asyncio.wait_for(server.wait_closed(), 2.0)
+            except asyncio.TimeoutError:
+                pass
+
+        self.addAsyncCleanup(close_srv)
+        port = server.sockets[0].getsockname()[1]
+
+        r1, w1 = await asyncio.open_connection("127.0.0.1", port)
+        await asyncio.wait_for(started.wait(), 1.0)
+        w1.close()
+        await w1.wait_closed()
+        await asyncio.wait_for(cancelled.wait(), 1.5)
+        deadline = time.monotonic() + 1.5
+        while bridge.active is not None and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        self.assertIsNone(bridge.active)
+
+    async def test_client_eof_while_armed_does_not_emit_idle_watchdog_warning(self):
+        await self.start(idle_stop_s=0.15)
+        with self.assertLogs(vb.LOG, level="INFO") as cm:
+            client, _ = await self.session()
+            client.request(ble.ARM)
+            await client.recv_reply()
+            client.request(ble.DRIVE, 100, 100)
+            await client.recv_reply()
+            await client.close()
+            self.assertTrue(await self.wait_for(lambda: not self.h.bridge.active))
+            await asyncio.sleep(0.25)
+        joined = "\n".join(cm.output)
+        self.assertNotIn("idle watchdog", joined)
+
 
 class DeviceTimingTests(Base):
     async def test_ack_delays_within_budget(self):

@@ -67,9 +67,21 @@ if role == "vctl-server":
         time.sleep(0.2)
 elif role == "vctl-vehicle-agent":
     mode = os.environ.get("STUB_AGENT_MODE", "ready")
+    fail_file = os.environ.get("STUB_AGENT_FAIL_UNTIL", "")
+    if fail_file:
+        cnt_path = __import__("pathlib").Path(fail_file)
+        n = int(cnt_path.read_text()) if cnt_path.exists() else 0
+        n += 1
+        cnt_path.write_text(str(n))
+        target = int(os.environ.get("STUB_AGENT_FAIL_COUNT", "1"))
+        if n <= target:
+            sys.exit(int(os.environ.get("STUB_AGENT_FAIL_RC", "1")))
     if mode != "no_ready":
         print("[physical] startup STOP confirmed", flush=True)
         print("Vehicle state: applied=0 armed=0 mode=0 reason=4 ready=1 faulted=0 known=1 safe_pending=0 throttle=0 steering=0 fence=1", flush=True)
+    if os.environ.get("STUB_AGENT_DIE_AFTER_MS"):
+        time.sleep(int(os.environ["STUB_AGENT_DIE_AFTER_MS"]) / 1000.0)
+        sys.exit(1)
     while True:
         time.sleep(0.2)
 elif role == "vctl-controller":
@@ -349,6 +361,150 @@ def test_real_binaries_mock_pty_e2e():
             bridge.wait(timeout=5)
 
 
+def test_stub_startup_retry_exhaustion_and_no_respawn_on_quit():
+    with tempfile.TemporaryDirectory() as tmp:
+        bindir, logdir = make_stubs(tmp)
+        rundir = Path(tmp) / "run"
+        base_env = {
+            **os.environ,
+            "VCTL_BIN_DIR": str(bindir),
+            "VCTL_PHYSICAL_DIR": str(rundir),
+            "STUB_LOG": str(logdir),
+            "VCTL_AGENT_STARTUP_RETRIES": "3",
+            "VCTL_AGENT_BACKOFF_MS": "50",
+        }
+        # 1. Transient startup failure (rc=1 once, then ready on attempt 2) succeeds.
+        srv_port = free_port()
+        fail_state = Path(tmp) / "startup_fail_count"
+        rc, out = run_in_pty(
+            ["bash", str(SH_SCRIPT), "--bridge-host", "127.0.0.1", "--server-port", str(srv_port)],
+            env={**base_env, "STUB_AGENT_FAIL_UNTIL": str(fail_state), "STUB_AGENT_FAIL_COUNT": "1"},
+        )
+        assert rc == 0, out
+        assert int(fail_state.read_text()) == 2
+        assert "STUB_TUI_READY" in out
+        assert not (rundir / "pairs.tsv").exists()
+        assert _bindable(srv_port)
+
+        # 2. Exhausted startup retries (all 3 fail with rc=1) fail closed and release port/secrets.
+        srv_port = free_port()
+        fail_state2 = Path(tmp) / "startup_fail_exhaust"
+        rc, out = run_in_pty(
+            ["bash", str(SH_SCRIPT), "--bridge-host", "127.0.0.1", "--server-port", str(srv_port)],
+            env={**base_env, "STUB_AGENT_FAIL_UNTIL": str(fail_state2), "STUB_AGENT_FAIL_COUNT": "99"},
+        )
+        assert rc != 0 and "vctl-vehicle-agent" in out, out
+        assert int(fail_state2.read_text()) == 3
+        assert not (rundir / "pairs.tsv").exists()
+        assert _bindable(srv_port)
+
+        # 3. Controller exit during recovery backoff prevents respawning and cleans up.
+        srv_port = free_port()
+        fail_state3 = Path(tmp) / "runtime_fail_count"
+
+        def kill_ctl_during_backoff(proc, _master):
+            time.sleep(0.25)
+            pids_text = (rundir / "pids").read_text()
+            ctl_pid = next(int(l.split()[0]) for l in pids_text.splitlines() if l.split()[1] == "controller")
+            os.kill(ctl_pid, signal.SIGTERM)
+
+        rc, out = run_in_pty(
+            ["bash", str(SH_SCRIPT), "--bridge-host", "127.0.0.1", "--server-port", str(srv_port)],
+            env={
+                **base_env,
+                "VCTL_AGENT_BACKOFF_MS": "600",
+                "STUB_CTL_HOLD": "1",
+                "STUB_AGENT_DIE_AFTER_MS": "100",
+                "STUB_AGENT_FAIL_UNTIL": str(fail_state3),
+                "STUB_AGENT_FAIL_COUNT": "0",
+            },
+            send_after=(b"STUB_TUI_READY", kill_ctl_during_backoff),
+        )
+        assert rc == 0, out
+        assert int(fail_state3.read_text()) == 1, "agent respawned during/after controller shutdown!"
+        assert not (rundir / "pairs.tsv").exists()
+        assert _bindable(srv_port)
+
+
+def test_real_binaries_agent_recovery_safe_locked():
+    """Kill real vctl-vehicle-agent mid-session; verify supervisor recovers it SAFE_LOCKED without restarting Server/TUI."""
+    bins = [ROOT / "build" / "bin" / n for n in ("vctl-server", "vctl-vehicle-agent", "vctl-controller")]
+    if not all(b.is_file() for b in bins):
+        raise AssertionError("build/bin/vctl-* missing; run make all before test-physical-launcher")
+
+    bridge_port = free_port()
+    srv_port = free_port()
+    with tempfile.TemporaryDirectory() as tmp:
+        bridge_log = Path(tmp) / "bridge.log"
+        with open(bridge_log, "wb") as blog:
+            bridge = subprocess.Popen(
+                [sys.executable, "-u", str(ROOT / "bridge" / "vctl_ble_bridge.py"),
+                 "--mock", "--mock-ack-ms", "40", "--listen-host", "127.0.0.1",
+                 "--listen-port", str(bridge_port), "--log-level", "DEBUG"],
+                stdin=subprocess.DEVNULL, stdout=blog, stderr=blog,
+            )
+        try:
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                if "listening on 127.0.0.1" in bridge_log.read_text(errors="replace"):
+                    break
+                time.sleep(0.05)
+            else:
+                raise AssertionError("mock bridge did not start listening")
+
+            rundir = Path(tmp) / "run"
+            env = {
+                **os.environ,
+                "VCTL_PHYSICAL_DIR": str(rundir),
+                "TERM": "xterm-256color",
+                "VCTL_AGENT_BACKOFF_MS": "200",
+            }
+            state = {"killed": False, "old_agent": None, "server": None, "ctl": None, "new_agent": None}
+
+            def on_online(_proc, master):
+                if not state["killed"]:
+                    lines = (rundir / "pids").read_text().splitlines()
+                    roles = {l.split()[1]: int(l.split()[0]) for l in lines}
+                    state["server"] = roles["server"]
+                    state["ctl"] = roles["controller"]
+                    state["old_agent"] = roles["agent"]
+                    state["killed"] = True
+                    os.kill(state["old_agent"], signal.SIGKILL)
+                    # Wait for supervisor to respawn a new agent and confirm startup STOP.
+                    end = time.time() + 10.0
+                    while time.time() < end:
+                        cur_lines = (rundir / "pids").read_text().splitlines()
+                        agents = [int(l.split()[0]) for l in cur_lines if l.split()[1] == "agent"]
+                        if len(agents) >= 2:
+                            sup_logs = list((rundir / "logs").glob("*/supervisor.log"))
+                            if sup_logs and "recovered agent ready" in sup_logs[0].read_text(errors="replace"):
+                                state["new_agent"] = agents[-1]
+                                break
+                        time.sleep(0.05)
+                    assert state["new_agent"] is not None, "supervisor did not recover agent"
+                    # Give Controller TUI a moment to process PEER_STATUS ONLINE, then quit cleanly.
+                    time.sleep(0.3)
+                    os.write(master, b"q")
+
+            rc, out = run_in_pty(
+                ["bash", str(SH_SCRIPT), "--bridge-host", "127.0.0.1",
+                 "--bridge-port", str(bridge_port), "--server-port", str(srv_port), "--mock"],
+                env=env,
+                timeout=25.0,
+                send_after=(b"VEHICLE AGENT   : ONLINE", on_online),
+            )
+            assert rc == 0, out
+            assert state["killed"] and state["new_agent"] != state["old_agent"]
+            # Server and Controller stayed the same processes; no automatic ARM/DRIVE happened.
+            blog_text = bridge_log.read_text(errors="replace")
+            assert "exchange op=1" not in blog_text and "exchange op=2" not in blog_text, blog_text
+            assert not (rundir / "pairs.tsv").exists()
+            assert _bindable(srv_port)
+        finally:
+            bridge.terminate()
+            bridge.wait(timeout=5)
+
+
 def test_ps1_and_config_template():
     cfg = json.loads(CFG_TEMPLATE.read_text(encoding="utf-8"))
     for key in ("sshHost", "remoteRepo", "serverPort", "bridgePort", "bleDevice", "windowsBridgeIp", "vmPrivateIp"):
@@ -376,5 +532,7 @@ if __name__ == "__main__":
     test_ps1_and_config_template()
     test_stub_normal_ordering_tty_and_secrets()
     test_stub_failures_port_lock_and_owned_cleanup()
+    test_stub_startup_retry_exhaustion_and_no_respawn_on_quit()
     test_real_binaries_mock_pty_e2e()
-    print("PASS test_physical_launcher (stubs + real-binaries PTY mock + PS5.1/config checks)")
+    test_real_binaries_agent_recovery_safe_locked()
+    print("PASS test_physical_launcher (stubs + real-binaries PTY mock + recovery + PS5.1/config checks)")

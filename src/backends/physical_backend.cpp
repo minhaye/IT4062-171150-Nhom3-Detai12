@@ -352,9 +352,17 @@ void PhysicalBackend::pump_link(TimePoint now) noexcept {
         break;
     case Link::Up:
         if (out_.active && now >= out_.deadline) {
-            DiagnosticOutput::report(config_.diagnostics, "[physical] %s exchange timeout op=%u id=%u (%lld ms)\n",
-                         startup_deadline_ ? "startup" : "runtime", unsigned(out_.op), out_.id,
-                         static_cast<long long>(config_.exchange_timeout.count()));
+            pollfd p{fd_.get(), POLLIN, 0};
+            const int pr = fd_ ? ::poll(&p, 1, 0) : 0;
+            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - out_.sent_at).count();
+            DiagnosticOutput::report(
+                config_.diagnostics,
+                "[physical] %s exchange timeout op=%u id=%u (%lld ms) elapsed_ms=%lld tx_rem=%zu rx_len=%zu poll_in=%d poll_err=%d\n",
+                startup_deadline_ ? "startup" : "runtime", unsigned(out_.op), out_.id,
+                static_cast<long long>(config_.exchange_timeout.count()),
+                static_cast<long long>(elapsed_ms), tx_len_ - tx_off_, rx_len_,
+                (pr > 0 && (p.revents & POLLIN)) ? 1 : 0,
+                (pr > 0 && (p.revents & (POLLERR | POLLHUP))) ? 1 : 0);
             if (startup_deadline_) startup_deadline_.reset();
             fail_link(out_.op == OP_STOP ? FaultCode::SafeTimeout : FaultCode::AcceptanceTimeout, now);
             break;

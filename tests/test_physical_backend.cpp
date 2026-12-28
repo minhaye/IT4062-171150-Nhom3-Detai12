@@ -169,12 +169,32 @@ void test_ack_delays() {
 }
 
 void test_timeout_then_recovery_no_replay() {
-    Fx f([](PhysicalConfig& c) { c.exchange_timeout = 200ms; });
+    int pipe_fds[2]{-1, -1};
+    const int saved_err = ::dup(STDERR_FILENO);
+    CHECK(::pipe(pipe_fds) == 0 && saved_err >= 0);
+    if (pipe_fds[1] >= 0) ::dup2(pipe_fds[1], STDERR_FILENO);
+    vctl::DiagnosticOutput diag(true);
+    if (saved_err >= 0) { ::dup2(saved_err, STDERR_FILENO); ::close(saved_err); }
+    if (pipe_fds[1] >= 0) ::close(pipe_fds[1]);
+
+    Fx f([&](PhysicalConfig& c) { c.exchange_timeout = 200ms; c.diagnostics = &diag; });
     CHECK(f.boot());
     f.bridge.silent_drive = true;
     f.submit(9, 40, 0);
     CHECK(f.run(2000ms, [&] { return f.count<Fault>() == 1; }));
     CHECK(f.all<Fault>()[0].code == FaultCode::AcceptanceTimeout && f.count<Accepted>() == 0);
+    std::string diag_text;
+    if (pipe_fds[0] >= 0) {
+        char buf[1024]{};
+        const int fl = ::fcntl(pipe_fds[0], F_GETFL, 0);
+        if (fl >= 0) ::fcntl(pipe_fds[0], F_SETFL, fl | O_NONBLOCK);
+        const ssize_t n = ::read(pipe_fds[0], buf, sizeof(buf) - 1);
+        if (n > 0) diag_text.assign(buf, static_cast<std::size_t>(n));
+        ::close(pipe_fds[0]);
+    }
+    CHECK(diag_text.find("[physical] runtime exchange timeout op=2 id=") != std::string::npos);
+    CHECK(diag_text.find("elapsed_ms=") != std::string::npos);
+    CHECK(diag_text.find("tx_rem=0 rx_len=0 poll_in=0 poll_err=0") != std::string::npos);
     auto s = f.b->snapshot();
     CHECK(s.faulted && !s.ready && !s.applied_known && !s.active_control && s.throttle == 0);
     CHECK(f.run(500ms, [&] { return f.bridge.eof_seen; }));      // link closed; bridge will best-effort STOP

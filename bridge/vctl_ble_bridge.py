@@ -19,6 +19,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import socket
 import struct
 import sys
 import time
@@ -363,6 +364,9 @@ class Session:
         self.wake = asyncio.Event()
         self.last_motion = None
         self.dead = False
+        self.last_reply_at = None
+        self.last_reply_id = 0
+        self.last_reply_op = 0
 
     def queue_calibration(self, gains, revision):
         self.cal_pending = (tuple(gains), int(revision))
@@ -409,6 +413,11 @@ class Session:
         self.startup_phase = "startup STOP ACK"
         LOG.info("%s sending startup STOP (%.0f ms ACK budget)", self.transport, ble.ACK_TIMEOUT * 1000)
 
+    async def _wait_client_eof(self):
+        while not self.reader.at_eof() and not self.writer.is_closing():
+            await asyncio.sleep(0.05)
+        self.dead = True
+
     async def run(self):
         started = time.monotonic()
         tasks = set()
@@ -416,7 +425,27 @@ class Session:
             try:
                 LOG.info("%s startup beginning (%.0f ms total)", self.transport, self.startup_timeout * 1000)
                 async with asyncio.timeout(self.startup_timeout):
-                    await self._start()
+                    start_task = asyncio.create_task(self._start())
+                    eof_task = asyncio.create_task(self._wait_client_eof())
+                    try:
+                        done, pending = await asyncio.wait(
+                            {start_task, eof_task}, return_when=asyncio.FIRST_COMPLETED
+                        )
+                        if eof_task in done and start_task not in done:
+                            start_task.cancel()
+                            await asyncio.gather(start_task, return_exceptions=True)
+                            LOG.info("%s client closed during startup phase=%s elapsed=%.0fms",
+                                     self.transport, self.startup_phase, (time.monotonic() - started) * 1000)
+                            return
+                        eof_task.cancel()
+                        await asyncio.gather(eof_task, return_exceptions=True)
+                        await start_task
+                    except BaseException:
+                        for t in (start_task, eof_task):
+                            if not t.done():
+                                t.cancel()
+                        await asyncio.gather(start_task, eof_task, return_exceptions=True)
+                        raise
             except Exception as exc:
                 elapsed = (time.monotonic() - started) * 1000
                 LOG.error("%s startup failed phase=%s elapsed=%.0fms budget=%.0fms error=%r",
@@ -480,7 +509,13 @@ class Session:
         while True:
             data = await self.reader.read(256)
             if not data:
-                LOG.info("client closed the connection")
+                self.dead = True
+                if self.last_reply_at is not None:
+                    LOG.info("client closed the connection (last_reply op=%d id=%d age=%.1fms)",
+                             self.last_reply_op, self.last_reply_id,
+                             (time.monotonic() - self.last_reply_at) * 1000)
+                else:
+                    LOG.info("client closed the connection")
                 return
             buffer += data
             while len(buffer) >= REQ.size:
@@ -557,11 +592,18 @@ class Session:
                 await self._status_quiet(E_DEVICE)
                 raise _Fatal("device fault")
             timeout = None
+            wait_deadline = None
             if self._armed() and self.last_motion is not None:
                 timeout = max(0.0, self.last_motion + self.idle_stop_s - time.monotonic())
+                wait_deadline = time.monotonic() + timeout
             try:
                 await asyncio.wait_for(self.wake.wait(), timeout)
             except asyncio.TimeoutError:
+                if wait_deadline is not None:
+                    lag_ms = (time.monotonic() - wait_deadline) * 1000
+                    if lag_ms >= 100.0:
+                        LOG.warning("bridge event-loop lag=%.1fms before idle watchdog (dead=%d)",
+                                    lag_ms, int(self.dead))
                 await self._idle_watchdog()
 
     async def _execute(self, req):
@@ -587,10 +629,24 @@ class Session:
             raise _Fatal("device fault")
         if req.op in (ble.ARM, ble.DRIVE):
             self.last_motion = time.monotonic()
-        # Diagnostics only (DEBUG): one line per device-acknowledged exchange, no credentials involved.
-        LOG.debug("exchange op=%d id=%d left=%d right=%d armed=%d rtt=%.1fms",
-                  req.op, req.id, req.left, req.right, int(result.armed), result.rtt_ms)
-        await self._reply(req, True, E_OK, result.rtt_ms)
+        reply_start = time.monotonic()
+        try:
+            await self._reply(req, True, E_OK, result.rtt_ms)
+        except _Fatal as exc:
+            LOG.warning("reply send failed op=%d id=%d ble_rtt=%.1fms: %s",
+                        req.op, req.id, result.rtt_ms, exc)
+            raise
+        reply_done = time.monotonic()
+        reply_ms = (reply_done - reply_start) * 1000
+        self.last_reply_at = reply_done
+        self.last_reply_id = req.id
+        self.last_reply_op = req.op
+        # Diagnostics only (DEBUG): emitted after _reply so stderr I/O never delays TCP send.
+        LOG.debug("exchange op=%d id=%d left=%d right=%d armed=%d rtt=%.1fms reply_ms=%.1fms",
+                  req.op, req.id, req.left, req.right, int(result.armed), result.rtt_ms, reply_ms)
+        if reply_ms >= 50.0:
+            LOG.warning("slow TCP reply op=%d id=%d reply_ms=%.1fms ble_rtt=%.1fms",
+                        req.op, req.id, reply_ms, result.rtt_ms)
 
     async def _execute_cal(self, gains, revision):
         if self.calibration_manager is None:
@@ -633,7 +689,7 @@ class Session:
 
     async def _idle_watchdog(self):
         """No fresh ARM/DRIVE for idle_stop_s while armed: stop refreshing and disarm. No replay."""
-        if not self._armed():
+        if self.dead or not self._armed():
             return
         LOG.warning("idle watchdog: no fresh motion request, sending STOP")
         try:
@@ -660,6 +716,12 @@ class Bridge:
             LOG.warning("rejecting second client")
             writer.close()
             return
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
         self.active = asyncio.current_task()
         try:
             await Session(reader, writer, self.client_factory, self.mock, self.idle_stop_s,
