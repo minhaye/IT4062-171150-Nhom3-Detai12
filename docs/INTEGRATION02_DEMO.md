@@ -45,8 +45,9 @@ bash scripts/dev/vctl-fleet.sh stop
 The launcher starts production Controller, Agent and Server processes and waits for Controller
 authentication **and** peer ONLINE. Inspect current SAFE and map freshness after opening the UI.
 The map uses separate loopback observation ports (`8101…8116` by default) and ordinary Control
-remains live if the map is absent. The original per-Agent page remains available at each observer
-port. Omitting `VCTL_MAP_PORT` is the prior open arena/individual viewer mode. The launcher owns
+remains live if the map is absent. The WASD dashboard also draws poses from those observer
+ports, so the launcher passes `vis=8101` in the dashboard URL even when the map is enabled.
+The original per-Agent page remains available at each observer port. Omitting `VCTL_MAP_PORT` is the prior open arena/individual viewer mode. The launcher owns
 process identity and removes its generated PSKs, token, URL and map roster on stop or rollback.
 Keep or delete only that run's diagnostic files once you no longer need them.
 
@@ -69,7 +70,10 @@ VCTL_PSK_HEX="$(<"$VCTL_PRIVATE/ctl_01")" build/bin/vctl-controller \
 For the standalone web panel, use the same Controller command with `--drive-port 8201` and
 `VCTL_DRIVE_TOKEN` supplied privately in its environment; open
 `http://127.0.0.1:8201/#token=<private-token>&n=1&vis=0&drive=8201`. Require authenticated and
-ONLINE before deliberate UNSTOP. Enter `unstop`, then a fresh `set 40 0` in the CLI variant.
+ONLINE before deliberate UNSTOP. In the panel press U, then hold W/A/S/D; in the CLI variant
+enter `unstop`, then a fresh `set 40 0`. With `vis=0` the panel shows no position; to see it,
+start the Agent with `--backend spatial` and `VCTL_VISUALIZER_PORT=8101` and open the panel
+with `vis=8101`.
 STOP and verify current SAFE; quit the Controller, then stop the Agent and Server in their
 own terminals. To observe one standalone spatial Agent, use `--backend spatial` with
 `VCTL_VISUALIZER_PORT=8101`; the per-Agent viewer at `http://127.0.0.1:8101/` is read-only.
@@ -163,18 +167,20 @@ PY
 
 ## Desktop and LAN owner procedure
 
-1. Focus the A driving panel. Press U (or select the UNSTOP button), wait for ARMED, observe
-   all keys up, then hold Space for 3–5 s. Verify the current applied target and moving B pose.
-   Add Left and Right together for straight; release Space while holding an arrow. Confirm
-   zero throttle with steering retained and actual coast, then release all. After quiet idle,
-   confirm current SAFE and stationary pose. Test Tab/focus, window blur, hidden tab, and
-   STOP (`X`) / STOP ALL (`Escape`) separately. Use `N`/`Shift+N` or the row buttons to reach
-   every pair, including 10–16.
-2. During selection with a key held, the old and destination Controller STOP orders must
-   complete locally before selection changes. Check both actual statuses; the UI does not
-   assert remote SAFE. Arm the destination explicitly and require all-up plus a new press.
-   Enable AUTO on a nonselected row and deliberately arm it there; verify finite expiry,
-   no automatic rearm, and unaffected pairs when a single source is revoked.
+1. Focus the A dashboard (click the arena). Press U (or the unlock button), wait for ARMED,
+   then within the shown window hold W (or ↑) for 3–5 s. Verify the current applied target and
+   moving B pose; the pair must keep moving while W is held, beyond the 2 s idle time. Try S
+   (reverse), A/D (steer), and Shift (boost). Release all keys: confirm neutral, then after the
+   2 s idle confirm current SAFE and stationary pose. Test window blur, hidden tab, Space (STOP
+   the selected pair) and Escape (STOP ALL) separately. Use 1–9, `Tab`/`Shift+Tab` or a click on
+   the vehicle to reach every pair, including 10–16. On A the dashboard shows no positions
+   (`vis=0`); watch B's map.
+2. Changing selection with a key held releases the keys and sends a neutral setpoint to the old
+   pair (not STOP); it keeps its arm until the 2 s idle STOP. Check both actual statuses; the UI
+   does not assert remote SAFE. Arm the destination explicitly and press a key again. For
+   Auto-Patrol, select a pair and arm it with U, select another pair, then press A on the first
+   pair's row. Verify it never arms by itself, is revoked by STOP/SAFE/loss, and that other pairs
+   are unaffected when one source is revoked.
 3. With authorized operators on both hosts, interrupt the approved LAN link while a pair is
    moving; independently read B's **actual SAFE state and stationary pose**. Neither a final
    packet nor a local STOP response proves this. For pair-local isolation, stop one specific

@@ -6,8 +6,8 @@ R01–R06, modify originating VCTL behavior, authorize landing or accept the sof
 | Decision | Candidate proposal and remaining review |
 |---|---|
 | R01 | Continue Dev2 PR #26 through the exact repaired INTEGRATION-01 export. Keep the standalone Agent viewer and the isolated physics sandbox. Both owners review lineage, scope and build/CI wiring before landing. No ownership reassignment. |
-| R02 | Use the existing browser dashboard → loopback Controller HTTP and explicit GUI-only sampled input, rather than also building the proposed private pipe/Tk frontend. Values Space +40, left +35, right −35; both/neither straight. Approve local schema, trusted UI, idle amendment and actual desktop environment. CLI Enter/2000 ms remains authoritative. |
-| R03 | Per-Controller sampled role fixed by that arm. Old then destination STOP, one shared 1 s local selection confirmation window, no remote STOP ACK. Receiver arm and motion expiry use the existing 100–1000 ms lease, default 300 ms; ticket validity is `min(lease,150 ms)`. AUTO expiry and the exact fail-closed workflow remain proposed. |
+| R02 | Superseded by [PR #30](https://github.com/minhaye/IT4062_Topic12_Code/pull/30) (agreed by both owners): the browser dashboard → loopback Controller HTTP sends WASD as ordinary Web `set` setpoints. W/↑ +50, S/↓ −50, Shift ±100; A/← steering +75, D/→ −75. A Web `set` counts as operator activity again; the 2000 ms idle STOP applies once all keys are released. The sampled-input ticket API (`keys1`) stays in the Controller, but no dashboard uses it. CLI Enter/2000 ms is unchanged. Real desktop keyboard qualification is still required. |
+| R03 | One selected pair takes manual keys. Changing selection releases keys, sends a neutral `set` to the old pair (no STOP) and revokes AUTO on the destination. Every Web `set` is admitted under the existing 100–1000 ms lease, default 300 ms; the dashboard repeats it every 80 ms while a key is held. STOP, peer/connection loss and Vehicle SAFE revoke the epoch. Auto-Patrol only drives pairs the operator armed and enabled; it never arms. |
 | R04 | Keep the Agent-owned SpatialBackend and current collision/SAFE recovery. Optional immutable fleet `120 × 90 m` uses the existing 4×4 spawn grid and two static obstacles; default standalone `20 × 15 m` remains available. Joint review the world profile/precision, slots and existing fault recovery. |
 | R05 | Reuse Agent read-only WebVisualizer; map polls one local observation snapshot, preserving standalone SSE. No datagram/POSE1 stack, pose on VCTL, remote relay or Controller→map control dependency. Review the local schema, roster/identity trust and monotonic clock/age assumptions below. |
 | R06 | A hosts dashboard/browser and Controllers; B hosts production Server, Agents and aggregate map. HTTP is loopback. Joint desktop keyboard, B real rendering, two-host LAN loss/recovery and acceptance are still required. See [runbook](INTEGRATION02_DEMO.md). |
@@ -15,47 +15,40 @@ R01–R06, modify originating VCTL behavior, authorize landing or accept the sof
 ## R02/R03: local Web Drive
 
 Use the existing `POST /api/drive` endpoint, JSON, loopback Host/Origin and `X-VCTL-Token`.
-Each object has exactly the keys shown. These records are private to this candidate;
-integers are decimal, epoch and ticket are `1..4294967295`.
+Each object has exactly the keys shown; epoch is `1..4294967295`. The WASD dashboard sends:
 
 | Object | Meaning |
 |---|---|
-| `{"action":"arm-keys1","epoch":E}` | Deliberate manual UNSTOP. |
-| `{"action":"arm-auto1","epoch":E}` | Deliberate AUTO UNSTOP after enabling a nonselected pair in the UI. |
-| `{"action":"keys-ticket1","epoch":E}` | For the current eligible sampled arm only, issue one short-lived ticket (HTTP 200 with `epoch` and `ticket`). Supersedes any unused ticket and conveys no lease or idle credit by itself. |
-| `{"action":"keys1","epoch":E,"ticket":T,"mask":M}` | Valid mask 0–7: bit 0 Space, bit 1 Left, bit 2 Right. Decode targets on the Controller. First eligible sample must be all-up; the frontend requires a new trusted event after successful all-up. |
-| `{"action":"auto1","epoch":E,"ticket":T,"mask":M}` | Valid index 0–3 selecting `(40,0)`, `(40,35)`, `(40,-35)`, `(0,0)`. Browser draws about every 500 ms with no pose input. |
+| `{"action":"unstop","epoch":E}` | Deliberate UNSTOP (key U, the unlock button, or U on a row). No timer or reconnect arms. |
+| `{"action":"set","throttle":T,"steering":S,"epoch":E,"source":"manual"}` | Held-key setpoint, repeated every 80 ms while a key is held; releasing all keys sends `(0,0)`. |
+| `{"action":"set","throttle":55,"steering":35,"epoch":E,"source":"auto"}` | Auto-Patrol every 100 ms, only for a nonselected pair that is armed and has AUTO enabled. |
+| `{"action":"stop"}` | STOP for the selected pair (Space) or for every pair (Escape, STOP ALL). |
 
-The matching current full-TX UNSTOP OK enables a sampled role; `GET /api/status` exposes
-`keys_armed` for the manual arm. HTTP admission is neither network delivery nor backend
-acceptance. Tickets do not wrap within a process; current epoch/role, single-use and age are
-validated on receipt. Lease age starts at ticket issuance, before the browser captures the
-key state, to include HTTP and queue time. The receiver checks expiry before API/RX/TX
-and ordinary publication. STOP, peer/connection/lifecycle revocation and relevant Vehicle SAFE
-retire the role; partial TCP frames follow existing complete-or-retire rules. Normal release
-publishes neutral throttle with any held steering retained. All-up gives one idle credit only
-on a true down→up transition, then ordinary idle resumes. The first all-up and repeated all-up
-do not start publication or extend quiet idle. AUTO never credits operator activity, uses the
-earlier ordinary idle deadline or 2 s absolute cap after matched OK, and must retain fresh
-sample/lease admission. No timer or reconnect can arm.
+HTTP admission is neither network delivery nor backend acceptance. The Controller checks the
+current epoch and armed state, and admits one source (manual or auto) per lease. A Web `set`
+is operator activity and restarts the 2000 ms idle window, as a CLI `set` does; `renew` is
+accepted only for the unchanged live target and gives no idle credit. If no admitted `set`
+arrives within the lease, the Controller publishes STOP(OPERATOR_IDLE). STOP,
+peer/connection/lifecycle revocation and relevant Vehicle SAFE change the epoch, so a late
+request or response from the old epoch cannot move the vehicle. Window blur and a hidden page
+release all keys. The Agent 250 ms watchdog and VehicleSafety rules are unchanged.
 
-The browser uses `isTrusted` down/up events, no repeat edges, stage focus, document focus and
-visibility around capture, per-pair local generation and a single in-flight capture operation.
-An outstanding action response from a spent generation cannot grant motion. Browser focus and
-held key state are assertions made by the trusted local dashboard; tickets bound the age and
-order of submissions, but cannot verify physical key state, distinguish a modified
-token-bearing client, or replace real desktop qualification. Lost keys after blur are treated
-conservatively: release and press again after a deliberate re-arm. Legacy Web `unstop`/`set`/
-`renew` retain request grammar and bounded admission on their own arm; they do not generate
-GUI idle credit. A configured CLI on stdin remains a deliberate operator entrypoint and retires
-sampled authority if it takes over with a valid set. No VCTL bytes change.
+The dashboard does not check `event.isTrusted`, so it cannot tell a physical key from a script
+in the same page; the token, loopback Host/Origin and epoch are the boundary. The
+`arm-keys1`, `arm-auto1`, `keys-ticket1`, `keys1` and `auto1` objects remain in the Controller
+and in `tests/test_controller_web_drive.py`, but no dashboard sends them. A configured CLI on
+stdin remains a deliberate operator entrypoint. No VCTL bytes change.
+
+The WASD dashboard draws poses from each Agent viewer (`/stream`, `/arena`, `/obstacles`) at
+`vis` + index. When no viewer is reachable (for example `vis=0` on host A), driving still works
+but the dashboard shows no positions; use the aggregate map on B.
 
 ## R05: read-only local observation
 
 The Agent's `GET /observation-v1` is on the existing viewer's IPv4 loopback port. Exact numeric
 loopback Host is required; browser origins get no access to this producer endpoint. Legacy
-read-only `/stream`, `/arena` and `/obstacles` remain for standalone use and the prior optional
-local dashboard overlay. They are not map inputs. The new endpoint exists only in Agent
+read-only `/stream`, `/arena` and `/obstacles` remain for standalone use and the WASD dashboard
+pose overlay. They are not map inputs. The new endpoint exists only in Agent
 composition; the local physics sandbox's actuator cannot be part of the map.
 
 Map `map-roster-v1` is a header followed by 1–16 tab-separated `Vehicle ID`, `observer port`,
